@@ -23,6 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
@@ -209,6 +210,14 @@ class SimpleCPUOffloadScheduler:
         )
 
         num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        # Bounded-replay SWA groups are not offloaded by SimpleCPUOffload, so
+        # Scheduler.schedule() always truncates external hits to scheduler
+        # block_size. Disable fine-grained partial hash hits when bounded
+        # replay is active so lookups only report scheduler-block-aligned hits
+        # whose hybrid state exists at that exact boundary.
+        has_prefix_replay = any(
+            g.prefix_replay_tokens > 0 for g in self.cpu_kv_cache_config.kv_cache_groups
+        )
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
@@ -219,6 +228,7 @@ class SimpleCPUOffloadScheduler:
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            allow_partial_hash_hits=not has_prefix_replay,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
         # FA group's own resolved block_size; divides scheduler_block_size (the
@@ -410,18 +420,9 @@ class SimpleCPUOffloadScheduler:
             return hit_length, True
         return 0, False
 
-    # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
-    # general API should scan blocks in both GPU and CPU block pool in a single pass.
-    def update_state_after_alloc(
-        self,
-        request: "Request",
-        blocks: "KVCacheBlocks",
-        num_external_tokens: int,
-    ) -> None:
+    def _register_after_alloc(self, request: "Request", num_groups: int) -> None:
+        """Register eager store tracking and refresh CPU LRU for local hits."""
         req_id = request.request_id
-        block_ids_by_group = blocks.get_block_ids()
-        num_groups = len(block_ids_by_group)
-
         # Store tracking (eager mode only). Register the request;
         # block IDs are accumulated from scheduler_output in
         # _prepare_eager_store_specs via yield_req_data.
@@ -437,12 +438,33 @@ class SimpleCPUOffloadScheduler:
             # but eager stores skip it, so move it to the MRU end here.
             self._requeue_cpu_prefix(request, num_local_tokens)
 
+    # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
+    # general API should scan blocks in both GPU and CPU block pool in a single pass.
+    def update_state_after_alloc(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+    ) -> None:
+        req_id = request.request_id
+        block_ids_by_group = blocks.get_block_ids()
+        num_groups = len(block_ids_by_group)
+
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
         # between get_num_new_matched_tokens() and this matching call.
         pending = self._pending_cpu_hits.pop(req_id, None)
 
+        if num_external_tokens < 0:
+            if pending is not None:
+                self._free_pending_cpu_hit(pending)
+            raise ValueError(
+                "SimpleCPUOffloadScheduler: num_external_tokens "
+                f"({num_external_tokens}) must be non-negative."
+            )
+
         if num_external_tokens == 0:
+            self._register_after_alloc(request, num_groups)
             if pending is not None:
                 logger.warning(
                     "SimpleCPUOffloadScheduler: update_state_after_alloc "
@@ -455,6 +477,7 @@ class SimpleCPUOffloadScheduler:
             return
 
         if pending is None:
+            self._register_after_alloc(request, num_groups)
             logger.warning(
                 "SimpleCPUOffloadScheduler: update_state_after_alloc called "
                 "for req_id=%s with num_external_tokens=%d but no pending "
@@ -464,33 +487,81 @@ class SimpleCPUOffloadScheduler:
             )
             return
 
-        cpu_hit_blocks_full, _, num_computed_tokens = pending
+        cpu_hit_blocks_full, hit_length, num_computed_tokens = pending
 
         assert num_computed_tokens % self.block_size == 0, (
             "SimpleCPU external loads must start at a scheduler-block boundary"
         )
-        # Fine-grained hits are hash-block aligned, not group-block aligned, so
-        # the per-group block count below rounds up instead of dividing exactly.
-        # Hash alignment is still required: it is what makes the accepted
-        # external suffix start on a boundary every group can address.
-        assert num_external_tokens % self.hash_block_size == 0, (
-            f"num_external_tokens={num_external_tokens} is not aligned to "
-            f"hash_block_size={self.hash_block_size}"
+        alignment_tokens = (
+            self.cpu_coordinator._cache_hit_alignment_tokens
+            if isinstance(self.cpu_coordinator, HybridKVCacheCoordinator)
+            else self.block_size
         )
+        if (
+            num_external_tokens > hit_length
+            or num_external_tokens % self.hash_block_size != 0
+            or num_external_tokens % alignment_tokens != 0
+        ):
+            self._free_pending_cpu_hit(pending)
+            raise ValueError(
+                "SimpleCPUOffloadScheduler: invalid num_external_tokens="
+                f"{num_external_tokens} for matched hit_length={hit_length} "
+                f"(hash_block_size={self.hash_block_size}, "
+                f"alignment_tokens={alignment_tokens})."
+            )
 
-        # The scheduler may have accepted fewer blocks than
-        # get_num_new_matched_tokens() reported.
-        # (e.g. due to token budget in test_partial_gpu_prefix_plus_cpu_load).
-        # Take only the leading N blocks per group matching num_external_tokens;
-        # the rest will be released along with the temp pin below.
-        cpu_hit_blocks: list[list[KVCacheBlock]] = []
-        for g in range(num_groups):
-            if g not in self.prefix_cacheable_group_ids:
-                cpu_hit_blocks.append([])
-                continue
-            g_block_size = self.group_block_sizes[g]
-            n_take_g = cdiv(num_external_tokens, g_block_size)
-            cpu_hit_blocks.append(cpu_hit_blocks_full[g][:n_take_g])
+        # The scheduler may accept fewer external tokens than
+        # get_num_new_matched_tokens() reported (e.g. budget constraints in
+        # test_partial_gpu_prefix_plus_cpu_load or connector hit capping).
+        # Full-attention groups are downward-closed and already pinned in
+        # cpu_hit_blocks_full (including DCP/fine-grained prefix blocks), so
+        # head-slicing is exact. Non-full-attention groups (SWA, Mamba,
+        # ChunkedLocal, etc.) place non-null blocks relative to the hit end
+        # with leading null padding, so each such group is re-resolved at
+        # num_external_tokens.
+        if num_external_tokens == hit_length:
+            cpu_hit_blocks = [
+                cpu_hit_blocks_full[g] if g in self.prefix_cacheable_group_ids else []
+                for g in range(num_groups)
+            ]
+        else:
+            num_skipped_hashes = num_computed_tokens // self.hash_block_size
+            remaining_hashes = request.block_hashes[num_skipped_hashes:]
+            num_remaining_tokens = request.num_tokens - num_computed_tokens
+            cpu_hit_blocks = []
+            for g in range(num_groups):
+                if g not in self.prefix_cacheable_group_ids:
+                    cpu_hit_blocks.append([])
+                    continue
+                group_cfg = self.cpu_kv_cache_config.kv_cache_groups[g]
+                if issubclass(group_cfg.manager_cls, FullAttentionManager):
+                    g_block_size = self.group_block_sizes[g]
+                    n_take_g = cdiv(num_external_tokens, g_block_size)
+                    cpu_hit_blocks.append(cpu_hit_blocks_full[g][:n_take_g])
+                else:
+                    manager = self.cpu_coordinator.single_type_managers[g]
+                    re_blocks, re_len = group_cfg.manager_cls.find_longest_cache_hit(
+                        block_hashes=remaining_hashes,
+                        max_length=num_external_tokens,
+                        kv_cache_group_ids=[g],
+                        block_pool=manager.block_pool,
+                        block_size=group_cfg.block_size,
+                        manager_config=group_cfg.manager_config,
+                        alignment_tokens=alignment_tokens,
+                        dcp_world_size=manager.dcp_world_size,
+                        num_request_tokens=num_remaining_tokens,
+                    )
+                    if re_len != num_external_tokens:
+                        self._free_pending_cpu_hit(pending)
+                        raise ValueError(
+                            "SimpleCPUOffloadScheduler: shortened external hit "
+                            f"({num_external_tokens} < {hit_length} tokens) has no "
+                            f"valid CPU prefix cache state for group {g} at the "
+                            f"shortened boundary (resolved {re_len} tokens)."
+                        )
+                    cpu_hit_blocks.append(re_blocks[0])
+
+        self._register_after_alloc(request, num_groups)
 
         gpu_block_ids: list[int] = []
         cpu_block_ids: list[int] = []

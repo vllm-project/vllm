@@ -4148,3 +4148,611 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
 
     run_and_evict(fork_1)
     assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)
+
+
+def test_shortened_external_hit_re_resolves_swa_blocks() -> None:
+    """Shortening a Full + SWA CPU hit loads the SWA window at the shortened end."""
+    config = _make_kv_cache_config(num_blocks=32, num_groups=2)
+    config.kv_cache_groups[1].manager_config = SlidingWindowManager.config(
+        sliding_window=2 * BLOCK_SIZE
+    )
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=config)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=6)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=0)
+    swa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=1)
+    cpu_pool.free_blocks(fa_cpu + swa_cpu)
+    free_before = get_cpu_free_blocks(sched)
+
+    # Full hit at 80 tokens only places non-null SWA blocks at indices 3 and 4.
+    hit_tokens, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert (hit_tokens, is_async) == (5 * BLOCK_SIZE, True)
+
+    # Shorten to 48 tokens (3 blocks): SWA must load blocks at indices 1 and 2,
+    # not the leading null blocks from the 80-token lookup.
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_swa = [gpu_pool.null_block] + gpu_pool.get_new_blocks(2)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_swa))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=3 * BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    expected_gpu = [b.block_id for b in gpu_fa] + [b.block_id for b in gpu_swa[1:]]
+    expected_cpu = [b.block_id for b in fa_cpu[:3]] + [
+        swa_cpu[1].block_id,
+        swa_cpu[2].block_id,
+    ]
+    assert meta.load_gpu_blocks == expected_gpu
+    assert meta.load_cpu_blocks == expected_cpu
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+def test_shortened_external_hit_re_resolves_mamba_checkpoint() -> None:
+    """Shortening a Full + Mamba CPU hit loads the Mamba checkpoint at the end."""
+    config = _make_kv_cache_config(num_blocks=32, num_groups=1)
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
+    )
+    config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_spec,
+            MambaManager,
+            MambaManager.config(enable_prefix_caching=True),
+        )
+    )
+    config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=mamba_spec.page_size_bytes * 32,
+            layers=["mamba"],
+            layer_stride=mamba_spec.page_size_bytes * 32,
+            block_stride=mamba_spec.page_size_bytes,
+        )
+    )
+    fix = make_scheduler(
+        num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=as_single_stage(config)
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=6)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=0)
+    # Cache Mamba checkpoints at both 48 tokens (idx 2) and 80 tokens (idx 4).
+    mamba_at_48 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        req, [cpu_pool.null_block] * 2 + mamba_at_48, 2, 3, BLOCK_SIZE, 1
+    )
+    mamba_at_80 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        req, [cpu_pool.null_block] * 4 + mamba_at_80, 4, 5, BLOCK_SIZE, 1
+    )
+    cpu_pool.free_blocks(fa_cpu + mamba_at_48 + mamba_at_80)
+    free_before = get_cpu_free_blocks(sched)
+
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        5 * BLOCK_SIZE,
+        True,
+    )
+
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_mamba = [gpu_pool.null_block, gpu_pool.null_block] + gpu_pool.get_new_blocks(1)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_mamba))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=3 * BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    assert meta.load_gpu_blocks == [b.block_id for b in gpu_fa] + [
+        gpu_mamba[2].block_id
+    ]
+    assert meta.load_cpu_blocks == [b.block_id for b in fa_cpu[:3]] + [
+        mamba_at_48[0].block_id
+    ]
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+@pytest.mark.parametrize("hybrid_kind", ["swa", "mamba"])
+def test_shortened_external_hit_raises_when_hybrid_boundary_uncached(
+    hybrid_kind: str,
+) -> None:
+    """Shortening onto an uncached hybrid boundary releases pins and raises."""
+    if hybrid_kind == "swa":
+        config = _make_kv_cache_config(num_blocks=32, num_groups=2)
+        config.kv_cache_groups[1].manager_config = SlidingWindowManager.config(
+            sliding_window=2 * BLOCK_SIZE
+        )
+    else:
+        config = _make_kv_cache_config(num_blocks=32, num_groups=1)
+        mamba_spec = MambaSpec(
+            block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
+        )
+        config.kv_cache_groups.append(
+            make_kv_cache_group(
+                ["mamba"],
+                mamba_spec,
+                MambaManager,
+                MambaManager.config(enable_prefix_caching=True),
+            )
+        )
+        config.kv_cache_tensors.append(
+            KVCacheTensor(
+                size=mamba_spec.page_size_bytes * 32,
+                layers=["mamba"],
+                layer_stride=mamba_spec.page_size_bytes * 32,
+                block_stride=mamba_spec.page_size_bytes,
+            )
+        )
+        config = as_single_stage(config)
+
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=config)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=6)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=0)
+    if hybrid_kind == "swa":
+        # Cache only the trailing SWA window (indices 3, 4) for the 80-token hit.
+        tail_blocks = cpu_pool.get_new_blocks(2)
+        cpu_pool.cache_full_blocks(
+            req, [cpu_pool.null_block] * 3 + tail_blocks, 3, 5, BLOCK_SIZE, 1
+        )
+    else:
+        # Cache only the final Mamba checkpoint (index 4) for the 80-token hit.
+        tail_blocks = cpu_pool.get_new_blocks(1)
+        cpu_pool.cache_full_blocks(
+            req, [cpu_pool.null_block] * 4 + tail_blocks, 4, 5, BLOCK_SIZE, 1
+        )
+    cpu_pool.free_blocks(fa_cpu + tail_blocks)
+    free_before = get_cpu_free_blocks(sched)
+
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        5 * BLOCK_SIZE,
+        True,
+    )
+
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_g1 = [gpu_pool.null_block, gpu_pool.null_block] + gpu_pool.get_new_blocks(1)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_g1))
+    with pytest.raises(ValueError, match="no valid CPU prefix cache state"):
+        sched.update_state_after_alloc(
+            req, kv_blocks, num_external_tokens=3 * BLOCK_SIZE
+        )
+
+    # Temporary pins from get_num_new_matched_tokens must be released on error
+    # without registering a half-committed store entry.
+    assert get_cpu_free_blocks(sched) == free_before
+    assert req.request_id not in sched._reqs_to_store
+
+
+def test_shortened_external_hit_re_resolves_chunked_local_blocks() -> None:
+    """Shortening a ChunkedLocal hit off a chunk boundary loads the needed block."""
+    config = _make_kv_cache_config(num_blocks=32, num_groups=2)
+    config.kv_cache_groups[1].manager_config = ChunkedLocalAttentionManager.config(
+        attention_chunk_size=2 * BLOCK_SIZE
+    )
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=config)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=5)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 4, group_id=0)
+    # Chunk size is 32 tokens: at 64 tokens CLA needs all nulls, but at 48
+    # tokens (3 blocks) CLA requires the cached block at index 2.
+    cla_at_48 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        req, [cpu_pool.null_block] * 2 + cla_at_48, 2, 3, BLOCK_SIZE, 1
+    )
+    cpu_pool.free_blocks(fa_cpu + cla_at_48)
+    free_before = get_cpu_free_blocks(sched)
+
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        4 * BLOCK_SIZE,
+        True,
+    )
+
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_cla = [gpu_pool.null_block, gpu_pool.null_block] + gpu_pool.get_new_blocks(1)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_cla))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=3 * BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    assert meta.load_gpu_blocks == [b.block_id for b in gpu_fa] + [gpu_cla[2].block_id]
+    assert meta.load_cpu_blocks == [b.block_id for b in fa_cpu[:3]] + [
+        cla_at_48[0].block_id
+    ]
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+def test_update_state_after_alloc_rejects_external_tokens_exceeding_hit() -> None:
+    """Accepting more external tokens than matched releases pins and raises."""
+    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=16)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=4)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 2, group_id=0)
+    cpu_pool.free_blocks(fa_cpu)
+    free_before = get_cpu_free_blocks(sched)
+
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        2 * BLOCK_SIZE,
+        True,
+    )
+
+    gpu_blocks = KVCacheBlocks(blocks=(gpu_pool.get_new_blocks(3),))
+    with pytest.raises(ValueError, match="invalid num_external_tokens"):
+        sched.update_state_after_alloc(
+            req, gpu_blocks, num_external_tokens=3 * BLOCK_SIZE
+        )
+
+    assert get_cpu_free_blocks(sched) == free_before
+    assert req.request_id not in sched._reqs_to_store
+
+
+def test_update_state_after_alloc_rejects_negative_and_misaligned_external_tokens() -> (
+    None
+):
+    """Negative or misaligned external tokens release pins without mutating state."""
+    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=16)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=4)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 3, group_id=0)
+    cpu_pool.free_blocks(fa_cpu)
+    free_before = get_cpu_free_blocks(sched)
+    gpu_blocks = KVCacheBlocks(blocks=(gpu_pool.get_new_blocks(3),))
+
+    # Negative value with an active pending CPU hit must release the pin and
+    # leave _reqs_to_store untouched (never slicing from the end with [:-1]).
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        3 * BLOCK_SIZE,
+        True,
+    )
+    with pytest.raises(ValueError, match="must be non-negative"):
+        sched.update_state_after_alloc(req, gpu_blocks, num_external_tokens=-BLOCK_SIZE)
+    assert get_cpu_free_blocks(sched) == free_before
+    assert req.request_id not in sched._reqs_to_store
+
+    # Negative value with no pending hit also raises without mutating store state.
+    with pytest.raises(ValueError, match="must be non-negative"):
+        sched.update_state_after_alloc(req, gpu_blocks, num_external_tokens=-BLOCK_SIZE)
+    assert get_cpu_free_blocks(sched) == free_before
+    assert req.request_id not in sched._reqs_to_store
+
+    # Misaligned positive value releases pin and leaves _reqs_to_store clean.
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        3 * BLOCK_SIZE,
+        True,
+    )
+    with pytest.raises(ValueError, match="invalid num_external_tokens"):
+        sched.update_state_after_alloc(
+            req, gpu_blocks, num_external_tokens=BLOCK_SIZE // 2
+        )
+    assert get_cpu_free_blocks(sched) == free_before
+    assert req.request_id not in sched._reqs_to_store
+
+
+def test_shortened_external_hit_re_resolves_swa_with_nonzero_local_prefix() -> None:
+    """Shortened SWA hit after a local prefix loads blocks across the boundary."""
+    config = _make_kv_cache_config(num_blocks=32, num_groups=2)
+    config.kv_cache_groups[1].manager_config = SlidingWindowManager.config(
+        sliding_window=2 * BLOCK_SIZE
+    )
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=config)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=6)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=0)
+    swa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=1)
+    cpu_pool.free_blocks(fa_cpu + swa_cpu)
+    free_before = get_cpu_free_blocks(sched)
+
+    # Local GPU already holds blocks 0..1 (32 tokens); CPU matches blocks 2..4
+    # (48 external tokens) with SWA blocks at relative indices 1 and 2 (abs 3, 4).
+    local_tokens = 2 * BLOCK_SIZE
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=local_tokens) == (
+        3 * BLOCK_SIZE,
+        True,
+    )
+
+    # Shorten external hit 48 -> 16 (total 48 tokens): the 32-token sliding
+    # window spans local GPU block 1 and external block 2, so CPU must load
+    # swa_cpu[2] into GPU slot 2 rather than selecting the leading null block.
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_swa = [gpu_pool.null_block] + gpu_pool.get_new_blocks(2)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_swa))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    assert meta.load_gpu_blocks == [gpu_fa[2].block_id, gpu_swa[2].block_id]
+    assert meta.load_cpu_blocks == [fa_cpu[2].block_id, swa_cpu[2].block_id]
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+def test_shortened_external_hit_re_resolves_mamba_with_nonzero_local_prefix() -> None:
+    """Shortened Mamba hit after a local prefix loads the exact shortened checkpoint."""
+    config = _make_kv_cache_config(num_blocks=32, num_groups=1)
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
+    )
+    config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_spec,
+            MambaManager,
+            MambaManager.config(enable_prefix_caching=True),
+        )
+    )
+    config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=mamba_spec.page_size_bytes * 32,
+            layers=["mamba"],
+            layer_stride=mamba_spec.page_size_bytes * 32,
+            block_stride=mamba_spec.page_size_bytes,
+        )
+    )
+    fix = make_scheduler(
+        num_cpu_blocks=32, num_gpu_blocks=32, kv_cache_config=as_single_stage(config)
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+
+    req = make_request(num_blocks=6)
+    fa_cpu = _allocate_gpu_blocks(cpu_pool, req, 5, group_id=0)
+    # Cache Mamba checkpoints at abs 48 tokens (idx 2) and abs 80 tokens (idx 4).
+    mamba_at_48 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        req, [cpu_pool.null_block] * 2 + mamba_at_48, 2, 3, BLOCK_SIZE, 1
+    )
+    mamba_at_80 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        req, [cpu_pool.null_block] * 4 + mamba_at_80, 4, 5, BLOCK_SIZE, 1
+    )
+    cpu_pool.free_blocks(fa_cpu + mamba_at_48 + mamba_at_80)
+    free_before = get_cpu_free_blocks(sched)
+
+    local_tokens = 2 * BLOCK_SIZE
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=local_tokens) == (
+        3 * BLOCK_SIZE,
+        True,
+    )
+
+    # Shorten external hit 48 -> 16 (abs 48 tokens): loads FA block 2 and the
+    # Mamba checkpoint at abs idx 2 into GPU slot 2.
+    gpu_fa = gpu_pool.get_new_blocks(3)
+    gpu_mamba = [gpu_pool.null_block, gpu_pool.null_block] + gpu_pool.get_new_blocks(1)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_mamba))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    assert meta.load_gpu_blocks == [gpu_fa[2].block_id, gpu_mamba[2].block_id]
+    assert meta.load_cpu_blocks == [fa_cpu[2].block_id, mamba_at_48[0].block_id]
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+def test_shortened_external_hit_dcp_fine_grained_mamba() -> None:
+    """Shortening a DCP fine-grained hit slices FA and re-resolves Mamba."""
+    hash_block_size = BLOCK_SIZE
+    mamba_block_size = 2 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(
+        num_cpu_blocks=32,
+        num_gpu_blocks=32,
+        attention_block_size=BLOCK_SIZE,
+        block_size=mamba_block_size,
+        scheduler_block_size=mamba_block_size,
+        hash_block_size=hash_block_size,
+        dcp_world_size=2,
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+    assert sched.cpu_coordinator.enable_partial_hash_hits
+    assert sched.group_block_sizes == (2 * BLOCK_SIZE, 2 * BLOCK_SIZE)
+
+    req = _make_cp_request(num_blocks=7, virtual_block_size=hash_block_size)
+    # Cache 3 full DCP-scaled FA blocks (covering 96 tokens, keyed at full-block
+    # hashes h[1], h[3], h[5] — NOT at intermediate hash h[2]).
+    fa_cpu = _allocate_cp_gpu_blocks(
+        cpu_pool,
+        req,
+        num_blocks=3,
+        virtual_block_size=2 * BLOCK_SIZE,
+        group_id=0,
+    )
+    # Cache Mamba checkpoints at 48 tokens (partial hash h[2]) and 96 tokens (h[5]).
+    mamba_48 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_partial_block(
+        request=req,
+        block=mamba_48[0],
+        num_tokens=3 * BLOCK_SIZE,
+        kv_cache_group_id=1,
+        block_size=mamba_block_size,
+    )
+    mamba_96 = cpu_pool.get_new_blocks(1)
+    cpu_pool.cache_full_blocks(
+        request=req,
+        blocks=[cpu_pool.null_block, cpu_pool.null_block] + mamba_96,
+        num_cached_blocks=2,
+        num_full_blocks=3,
+        block_size=mamba_block_size,
+        kv_cache_group_id=1,
+    )
+    cpu_pool.free_blocks(fa_cpu + mamba_48 + mamba_96)
+    free_before = get_cpu_free_blocks(sched)
+
+    assert sched.get_num_new_matched_tokens(req, num_computed_tokens=0) == (
+        6 * BLOCK_SIZE,
+        True,
+    )
+
+    # Shorten 96 -> 48 tokens (fine-grained hash boundary, not FA block boundary):
+    # FA head-slices [fa_0, fa_1] directly while Mamba re-resolves mamba_48.
+    gpu_fa = gpu_pool.get_new_blocks(2)
+    gpu_mamba = [gpu_pool.null_block] + gpu_pool.get_new_blocks(1)
+    kv_blocks = KVCacheBlocks(blocks=(gpu_fa, gpu_mamba))
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=3 * BLOCK_SIZE)
+
+    meta = sched.build_connector_meta(make_scheduler_output({req.request_id: 1}))
+    assert meta.load_event >= 0
+    assert meta.load_gpu_blocks == [
+        gpu_fa[0].block_id,
+        gpu_fa[1].block_id,
+        gpu_mamba[1].block_id,
+    ]
+    assert meta.load_cpu_blocks == [
+        fa_cpu[0].block_id,
+        fa_cpu[1].block_id,
+        mamba_48[0].block_id,
+    ]
+
+    simulate_load_completion(sched, {req.request_id})
+    assert get_cpu_free_blocks(sched) == free_before
+
+
+@pytest.mark.cpu_test
+def test_bounded_replay_hybrid_disables_unaligned_cpu_partial_hits() -> None:
+    """Bounded-replay SWA prevents advertising unaligned CPU partial hits."""
+    config = _make_vllm_config(block_size=BLOCK_SIZE)
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.max_num_batched_tokens = 512
+    config.cache_config.prefix_match_unit = BLOCK_SIZE
+    config.cache_config.enable_mamba_shared_prefix_checkpoint = True
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 64}
+
+    fa_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    swa_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    mamba_spec = MambaSpec(
+        block_size=2 * BLOCK_SIZE,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+    )
+    groups = [
+        make_kv_cache_group(["full"], fa_spec),
+        make_kv_cache_group(
+            ["swa"],
+            swa_spec,
+            manager_config=SlidingWindowManager.config(
+                sliding_window=2 * BLOCK_SIZE, bounded_replay=True
+            ),
+        ),
+        make_kv_cache_group(
+            ["mamba"],
+            mamba_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    tensors = [
+        KVCacheTensor(
+            size=g.page_size_bytes * 64,
+            layers=list(g.layer_names),
+            layer_stride=g.page_size_bytes * 64,
+            block_stride=g.page_size_bytes,
+        )
+        for g in groups
+    ]
+    kv_config = as_single_stage(
+        KVCacheConfig(num_blocks=64, kv_cache_tensors=tensors, kv_cache_groups=groups)
+    )
+    kv_config.hash_block_size = BLOCK_SIZE
+
+    engine = create_scheduler(
+        config,
+        num_blocks=64,
+        kv_cache_config=kv_config,
+        hash_block_size=BLOCK_SIZE,
+        scheduler_block_size=2 * BLOCK_SIZE,
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert isinstance(sched, SimpleCPUOffloadScheduler)
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+
+    def run_and_evict(req: Request) -> None:
+        engine.add_request(req)
+        while not req.is_finished():
+            step = engine.schedule()
+            is_final = req.num_computed_tokens == req.num_tokens
+            engine.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids=[req.request_id],
+                    sampled_token_ids=[[99] if is_final else []],
+                ),
+            )
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, SimpleCPUOffloadMetadata)
+            if meta.store_event >= 0:
+                simulate_store_completion(sched, meta.store_event)
+        final = engine.schedule().kv_connector_metadata
+        assert isinstance(final, SimpleCPUOffloadMetadata)
+        if final.store_event >= 0:
+            simulate_store_completion(sched, final.store_event)
+        assert engine.kv_cache_manager.reset_prefix_cache()
+
+    # 82-token prompt caches Mamba only at 80 tokens (unaligned to 32).
+    prompt = list(range(100, 182))
+    run_and_evict(
+        Request("r-80", prompt, SamplingParams(max_tokens=1), None, block_hasher=hasher)
+    )
+
+    probe_unaligned = Request(
+        "probe-unaligned",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    assert sched.get_num_new_matched_tokens(probe_unaligned, 0) == (0, False)
+
+    # A 66-token prompt caches an aligned Mamba checkpoint at 64 tokens.
+    run_and_evict(
+        Request(
+            "r-64", prompt[:66], SamplingParams(max_tokens=1), None, block_hasher=hasher
+        )
+    )
+
+    probe_aligned = Request(
+        "probe-aligned", prompt, SamplingParams(max_tokens=1), None, block_hasher=hasher
+    )
+    engine.add_request(probe_aligned)
+    step = engine.schedule()
+    meta = step.kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    # 64 tokens = 4 FullAttention blocks (16 each) + 1 Mamba block at 64.
+    assert len(meta.load_gpu_blocks) == 5
+    assert len(meta.load_cpu_blocks) == 5
