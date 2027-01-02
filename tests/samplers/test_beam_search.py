@@ -13,7 +13,8 @@ import jsonschema
 import pytest
 from transformers import AutoModelForSeq2SeqLM
 
-from vllm import CompletionOutput, RequestOutput
+import vllm.envs as envs
+from vllm import CompletionOutput
 from vllm.assets.audio import AudioAsset
 from vllm.entrypoints.llm import LLM
 from vllm.inputs import TokensInput
@@ -99,12 +100,10 @@ def test_beam_search_copies_only_retained_histories(monkeypatch):
 
     logprobs = {token: Logprob(-0.25) for token in (11, 12, 13, 14)}
 
-    def run_requests(prompts, **kwargs):
+    def run_beams(beams, params, priorities):
         return [
-            SimpleNamespace(
-                outputs=[SimpleNamespace(logprobs=[logprobs], finish_reason="length")]
-            )
-            for _ in prompts
+            SimpleNamespace(token_ids=[11], logprobs=[logprobs], finish_reason="length")
+            for _ in beams
         ]
 
     llm = LLM.__new__(LLM)
@@ -116,7 +115,7 @@ def test_beam_search_copies_only_retained_histories(monkeypatch):
         eos_token_id=0, decode=lambda tokens, **kwargs: str(tokens)
     )
     monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
-    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+    monkeypatch.setattr(llm, "_run_beams", run_beams)
     prompt = TokensInput(type="token", prompt_token_ids=CountingTokens([1]))
     (output,) = llm.beam_search([prompt], BeamSearchParams(beam_width=2, max_tokens=2))
 
@@ -139,10 +138,10 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
     Other prompts in the batch continue generating.
     """
 
-    def run_requests(prompts, **kwargs):
+    def run_beams(beams, params, priorities):
         results = []
-        for prompt in prompts:
-            tokens = prompt["prompt_token_ids"]
+        for beam in beams:
+            tokens = beam.tokens
             if tokens[0] == prompt_token:
                 assert len(tokens) <= abort_after + 1, "Continued after abort"
             aborted = (
@@ -151,24 +150,15 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
                 and tokens[-1] != 12
             )
             results.append(
-                RequestOutput(
-                    request_id="inner",
-                    prompt=None,
-                    prompt_token_ids=tokens,
-                    prompt_logprobs=None,
-                    finished=True,
-                    outputs=[
-                        CompletionOutput(
-                            index=0,
-                            text="",
-                            token_ids=[] if aborted else [11],
-                            cumulative_logprob=None,
-                            logprobs=terminal_logprobs
-                            if aborted
-                            else [{11: Logprob(-0.1), 12: Logprob(-0.2)}],
-                            finish_reason="abort" if aborted else "length",
-                        )
-                    ],
+                CompletionOutput(
+                    index=0,
+                    text="",
+                    token_ids=[] if aborted else [11],
+                    cumulative_logprob=None,
+                    logprobs=terminal_logprobs
+                    if aborted
+                    else [{11: Logprob(-0.1), 12: Logprob(-0.2)}],
+                    finish_reason="abort" if aborted else "length",
                 )
             )
         return results
@@ -185,7 +175,7 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
     )
     llm.renderer = Mock(get_tokenizer=Mock(return_value=tokenizer))
     monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
-    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+    monkeypatch.setattr(llm, "_run_beams", run_beams)
     # Engine inputs, since _preprocess_cmpl is patched to the identity
     prompts: list[TokensInput] = [
         {"type": "token", "prompt_token_ids": [token]} for token in [prompt_token, 2]
@@ -249,6 +239,41 @@ def test_beam_search_single_input(
             assert hf_output_ids[j] == vllm_output_ids[j], (
                 f"Test{i} output{j}:\nHF: {hf_output_ids}\nvLLM: {vllm_output_ids}"
             )
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_beam_search_batch_reuses_running_requests(
+    vllm_runner, example_prompts, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """Batched prompts match one-by-one search while prefilling fewer tokens."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    prompts = example_prompts[:4]
+    beam_width = 4
+
+    with vllm_runner(
+        model, max_num_seqs=len(prompts) * beam_width, disable_log_stats=False
+    ) as vllm_model:
+
+        def search(concurrency_limit: int | None):
+            def prompt_tokens() -> int:
+                return sum(
+                    metric.value
+                    for metric in vllm_model.llm.get_metrics()
+                    if metric.name == "vllm:prompt_tokens"
+                )
+
+            before = prompt_tokens()
+            outputs = vllm_model.generate_beam_search(
+                prompts, beam_width, 32, concurrency_limit=concurrency_limit
+            )
+            return outputs, prompt_tokens() - before
+
+        batched, batched_tokens = search(None)
+        one_by_one, one_by_one_tokens = search(1)
+
+    assert batched == one_by_one
+    assert batched_tokens < one_by_one_tokens
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -452,18 +477,21 @@ def test_beam_search_bounds_finished_histories(monkeypatch, later_wins):
     llm.renderer = Mock(get_tokenizer=Mock(return_value=Mock(eos_token_id=1)))
     monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
 
-    def render(prompts, **kwargs):
+    def run_beams(beams, params, priorities):
         outputs = []
-        for prompt in prompts:
-            depth = len(prompt["prompt_token_ids"])
+        for beam in beams:
+            depth = len(beam.tokens)
             eos_score = -0.25 if later_wins and depth == 2 else -1.0
             scores = {t: Logprob(eos_score) for t in (1, 2)}
             scores.update({t: Logprob(-1.0) for t in (9, 10)})
-            completion = SimpleNamespace(logprobs=[scores], finish_reason="length")
-            outputs.append(SimpleNamespace(outputs=[completion]))
+            outputs.append(
+                SimpleNamespace(
+                    token_ids=[9], logprobs=[scores], finish_reason="length"
+                )
+            )
         return outputs
 
-    monkeypatch.setattr(llm, "_render_and_run_requests", render)
+    monkeypatch.setattr(llm, "_run_beams", run_beams)
     production_step = llm._beam_search_step
 
     def checked_step(**kwargs):

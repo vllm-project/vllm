@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.inputs import (
@@ -15,7 +16,17 @@ from vllm.inputs import (
 )
 from vllm.logprobs import Logprob
 from vllm.lora.request import LoRARequest
+from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams
+
+
+@dataclass(slots=True)
+class BeamSearchRequest:
+    """An engine request that keeps decoding while a beam follows its tokens."""
+
+    request_id: str
+    outputs: deque[CompletionOutput] = field(default_factory=deque)
+    """Outputs the search has not consumed yet, one token each."""
 
 
 @dataclass(slots=True)
@@ -36,6 +47,7 @@ class BeamSearchSequence:
     text: str | None = None
     finish_reason: str | None = None
     stop_reason: int | str | None = None
+    request: BeamSearchRequest | None = field(default=None, repr=False)
 
     def append_token(
         self, token_id: int, logprobs: dict[int, Logprob]

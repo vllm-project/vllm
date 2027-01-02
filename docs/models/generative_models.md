@@ -80,6 +80,10 @@ for output in outputs:
     print(f"Generated text: {generated_text!r}")
 ```
 
+!!! tip
+    To speed up beam search, pass all prompts in one call and set `max_num_seqs` to at least `beam_width` times the number of prompts (or times `concurrency_limit`, if set).
+    For hybrid models such as Qwen3.5, also set [`prefix_match_unit`](../features/automatic_prefix_caching.md) (for example, `64`) so that more of each beam is reused from the prefix cache.
+
 ### `LLM.chat`
 
 The [chat][vllm.LLM.chat] method implements chat functionality on top of [generate][vllm.LLM.generate].
