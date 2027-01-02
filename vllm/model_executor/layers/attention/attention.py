@@ -753,6 +753,15 @@ class Attention(nn.Module, AttentionLayerBase):
                 # target alone, so fit the draft page inside the hybrid page.
                 shared_page = hybrid_page
             page_budget = shared_page or sw_per_token * block_size
+            # Window managers need block-aligned cache hits, so a draft page
+            # must not outgrow an explicit prefix match unit.
+            cache_config = vllm_config.cache_config
+            if (
+                self.is_draft_layer
+                and cache_config.enable_prefix_caching
+                and (match_unit := cache_config.prefix_match_unit) is not None
+            ):
+                page_budget = min(page_budget, sw_per_token * match_unit)
             sw_block_size = _largest_kernel_block_within(
                 self.attn_backend,
                 sw_per_token,

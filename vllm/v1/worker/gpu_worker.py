@@ -1051,7 +1051,10 @@ class Worker(WorkerBase):
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
-        return self.model_runner.get_kv_cache_layer_configs()
+        # Match cache binding. Backends consult the active layer registry
+        # for head counts when selecting the supported kernel block sizes.
+        with set_current_vllm_config(self.vllm_config):
+            return self.model_runner.get_kv_cache_layer_configs()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.
