@@ -5,8 +5,13 @@
 # Base tests: tests/basic_correctness/cpu_offload/test_cpu_offload.py
 
 import pytest
+import torch
 
 from tests.quantization.utils import is_quant_method_supported
+from vllm.model_executor.model_loader.utils import device_loading_context
+from vllm.model_executor.offloader.uva import UVAOffloader
+from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 
 from ..utils import compare_two_settings
 
@@ -72,3 +77,29 @@ def test_cpu_offload_compressed_tensors(monkeypatch):
         max_wait_seconds=480,
         include_seeded_sampling=False,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA UVA")
+@pytest.mark.parametrize("repack_grows_weight", [False, True])
+def test_uva_offload_after_weight_repack(repack_grows_weight):
+    device = torch.device("cuda")
+    layer = torch.nn.Linear(4, 4, bias=False, device=device)
+    offloader = UVAOffloader(cpu_offload_max_bytes=4096)
+    if not (offloader.uva_offloading and offloader.pin_memory):
+        pytest.skip("Requires UVA offloading with pinned memory")
+    offloader.wrap_modules(module for module in (layer,))
+    initial_storage = layer.weight.untyped_storage().data_ptr()
+
+    size = 8 if repack_grows_weight else 4
+    repacked_weight = torch.ones((size, 4), device=device)
+    with device_loading_context(layer, device):
+        replace_parameter(layer, "weight", repacked_weight)
+        processed_storage = layer.weight.untyped_storage().data_ptr()
+
+    restored_storage = layer.weight.untyped_storage().data_ptr()
+    if repack_grows_weight:
+        assert processed_storage == repacked_weight.untyped_storage().data_ptr()
+        assert restored_storage != processed_storage
+    else:
+        assert restored_storage == processed_storage == initial_storage
+    torch.testing.assert_close(layer.weight, repacked_weight, rtol=0, atol=0)
