@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -1289,6 +1290,63 @@ def test_modelopt_w8a16_fp8_checkpoint(tmp_path, vllm_runner, backend):
             )
         )
     torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_quant_method_supported("modelopt"),
+    reason="FP8 Marlin needs an NVIDIA GPU",
+)
+@pytest.mark.parametrize("scheme", ["pc-pt", "pb-wo"])
+def test_modelopt_fp8_marlin_checkpoint(tmp_path, vllm_runner, example_prompts, scheme):
+    """Per-channel and block FP8 checkpoints load on Marlin, the default kernel
+    below SM89, and match a checkpoint holding their dequantized weights."""
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoConfig
+
+    model_path = _snapshot_download_or_skip(f"vllm/qwen2.5-0.5b-modelopt-fp8-{scheme}")
+    weights = load_file(os.path.join(model_path, "model.safetensors"))
+    for name in [name for name in weights if name.endswith(".weight_scale")]:
+        scale = weights.pop(name)
+        if scale.dim() == 4:  # [out_blocks, 1, in_blocks, 1]
+            scale = scale.expand(-1, 128, -1, 128).flatten(2).flatten(0, 1)
+        else:
+            scale = scale.unsqueeze(1)
+        weight_name = name.removesuffix("_scale")
+        weights[weight_name] = (weights[weight_name].float() * scale).bfloat16()
+    config = AutoConfig.from_pretrained(model_path)
+    del config.quantization_config
+    config.save_pretrained(tmp_path)
+    save_file(weights, tmp_path / "model.safetensors", {"format": "pt"})
+
+    def kernel_names(model):
+        return {
+            type(module.quant_method.kernel).__name__
+            for module in model.modules()
+            if isinstance(getattr(module, "quant_method", None), ModelOptLinearMethod)
+        }
+
+    outputs = []
+    for path in (model_path, str(tmp_path)):
+        with vllm_runner(
+            path,
+            tokenizer_name=model_path,
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=512,
+            max_num_seqs=8,
+            gpu_memory_utilization=0.4,
+            kernel_config={"linear_backend": "marlin", "enable_jit_warmup": False},
+        ) as llm:
+            if path == model_path:
+                (kernels,) = llm.apply_model(kernel_names)
+                assert kernels == {"MarlinFp8LinearKernel"}
+            outputs.append(llm.generate_greedy_logprobs(example_prompts, 32, 5))
+    check_logprobs_close(
+        outputs_0_lst=outputs[1],
+        outputs_1_lst=outputs[0],
+        name_0="dequantized",
+        name_1="marlin",
+    )
 
 
 def test_modelopt_nested_mixed_checkpoint(tmp_path, monkeypatch, vllm_runner):
