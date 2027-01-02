@@ -82,7 +82,9 @@ def test_parse_2d_audio_is_one_item(use_torch):
     """
     audio = torch.zeros(16, 2) if use_torch else np.zeros((16, 2))
 
-    items = MultiModalDataParser().parse_mm_data({"audio": audio})["audio"]
+    items = MultiModalDataParser(target_channels=None).parse_mm_data({"audio": audio})[
+        "audio"
+    ]
 
     assert len(items) == 1
     assert items.get(0).shape == (16, 2)
@@ -460,3 +462,76 @@ def test_cached_audio_items_preserve_positions_during_resampling():
     assert items.get(2) is None
     assert len(items.get(1)) == 32
     np.testing.assert_array_equal(items.get(3), waveform)
+
+
+@pytest.mark.parametrize("method", ["scipy", "torchaudio", "pyav", "soxr"])
+@pytest.mark.parametrize("orig_sr", [48000, 8000, 16000])
+@pytest.mark.parametrize("num_channels", [1, 2])
+def test_audio_resampling_preserves_equivalent_channel_layouts(
+    method: str, orig_sr: int, num_channels: int
+):
+    """Changing a supported array layout must not change the audio duration."""
+    samples = np.arange(orig_sr // 10, dtype=np.float32) / orig_sr
+    waveform = np.stack(
+        [
+            np.sin(2 * np.pi * (220 + 110 * channel) * samples)
+            for channel in range(num_channels)
+        ]
+    )
+    parser = MultiModalDataParser(
+        target_sr=16000, target_channels=1, audio_resample_method=method
+    )
+    items = parser.parse_mm_data(
+        {"audio": [(waveform, orig_sr), (waveform.T, orig_sr)]}
+    )["audio"]
+
+    assert isinstance(items, AudioProcessorItems)
+    assert items.get_count() == 2
+    assert items.get_audio_length(0) == items.get_audio_length(1) == 1600
+    np.testing.assert_array_equal(items.get(0), items.get(1))
+
+
+def test_parse_audio_tuple_converts_list_and_tensor():
+    """`(list, sr)` and `(tensor, sr)` normalize to NumPy like bare items."""
+    parser = MultiModalDataParser(target_sr=16000)
+
+    list_wav = [0.0, 0.5, -0.5, 1.0]
+    parsed_list = parser.parse_mm_data({"audio": [(list_wav, 16000)]})["audio"].get(0)
+    assert isinstance(parsed_list, np.ndarray)
+    np.testing.assert_array_equal(parsed_list, list_wav)
+
+    float_stereo = torch.tensor(
+        [[1.0, 0.0, -1.0, 0.5], [0.5, 1.0, 0.0, 0.5]], dtype=torch.float32
+    )
+    parsed_float = parser.parse_mm_data({"audio": [(float_stereo, 16000)]})[
+        "audio"
+    ].get(0)
+    assert isinstance(parsed_float, np.ndarray)
+    np.testing.assert_allclose(parsed_float, [0.75, 0.5, -0.5, 0.5])
+
+    int16_stereo = torch.tensor(
+        [[100, -100, 200, 0], [200, 100, 0, 400]], dtype=torch.int16
+    )
+    parsed_int16 = parser.parse_mm_data({"audio": [(int16_stereo, 16000)]})[
+        "audio"
+    ].get(0)
+    assert isinstance(parsed_int16, np.ndarray)
+    np.testing.assert_allclose(parsed_int16, [150.0, 0.0, 100.0, 200.0])
+
+
+def test_pyav_resampling_accepts_contiguous_time_first_stereo():
+    """PyAV resampling accepts C-contiguous `(time, channels)` float32 audio."""
+    samples = np.arange(4800, dtype=np.float32) / 48000
+    channels_first = np.stack(
+        [np.sin(2 * np.pi * 220 * samples), np.sin(2 * np.pi * 330 * samples)]
+    )
+    time_first = np.ascontiguousarray(channels_first.T)
+    parser = MultiModalDataParser(target_sr=16000, audio_resample_method="pyav")
+
+    items = parser.parse_mm_data(
+        {"audio": [(channels_first, 48000), (time_first, 48000)]}
+    )["audio"]
+
+    assert isinstance(items, AudioProcessorItems)
+    assert items.get_audio_length(0) == items.get_audio_length(1) == 1600
+    np.testing.assert_array_equal(items.get(0), items.get(1))

@@ -520,7 +520,7 @@ class Dots3NoteProcessingInfo(BaseProcessingInfo):
 
     def get_data_parser(self) -> MultiModalDataParser:
         sample_rate = int((self.audio_config or {}).get("sampling_rate", 16000))
-        return MultiModalDataParser(target_sr=float(sample_rate), target_channels=1)
+        return MultiModalDataParser(target_sr=float(sample_rate))
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         limits: dict[str, int | None] = {}

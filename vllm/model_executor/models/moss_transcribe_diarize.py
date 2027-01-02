@@ -493,7 +493,6 @@ class MossTranscribeDiarizeProcessingInfo(BaseProcessingInfo):
         feature_extractor = self.get_feature_extractor()
         return MossTranscribeDiarizeMultiModalDataParser(
             target_sr=feature_extractor.sampling_rate,
-            target_channels=1,
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 

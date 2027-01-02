@@ -153,14 +153,9 @@ class UltravoxProcessingInfo(BaseProcessingInfo):
 
         return UltravoxMultiModalDataParser(
             target_sr=feature_extractor.sampling_rate,
-            target_channels=self.get_target_channels(),
             expected_hidden_size=self._get_expected_hidden_size(),
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
-
-    def get_target_channels(self) -> int:
-        """Return target audio channels for Ultravox models (mono)."""
-        return 1
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None}

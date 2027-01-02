@@ -690,7 +690,6 @@ class WhisperProcessingInfo(BaseProcessingInfo):
 
         return MultiModalDataParser(
             target_sr=feature_extractor.sampling_rate,
-            target_channels=self.get_target_channels(),
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 
@@ -706,10 +705,6 @@ class WhisperProcessingInfo(BaseProcessingInfo):
         feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
-
-    def get_target_channels(self) -> int:
-        """Return target audio channels for Whisper models (mono)."""
-        return 1
 
     def get_num_audio_tokens(self) -> int:
         return self.get_hf_config().max_source_positions

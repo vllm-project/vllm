@@ -543,7 +543,6 @@ class FunAudioChatProcessingInfo(BaseProcessingInfo):
     def get_data_parser(self):
         return MultiModalDataParser(
             target_sr=int(self.feature_extractor.sampling_rate),
-            target_channels=self.get_target_channels(),
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 
@@ -635,9 +634,6 @@ class FunAudioChatProcessingInfo(BaseProcessingInfo):
         if validate and isinstance(audio_items, AudioProcessorItems):
             self.validate_waveform_budget(len(audio_items), audio_items=audio_items)
         return mm_items
-
-    def get_target_channels(self) -> int:
-        return 1
 
     def get_mm_max_tokens_per_item(
         self,
