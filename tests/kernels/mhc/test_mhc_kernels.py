@@ -966,6 +966,32 @@ def test_mhc_boundary_correctness(num_tokens):
 
 
 @pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
+@pytest.mark.parametrize("num_tokens", [1, 98])
+def test_mhc_boundary_keeps_the_fp32_weight(num_tokens):
+    """The post mixes are far closer to FP64 than TF32 mixer weights allow."""
+    if mhc_boundary_weight(5120, 4, torch.device(DEVICE)) is None:
+        pytest.skip("The CuTe DSL mHC boundary needs SM90 or SM100 and CuTe DSL")
+    set_random_seed(0)
+    from vllm.models.deepseek_v41.nvidia.ops.mhc_boundary import (
+        mhc_shifted_post_pre_boundary,
+        prepare_boundary_weight,
+    )
+
+    args, _ = _shifted_post_pre_case(num_tokens, 5120)
+    fn, scale, base, rms_eps, _, post_mult = args[5:11]
+    boundary_args = list(args)
+    boundary_args[5] = prepare_boundary_weight(fn)
+    outputs = mhc_shifted_post_pre_boundary(*boundary_args)
+    assert outputs is not None
+    residual, post_mix = outputs[0].flatten(1).double(), outputs[1].double()
+    rstd = (residual.square().mean(-1, keepdim=True) + rms_eps).rsqrt()
+    mixes = (residual @ fn[4:8].double().T) * rstd * scale[1].double()
+    expected = (mixes + base[4:8].double()).sigmoid() * post_mult
+    error = (post_mix.view_as(expected) - expected).norm() / expected.norm()
+    assert error < 1e-6
+
+
+@pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
 def test_mhc_boundary_warmup_enables_capture():
     hidden, num_tokens = 5120, 29
     if mhc_boundary_weight(hidden, 4, torch.device(DEVICE)) is None:

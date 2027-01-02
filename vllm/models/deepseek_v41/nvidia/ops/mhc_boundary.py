@@ -8,13 +8,13 @@ The hidden dimension is split into one slice per CTA of a cluster (`BoundaryLayo
 16 on SM100 and on SM90 GPUs that launch 16-CTA clusters, else 8). For every token, a
 slice's CTA updates its part of the residual stream, collapses it with the lagged
 pre-mix, and multiplies the updated residual with its slice of the mixer weight on
-BF16 tensor cores. The weight is rounded to TF32 and split into BF16 high and low parts
-that sum to it exactly (`prepare_boundary_weight`), so every product equals the TF32
-product of DeepGEMM's Mega mHC. A cluster owns a tile of tokens and its CTAs push their
-partial mixes and sums of squares to the CTA that owns the token through distributed
-shared memory. SM90 runs the same kernel with each packed FP32 pair of the elementwise
-passes as two scalar operations of the same rounding (packed FP32 arithmetic is
-SM100's).
+BF16 tensor cores. The FP32 weight is split into BF16 high and low parts
+(`prepare_boundary_weight`), which keep about 17 of its 24 significant bits; the TF32
+products of DeepGEMM's Mega mHC keep 11. A cluster owns a tile of tokens and its CTAs
+push their partial mixes and sums of squares to the CTA that owns the token through
+distributed shared memory. SM90 runs the same kernel with each packed FP32 pair of the
+elementwise passes as two scalar operations of the same rounding (packed FP32
+arithmetic is SM100's).
 
 The weight fragments stream from global memory (L2) straight into the mma operands
 instead of being staged in shared memory, so a CTA needs at most ~110 KB of shared
@@ -1206,8 +1206,8 @@ def prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
     """`fn [24, 4 * hidden]` -> int32 mma A fragments `[cluster slices, k16 steps, 3
     m16 tiles, 32 lanes, 4]`.
 
-    The weight is rounded to TF32 (nearest, ties away, as the TF32 tensor-core path) and
-    split into BF16 high and low parts whose sum is exact; the 4 words of (m tile, lane)
+    The weight is split into its BF16 value and the BF16 value of the remainder, about
+    17 significant bits together; the 4 words of (m tile, lane)
     are the lane's A fragment of that m16 tile of the stacked `[high; low]` rows, so a
     warp loads one m tile of one k16 step as 512 contiguous bytes. k16 step
     `8 c + kb` of a slice is chunk `c` (hidden `[32 c, 32 c + 32)`), stream `kb
@@ -1219,10 +1219,8 @@ def prepare_boundary_weight(fn: torch.Tensor) -> torch.Tensor:
     assert layout is not None
     cluster = layout.cluster
     S = hidden // cluster
-    bits = fn.contiguous().view(torch.int32)
-    rounded = ((bits + 0x1000) & -0x2000).view(torch.float32)
-    hi = rounded.to(torch.bfloat16)
-    lo = (rounded - hi.float()).to(torch.bfloat16)
+    hi = fn.to(torch.bfloat16)
+    lo = (fn - hi.float()).to(torch.bfloat16)
     pairs = torch.cat([hi, lo]).view(torch.int32)
     dev = fn.device
     rank = torch.arange(cluster, device=dev).view(-1, 1, 1, 1)
