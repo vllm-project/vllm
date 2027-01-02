@@ -141,6 +141,8 @@ def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
 # (remote region, local region, local cache group) of a pair of regions holding
 # the same layers. A region shared by several cache groups pairs once per group.
 RegionPair = tuple[int, int, int]
+_HandshakeResult = tuple[dict[tuple[int, int], str], float]
+_HandshakeFuture = Future[_HandshakeResult] | Future[None]
 
 
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
@@ -980,10 +982,11 @@ class NixlBaseConnectorWorker:
             thread_name_prefix="vllm-nixl-handshake-initiator",
         )
         self._ready_requests = queue.Queue[tuple[ReqId, ReqMeta]]()
-        self._handshake_futures: dict[
-            EngineId, Future[tuple[dict[tuple[int, int], str], float]]
-        ] = {}
-        # Protects _handshake_futures and _remote_agents.
+        self._handshake_futures: dict[EngineId, Future[_HandshakeResult]] = {}
+        # PP size and, for a speculative heartbeat, a signal to recheck
+        # the peer once its handshake has finished (successfully or not).
+        self._pending_push_pp: dict[EngineId, tuple[int, Future[None] | None]] = {}
+        # Protects pending handshakes and _remote_agents.
         self._handshake_lock = threading.RLock()
 
         # TTL-based eviction of stale remote engine state.
@@ -1110,7 +1113,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
-    ) -> tuple[dict[tuple[int, int], str], float]:
+    ) -> _HandshakeResult:
         """Do a NIXL handshake with a remote instance."""
         if self._is_csa_linear:
             assert self.transfer_topo is not None
@@ -1140,6 +1143,7 @@ class NixlBaseConnectorWorker:
             remote_tp_size, remote_dcp_size
         )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        notif_peers: dict[tuple[int, int], NixlAgentMetadata] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
         # Keep the lowest-RTT sample: hop cost is ~uniform across ranks, so a
@@ -1244,71 +1248,99 @@ class NixlBaseConnectorWorker:
                         f"received {metadata.engine_id}."
                     )
 
-                # Register Remote agent.
-                if notif_agents_only:
-                    remote_agent_name = self._add_notif_only_remote_agent(
-                        metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
-                    )
-                else:
-                    remote_agent_name = self.add_remote_agent(
-                        metadata,
-                        remote_rank,
-                        remote_tp_size,
-                        metadata.dcp_size,
-                        remote_pp_rank=remote_pp_rank,
-                        remote_pp_size=remote_pp_size,
-                    )
-                setup_agent_time = time.perf_counter()
-                logger.debug(
-                    "NIXL handshake: add agent took: %s (notif_agents_only=%s)",
-                    setup_agent_time - got_metadata_time,
-                    notif_agents_only,
-                )
                 remote_ranks = (remote_pp_rank, remote_rank)
-                remote_rank_to_agent_name[remote_ranks] = remote_agent_name
+                if notif_agents_only:
+                    # D must see all of P's stages before admitting any sender.
+                    notif_peers[remote_ranks] = metadata
+                    continue
+                remote_rank_to_agent_name[remote_ranks] = self.add_remote_agent(
+                    metadata,
+                    remote_rank,
+                    remote_tp_size,
+                    metadata.dcp_size,
+                    remote_pp_rank=remote_pp_rank,
+                    remote_pp_size=remote_pp_size,
+                )
+                logger.debug(
+                    "NIXL handshake: add agent took: %s",
+                    time.perf_counter() - got_metadata_time,
+                )
 
         assert best_offset is not None
+        if notif_agents_only:
+            remote_rank_to_agent_name = self._add_notif_only_remote_agents(
+                notif_peers, remote_tp_size
+            )
         return remote_rank_to_agent_name, best_offset
 
-    def _add_notif_only_remote_agent(
-        self,
-        metadata: NixlAgentMetadata,
-        remote_pp_rank: int,
-        remote_tp_size: int,
-        remote_dcp_size: int = 1,
-    ) -> str:
-        """Load a remote agent for notifs only on the push-mode decode side.
-
-        Skips descriptor setup but records engine info for block accounting,
-        and how many of the stage's ranks push to this one.
-        """
-        assert self.transfer_topo is not None
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
-        regions = {
-            (self._region_by_layer[name], group_by_layer[name])
-            for layer_names in metadata.region_members
-            for name in layer_names
-            if name in self._region_by_layer
-        }
-        senders = set[int]().union(
-            *self._tp_byte_ranges(
-                metadata, list(regions), remote_tp_size, 1, receiving=True
+    def _validate_stage_layers(
+        self, engine_id: EngineId, stage_layers: Collection[Collection[str]]
+    ) -> None:
+        if sorted(itertools.chain.from_iterable(stage_layers)) != sorted(
+            self._region_by_layer
+        ):
+            raise RuntimeError(
+                f"Engine {engine_id} (reported PP size {len(stage_layers)}) "
+                "must cover every local KV layer exactly once."
             )
-        )
-        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
-        self.transfer_topo.register_remote_engine(
-            metadata.engine_id,
-            EngineTransferInfo(
-                remote_tp_size=remote_tp_size,
-                remote_block_size=metadata.block_size,
-                remote_block_len=metadata.block_lens[0],
-                remote_physical_blocks_per_logical=max(
-                    metadata.physical_blocks_per_group, default=1
+
+    def _add_notif_only_remote_agents(
+        self,
+        peers: dict[tuple[int, int], NixlAgentMetadata],
+        remote_tp_size: int,
+    ) -> dict[tuple[int, int], str]:
+        """Register push producers only after validating the complete pipeline."""
+        assert self.transfer_topo is not None
+        first = next(iter(peers.values()))
+        engine_id = first.engine_id
+        stage_layers: dict[int, set[str]] = {}
+        stage_senders: dict[int, set[int]] = {}
+        for (pp_rank, _), metadata in peers.items():
+            pairs, _ = self._pair_regions(metadata, remote_pp_stage=True)
+            layers = set(itertools.chain.from_iterable(metadata.region_members))
+            if not layers:
+                raise RuntimeError(
+                    f"PP stage {pp_rank} of engine {engine_id} advertised no KV layers."
+                )
+            regions = {(local, group) for _, local, group in pairs}
+            senders = set[int]().union(
+                *self._tp_byte_ranges(
+                    metadata, list(regions), remote_tp_size, 1, receiving=True
+                )
+            )
+            if (
+                stage_layers.setdefault(pp_rank, layers) != layers
+                or stage_senders.setdefault(pp_rank, senders) != senders
+            ):
+                raise RuntimeError(
+                    f"The TP ranks of PP stage {pp_rank} of engine {engine_id} "
+                    "disagree on KV layers or senders."
+                )
+        self._validate_stage_layers(engine_id, stage_layers.values())
+
+        agents = {}
+        with contextlib.ExitStack() as rollback:
+            for ranks, metadata in peers.items():
+                agent = self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+                rollback.callback(self.nixl_wrapper.remove_remote_agent, agent)
+                agents[ranks] = agent
+            self.transfer_topo.register_remote_engine(
+                engine_id,
+                EngineTransferInfo(
+                    remote_tp_size=remote_tp_size,
+                    remote_block_size=first.block_size,
+                    remote_block_len=first.block_lens[0],
+                    remote_physical_blocks_per_logical=max(
+                        first.physical_blocks_per_group, default=1
+                    ),
+                    remote_dcp_size=first.dcp_size,
                 ),
-                remote_dcp_size=remote_dcp_size,
-            ),
-        )
-        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+            )
+            self._push_senders[engine_id] = {
+                rank: len(senders) for rank, senders in stage_senders.items()
+            }
+            rollback.pop_all()
+        return agents
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators
@@ -1424,17 +1456,40 @@ class NixlBaseConnectorWorker:
         dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
-    ) -> Future[tuple[dict[tuple[int, int], str], float]] | None:
+        *,
+        heartbeat: bool = False,
+    ) -> _HandshakeFuture | None:
         """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future.
-        Failures to handshake are logged and the request is marked as failed.
+        returned future. A push registration waiting on a heartbeat with
+        a different PP hint gets a wake-up only. The writer then rechecks
+        the peer with the registration's own PP size.
         """
         self._evict_stale_engines()
         with self._handshake_lock:
+            # Heartbeats inherit the first queued request's PP hint. Only
+            # PUSH_REG must agree with the pending or validated stage count.
+            if notif_agents_only and not heartbeat:
+                expected_pp, heartbeat_done = self._pending_push_pp.get(
+                    engine_id, (pp_size, None)
+                )
+                if engine_id in self._remote_agents:
+                    expected_pp = len(self._push_senders.get(engine_id, ()))
+                if pp_size != expected_pp:
+                    if heartbeat_done is not None:
+                        return heartbeat_done
+                    # Fail only this request, keeping the peer for its other users.
+                    failed = Future[_HandshakeResult]()
+                    failed.set_exception(
+                        RuntimeError(
+                            f"Conflicting PP size for engine {engine_id}: "
+                            f"expected {expected_pp}, got {pp_size}."
+                        )
+                    )
+                    return failed
             if engine_id in self._remote_agents:
                 return None
             fut = self._handshake_futures.get(engine_id)
@@ -1451,13 +1506,15 @@ class NixlBaseConnectorWorker:
                 notif_agents_only,
             )
             self._handshake_futures[engine_id] = fut
+            heartbeat_done = Future[None]() if notif_agents_only and heartbeat else None
+            if notif_agents_only:
+                self._pending_push_pp[engine_id] = (pp_size, heartbeat_done)
 
-            def done_callback(
-                f: Future[tuple[dict[tuple[int, int], str], float]],
-                eid=engine_id,
-            ):
+            def done_callback(f: Future[_HandshakeResult], eid=engine_id):
                 with self._handshake_lock:
                     del self._handshake_futures[eid]
+                    if notif_agents_only:
+                        del self._pending_push_pp[eid]
                     try:
                         remote_agents, clock_offset = f.result()
                         self._remote_agents[eid] = remote_agents
@@ -1477,6 +1534,8 @@ class NixlBaseConnectorWorker:
                         )
                         # Count once per handshake, regardless of waiting requests.
                         self.xfer_stats.record_failed_handshake()
+                if heartbeat_done is not None:
+                    heartbeat_done.set_result(None)
 
             fut.add_done_callback(done_callback)
             return fut
@@ -2243,13 +2302,8 @@ class NixlBaseConnectorWorker:
             )
         # Checked whenever every stage is known, so a retried handshake
         # checks again.
-        if len(stages) == pp_size and sorted(
-            name for s in stages.values() for name in s.layers
-        ) != sorted(self._region_by_layer):
-            raise RuntimeError(
-                f"The {pp_size} PP stages of engine {engine_id} do not hold "
-                "every local KV layer exactly once."
-            )
+        if len(stages) == pp_size:
+            self._validate_stage_layers(engine_id, [s.layers for s in stages.values()])
         return stages[pp_rank]
 
     def _single_remote_stage(self, engine_id: EngineId) -> _RemoteStage:
@@ -2866,6 +2920,7 @@ class NixlBaseConnectorWorker:
                     hb_info.dcp_size,
                     hb_info.pp_size,
                     self._hb_handshake_notif_only,
+                    heartbeat=True,
                 )
                 is not None
             ):

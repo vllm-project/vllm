@@ -123,6 +123,7 @@ def _worker(
     worker._group_spec_types = tuple(
         type(spec) for spec in worker._layer_specs.values()
     )
+    worker._has_mamba = MambaSpec in worker._group_spec_types
     worker.source_ranks = {}
     worker._remote_block_splits = {}
     worker.kv_cache_layout = "LBHNC"
@@ -471,7 +472,12 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
         worker = _worker(d_rank, d_tp, layers)
         worker.nixl_wrapper = MagicMock()
         worker._push_senders = defaultdict(dict)
-        worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
+        assert worker.transfer_topo is not None
+        peers = {
+            (0, rank): _remote_meta(worker, p_tp)
+            for rank in worker.transfer_topo.handshake_target_ranks(p_tp)
+        }
+        worker._add_notif_only_remote_agents(peers, p_tp)
         assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
 
 
