@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, VllmConfig, replace
@@ -435,3 +436,91 @@ def vllm_runner_kwargs(args: ArgsTest) -> dict[str, Any]:
     )
     kwargs.update(args.engine_kwargs)
     return kwargs
+
+
+@single_gpu_only
+def test_mamba_draft_model_restores_state_across_rounds(tmp_path):
+    """Recurrent standalone draft models must restore their step-0 checkpoint
+    between verification rounds so later-round acceptance stays intact and
+    concurrent batches match greedy non-speculative outputs."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from vllm import LLM
+    from vllm.inputs import TokensPrompt
+
+    torch.manual_seed(0)
+    cfg = AutoConfig.for_model(
+        "nemotron_h",
+        vocab_size=1024,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=32,
+        layers_block_type=["mamba", "attention"],
+        ssm_state_size=16,
+        mamba_num_heads=8,
+        mamba_head_dim=32,
+        n_groups=1,
+    )
+    model_dir = str(tmp_path / "tiny_nemotron_h")
+    AutoModelForCausalLM.from_config(cfg).to(torch.float32).save_pretrained(model_dir)
+
+    gen = torch.Generator().manual_seed(1)
+    prompts = [
+        TokensPrompt(prompt_token_ids=torch.randint(3, 1000, (40,), generator=gen).tolist())
+        for _ in range(4)
+    ]
+    sp = SamplingParams(
+        temperature=0.0,
+        max_tokens=25,
+        ignore_eos=True,
+        detokenize=False,
+        logprobs=5,
+    )
+    common_kwargs = dict(
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=1024,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.2,
+        kv_cache_memory_bytes=2**28,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        async_scheduling=False,
+    )
+
+    ref_llm = LLM(model_dir, **common_kwargs)
+    ref_outputs = [
+        (list(out.outputs[0].token_ids), out.outputs[0].text, out.outputs[0].logprobs)
+        for out in ref_llm.generate(prompts, sp)
+    ]
+    del ref_llm
+    torch.cuda.empty_cache()
+
+    spec_llm = LLM(
+        model_dir,
+        **common_kwargs,
+        disable_log_stats=False,
+        speculative_config={
+            "method": "draft_model",
+            "model": model_dir,
+            "num_speculative_tokens": 3,
+        },
+    )
+    spec_outputs = [
+        (list(out.outputs[0].token_ids), out.outputs[0].text, out.outputs[0].logprobs)
+        for out in spec_llm.generate(prompts, sp)
+    ]
+    acceptance_rate = compute_acceptance_rate(spec_llm.get_metrics())
+    del spec_llm
+    torch.cuda.empty_cache()
+
+    check_logprobs_close(
+        outputs_0_lst=ref_outputs,
+        outputs_1_lst=spec_outputs,
+        name_0="reference",
+        name_1="speculative",
+    )
+    assert acceptance_rate >= 0.95, f"Expected acceptance_rate >= 0.95, got {acceptance_rate:.3f}"

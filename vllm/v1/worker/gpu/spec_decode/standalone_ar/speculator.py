@@ -13,6 +13,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
@@ -25,6 +26,10 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
+)
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.mamba_rollback import (
+    MambaDraftRollbackManager,
+    build_non_spec_draft_vllm_config,
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
@@ -57,6 +62,15 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         )
         self.expanded_slot_mappings: torch.Tensor
         self.supports_mm_inputs = False
+        self._mamba_rollback: MambaDraftRollbackManager | None = None
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self._mamba_rollback is not None:
+            self._mamba_rollback.add_request(req_index)
+
+    def reset_state(self) -> None:
+        if self._mamba_rollback is not None:
+            self._mamba_rollback.reset_state()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # The expanded prefill adds a correction token to each request.
@@ -73,9 +87,14 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
-        if self.speculative_config.kv_cache_dtype is not None:
-            return self._draft_vllm_config
-        return self.vllm_config
+        base_cfg = (
+            self._draft_vllm_config
+            if self.speculative_config.kv_cache_dtype is not None
+            else self.vllm_config
+        )
+        if self._mamba_rollback is not None:
+            return build_non_spec_draft_vllm_config(base_cfg)
+        return base_cfg
 
     def set_attn(
         self,
@@ -99,9 +118,23 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.max_num_tokens + self.max_num_reqs,
             self.device,
         )
+        if self._mamba_rollback is not None:
+            self._mamba_rollback.set_attn(kv_cache_config)
 
     def _prefill_capture_slot_mappings(self) -> torch.Tensor:
         return self.expanded_slot_mappings
+
+    def load_model(self, target_model: nn.Module) -> None:
+        super().load_model(target_model)
+        self._mamba_rollback = MambaDraftRollbackManager.maybe_create(
+            vllm_config=self.vllm_config,
+            attn_vllm_config=build_non_spec_draft_vllm_config(self._draft_vllm_config),
+            draft_attn_layer_names=self.draft_attn_layer_names,
+            max_num_reqs=self.max_num_reqs,
+            num_speculative_steps=self.num_speculative_steps,
+            max_model_len=self.max_model_len,
+            device=self.device,
+        )
 
     def load_draft_model(
         self,
@@ -123,9 +156,12 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.parallel_config.data_parallel_index
         )
         self._draft_vllm_config = draft_vllm_config
+        # Build a shallow execution view with speculation and ReplaySSM
+        # disabled without re-running engine-level VllmConfig validation.
+        draft_model_vllm_config = build_non_spec_draft_vllm_config(draft_vllm_config)
         with set_model_tag("draft_model"):
             return get_model(
-                vllm_config=draft_vllm_config,
+                vllm_config=draft_model_vllm_config,
                 prefix="draft_model",
                 load_config=get_draft_load_config(draft_vllm_config),
             )
@@ -262,6 +298,14 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
+        if self._mamba_rollback is not None and attn_metadata is not None:
+            assert self.block_tables is not None
+            self._mamba_rollback.sync_decode_block_boundary(
+                self.block_tables,
+                self.idx_mapping[:num_reqs],
+                self.input_buffers.seq_lens[:num_reqs],
+                self.current_draft_step,
+            )
         hidden_states = self._run_model(
             self.input_buffers.input_ids[:num_tokens_padded],
             self.input_buffers.positions[:num_tokens_padded],
@@ -287,6 +331,14 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             draft_tokens.unsqueeze(1),
         )
         self.input_buffers.input_ids[:num_reqs].copy_(draft_tokens.int())
+        if self._mamba_rollback is not None and attn_metadata is not None:
+            assert self.block_tables is not None
+            self._mamba_rollback.save_checkpoints(
+                self.block_tables,
+                self.idx_mapping[:num_reqs],
+                self.input_buffers.seq_lens[:num_reqs],
+                self.current_draft_step,
+            )
         # Device-side limit: graph replays see an auto-fit reduction, no host sync.
         torch.clamp(
             self.input_buffers.positions[:num_reqs] + 1,
@@ -358,24 +410,63 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             )
             self._sample_prefill_drafts(hidden_states, input_batch.positions, num_reqs)
         else:
-            total_expanded = prepare_prefill_inputs(
-                input_buffers=self.input_buffers,
-                input_batch=input_batch,
-                last_sampled=last_sampled,
-                num_rejected=num_rejected,
-                expanded_input_ids=self.expanded_input_ids,
-                expanded_positions=self.expanded_positions,
-                last_token_indices=self.last_token_indices,
-                max_num_reqs=self.max_num_reqs,
-                max_model_len=self.max_model_len,
+            block_tables = self.block_tables
+            assert block_tables is not None
+            kv_cache_config = self.kv_cache_config
+            assert kv_cache_config is not None
+            mamba_step0_ctx = (
+                self._mamba_rollback.prepare_step0(
+                    input_batch=input_batch,
+                    input_buffers=self.input_buffers,
+                    last_sampled=last_sampled,
+                    num_rejected=num_rejected,
+                    idx_mapping=self.idx_mapping[:num_reqs],
+                    expanded_input_ids=self.expanded_input_ids,
+                    expanded_positions=self.expanded_positions,
+                    expanded_slot_mappings=self.expanded_slot_mappings,
+                    last_token_indices=self.last_token_indices,
+                    arange_gpu=self.arange_gpu,
+                    block_tables=block_tables,
+                    kv_cache_config=kv_cache_config,
+                    attn_groups=self.attn_groups,
+                    draft_is_prefilling=self.draft_is_prefilling,
+                    draft_max_seq_len=self.draft_max_seq_len,
+                    draft_seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+                    dp_size=self.dp_size,
+                    dp_rank=self.dp_rank,
+                    dummy_run=dummy_run,
+                    run_model=self._run_model,
+                )
+                if self._mamba_rollback is not None
+                else None
             )
-            max_query_len = int(input_batch.num_scheduled_tokens.max())
-            uniform_token_count = get_uniform_decode_token_count(
-                num_reqs,
-                total_expanded,
-                max_query_len + 1,
-                input_batch.decode_graph_eligible,
-            )
+            if mamba_step0_ctx is not None:
+                total_expanded = mamba_step0_ctx.total_expanded
+                query_start_loc_cpu = mamba_step0_ctx.query_start_loc_cpu
+                uniform_token_count = None
+            else:
+                total_expanded = prepare_prefill_inputs(
+                    input_buffers=self.input_buffers,
+                    input_batch=input_batch,
+                    last_sampled=last_sampled,
+                    num_rejected=num_rejected,
+                    expanded_input_ids=self.expanded_input_ids,
+                    expanded_positions=self.expanded_positions,
+                    last_token_indices=self.last_token_indices,
+                    max_num_reqs=self.max_num_reqs,
+                    max_model_len=self.max_model_len,
+                )
+                max_query_len = int(input_batch.num_scheduled_tokens.max())
+                uniform_token_count = get_uniform_decode_token_count(
+                    num_reqs,
+                    total_expanded,
+                    max_query_len + 1,
+                    input_batch.decode_graph_eligible,
+                )
+                query_start_loc_cpu = (
+                    input_batch.query_start_loc_np[: num_reqs + 1]
+                    + self.arange_np[: num_reqs + 1]
+                )
             # Standalone AR prefill adds a correction-token slot per request,
             # so it needs a separate DP sync for the expanded batch.
             prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
@@ -385,7 +476,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 uniform_token_count=uniform_token_count,
                 dp_size=self.dp_size,
                 dp_rank=self.dp_rank,
-                need_eager=is_profile,
+                need_eager=is_profile or self._mamba_rollback is not None,
             )
             num_tokens_across_dp = (
                 prefill_batch_sync.num_tokens_across_dp
@@ -393,15 +484,9 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 else None
             )
 
-            block_tables = self.block_tables
-            assert block_tables is not None
             num_tokens = prefill_batch_desc.num_tokens
             num_reqs_padded = prefill_batch_desc.num_reqs or num_reqs
 
-            query_start_loc_cpu = (
-                input_batch.query_start_loc_np[: num_reqs + 1]
-                + self.arange_np[: num_reqs + 1]
-            )
             slot_mappings = block_tables.compute_slot_mappings(
                 self.idx_mapping[:num_reqs_padded],
                 self.input_buffers.query_start_loc[: num_reqs_padded + 1],
@@ -417,10 +502,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 step=0,
                 slot_mappings=slot_mappings,
             )
-            kv_cache_config = self.kv_cache_config
-            assert kv_cache_config is not None
             prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
-                slot_mappings, self.kv_cache_config
+                slot_mappings, kv_cache_config
             )
             if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.prefill_cudagraph_manager is not None
@@ -433,6 +516,17 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                     prefill_slot_maps_by_layer,
                     num_tokens_across_dp,
                     prefill_batch_desc.cg_mode,
+                )
+            if mamba_step0_ctx is not None:
+                assert self._mamba_rollback is not None
+                self._mamba_rollback.finish_step0(
+                    ctx=mamba_step0_ctx,
+                    input_batch=input_batch,
+                    block_tables=block_tables,
+                    idx_mapping=self.idx_mapping[:num_reqs],
+                    seq_lens=self.input_buffers.seq_lens[:num_reqs],
+                    step_gpu=self.current_draft_step,
+                    num_speculative_tokens=num_speculative_tokens,
                 )
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
