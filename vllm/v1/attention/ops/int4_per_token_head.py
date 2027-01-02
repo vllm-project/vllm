@@ -417,19 +417,20 @@ def _attn_packed(
         + query_offset_1[:, None] * query_stride_1
     )
     q_mask = query_mask_0[:, None] & query_mask_1[:, None]
+    q_dtype = query_ptr.dtype.element_ty
     Q_s0 = tl.load(
         query_ptr + q_base + offs_s0[None, :],
         mask=mask_s0[None, :] & q_mask,
         other=0.0,
-    ).to(tl.float32)
+    )
     Q_s1 = tl.load(
         query_ptr + q_base + offs_s1[None, :],
         mask=mask_s1[None, :] & q_mask,
         other=0.0,
-    ).to(tl.float32)
+    )
 
-    # INT4 asymmetric correction needs sum(Q) per row.
-    Q_sum = tl.sum(Q_s0, axis=1) + tl.sum(Q_s1, axis=1)
+    # INT4 asymmetric correction needs sum(Q) per row in fp32.
+    Q_sum = tl.sum(Q_s0.to(tl.float32), axis=1) + tl.sum(Q_s1.to(tl.float32), axis=1)
 
     block_table_offset = seq_idx * block_table_stride
 
@@ -501,14 +502,15 @@ def _attn_packed(
             mask=packed_dim_mask[None, :] & tile_mask[:, None],
             other=0,
         )
-        # Dequantize KV.  INT4 unpacks nibbles as plain uint [0..15];
-        # the zero-point is applied on the score side.
+        # Dequantize KV.  INT4 nibbles are exact integers in [0..15], which
+        # are bit-exact in bf16/fp16; casting to q_dtype dispatches Q@K and
+        # P@V onto native low-precision Tensor Cores with fp32 accumulation.
         K_s0_u, K_s1_u = unpack_int4_nibbles(K_packed)
-        K_s0 = K_s0_u.to(tl.float32)
-        K_s1 = K_s1_u.to(tl.float32)
+        K_s0 = K_s0_u.to(q_dtype)
+        K_s1 = K_s1_u.to(q_dtype)
         V_s0_u, V_s1_u = unpack_int4_nibbles(V_packed)
-        V_s0 = V_s0_u.to(tl.float32)
-        V_s1 = V_s1_u.to(tl.float32)
+        V_s0 = V_s0_u.to(q_dtype)
+        V_s1 = V_s1_u.to(q_dtype)
 
         ks_idx = (
             physical_block_idx * stride_ks_blk
@@ -582,10 +584,18 @@ def _attn_packed(
 
         # Fuse v per-(token, head) scale into P.  INT4 also subtracts
         # the v-zero-point contribution from each stream once.
-        P_v = (P * v_token_head_scales[None, :]).to(tl.float32)
-        Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
-        acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
-        acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
+        P_v_f32 = (P * v_token_head_scales[None, :]).to(tl.float32)
+        Pv_zp_sum = tl.sum(P_v_f32 * v_zp[None, :], axis=1)
+        if q_dtype == tl.float16:
+            # Normalize per-tile max scale to prevent fp16 subnormal underflow.
+            v_sc_max = tl.maximum(tl.max(v_token_head_scales, axis=0), 1e-12)
+            P_v_dot = (P_v_f32 / v_sc_max).to(tl.float16)
+            acc_s0 += tl.dot(P_v_dot, V_s0) * v_sc_max - Pv_zp_sum[:, None]
+            acc_s1 += tl.dot(P_v_dot, V_s1) * v_sc_max - Pv_zp_sum[:, None]
+        else:
+            P_v_dot = P_v_f32.to(q_dtype)
+            acc_s0 += tl.dot(P_v_dot, V_s0) - Pv_zp_sum[:, None]
+            acc_s1 += tl.dot(P_v_dot, V_s1) - Pv_zp_sum[:, None]
 
     # Epilogue.  2D writes the final output with optional FP8 clamp;
     # 3D writes the per-segment partials (output / max / expsum) for
