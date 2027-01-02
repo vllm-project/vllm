@@ -1079,6 +1079,11 @@ def masked_moe_sum(
     output: torch.Tensor,  # (M, K)
 ) -> None:
     M, topk, K = intermediate.shape
+    # The kernel uses flat offsets, so a wrong shape is misread or overrun.
+    assert topk_ids is None or topk_ids.shape == (M, topk), (
+        f"topk_ids {tuple(topk_ids.shape)} != {(M, topk)}"
+    )
+    assert output.shape == (M, K), f"output {tuple(output.shape)} != {(M, K)}"
     BLOCK_K = 1024
     grid = (M, triton.cdiv(K, BLOCK_K))
     _masked_topk_sum_kernel[grid](
