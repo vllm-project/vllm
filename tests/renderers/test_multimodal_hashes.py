@@ -22,7 +22,7 @@ DEFAULT_MM_PROCESSOR_KWARGS = {"videos_kwargs": {"do_resize": True}}
 def _build_video_renderer() -> HfRenderer:
     model_config = ModelConfig(
         model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
-        max_model_len=4096,
+        max_model_len=8192,
         mm_processor_cache_gb=4.0,
     )
 
