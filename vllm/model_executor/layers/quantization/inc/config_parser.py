@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 if TYPE_CHECKING:
@@ -58,8 +59,14 @@ class INCLayerConfig:
 
 
 class INCConfigParser:
+    _REGEX_SPECIAL_CHARS: frozenset[str] = frozenset(r"*+?^$()[]{}|\\")
+
     def __init__(self, config: "INCConfig") -> None:
         self._config = config
+
+    @classmethod
+    def _is_regex_pattern(cls, key: str) -> bool:
+        return not cls._REGEX_SPECIAL_CHARS.isdisjoint(key)
 
     def resolve(self, layer: "torch.nn.Module", layer_name: str) -> INCLayerConfig:
         return self._resolve_raw(layer, layer_name)
@@ -71,7 +78,22 @@ class INCConfigParser:
         return layer_config.bits, layer_config.group_size, layer_config.sym
 
     def _resolve_raw(self, layer: "torch.nn.Module", layer_name: str) -> INCLayerConfig:
-        REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
+        regex_overrides: list[tuple[re.Pattern, Any]] | None = None
+
+        def get_regex_overrides() -> list[tuple[re.Pattern, Any]]:
+            nonlocal regex_overrides
+            if regex_overrides is None:
+                regex_overrides = []
+                for pattern, candidate in (self._config.extra_config or {}).items():
+                    if not isinstance(pattern, str) or not self._is_regex_pattern(
+                        pattern
+                    ):
+                        continue
+                    try:
+                        regex_overrides.append((re.compile(pattern), candidate))
+                    except re.error:
+                        continue
+            return regex_overrides
 
         def is_explicitly_configured(name: str) -> bool:
             """Return True if *name* has an explicit entry in extra_config,
@@ -80,33 +102,19 @@ class INCConfigParser:
                 return False
             if name in self._config.extra_config:
                 return True
-            for pattern in self._config.extra_config:
-                if not isinstance(pattern, str) or not any(
-                    c in REGEX_SPECIAL_CHARS for c in pattern
-                ):
-                    continue
-                try:
-                    if re.search(re.compile(pattern), name) is not None:
-                        return True
-                except re.error:
-                    continue
-            return False
+            return any(
+                compiled.search(name) is not None
+                for compiled, _ in get_regex_overrides()
+            )
 
         def get_config(name: str, quantized: bool = True) -> INCLayerConfig:
             overrides = self._config.extra_config or {}
             cfg = overrides.get(name)
             if cfg is None:
-                for pattern, candidate in overrides.items():
-                    if not isinstance(pattern, str) or not any(
-                        c in REGEX_SPECIAL_CHARS for c in pattern
-                    ):
-                        continue
-                    try:
-                        if re.search(pattern, name) is not None:
-                            cfg = candidate
-                            break
-                    except re.error:
-                        continue
+                for compiled, candidate in get_regex_overrides():
+                    if compiled.search(name) is not None:
+                        cfg = candidate
+                        break
             cfg = cfg or {}
             bits = cfg.get("bits", self._config.weight_bits if quantized else 16)
             return INCLayerConfig(
@@ -141,15 +149,23 @@ class INCConfigParser:
                 for name in self._config.block_name_to_quantize
             )
 
-        if self._config.extra_config and "fusedmoe" in layer.__class__.__name__.lower():
-            moe_configs = [
-                get_config(name, quantized)
-                for name in self._config.extra_config
-                if name.startswith(layer_name)
-            ]
-            if moe_configs:
-                if len(set(moe_configs)) == 1:
-                    return moe_configs[0]
+        if (
+            self._config.extra_config
+            and layer_name
+            and isinstance(layer, RoutedExperts)
+        ):
+            sub_names = self._routed_experts_sub_names(
+                layer,
+                layer_name,
+                self._config.extra_config,
+                get_regex_overrides(),
+            )
+            if sub_names:
+                sub_configs = [get_config(name, quantized) for name in sub_names]
+                if all(not cfg.quantized for cfg in sub_configs):
+                    return sub_configs[0]
+                if len(set(sub_configs)) == 1:
+                    return sub_configs[0]
                 raise ValueError(
                     f"Fused MoE layer '{layer_name}' requires "
                     f"consistent quant config for all sub-layers"
@@ -178,6 +194,110 @@ class INCConfigParser:
                     )
 
         return get_config(layer_name, quantized)
+
+    @classmethod
+    def _routed_experts_sub_names(
+        cls,
+        layer: RoutedExperts,
+        layer_name: str,
+        overrides: dict[str, Any],
+        regex_overrides: list[tuple[re.Pattern, Any]],
+    ) -> list[str]:
+        prefix_dot = f"{layer_name}."
+        literal_children = [
+            key
+            for key in overrides
+            if isinstance(key, str)
+            and key.startswith(prefix_dot)
+            and not cls._is_regex_pattern(key)
+        ]
+        # Regexes matching layer_name itself apply uniformly unless overridden
+        # by a literal child key or a sub-layer-specific regex.
+        sub_regexes = [
+            pattern
+            for pattern, _ in regex_overrides
+            if pattern.search(layer_name) is None
+        ]
+        if not literal_children and not sub_regexes:
+            return []
+
+        num_experts = layer.moe_config.num_logical_experts
+        gate_proj = layer.ckpt_gate_proj_name
+        up_proj = layer.ckpt_up_proj_name
+        down_proj = layer.ckpt_down_proj_name
+
+        if up_proj is None:
+            gate_up = None
+            stacked_projs: list[str] | None = [gate_proj, down_proj]
+        else:
+            gate_up = {
+                ("gate_proj", "up_proj"): "gate_up_proj",
+                ("w1", "w3"): "w13",
+            }.get((gate_proj, up_proj))
+            stacked_projs = [gate_up, down_proj] if gate_up is not None else None
+
+        stacked = [f"{layer_name}.{p}" for p in stacked_projs] if stacked_projs else []
+        gu_names = [
+            f"{layer_name}.{i}.{p}"
+            for i in range(num_experts)
+            for p in (gate_proj, up_proj)
+            if p is not None
+        ]
+        down_names = [f"{layer_name}.{i}.{down_proj}" for i in range(num_experts)]
+        fused_gu_names = (
+            [f"{layer_name}.{i}.{gate_up}" for i in range(num_experts)]
+            if gate_up is not None
+            else []
+        )
+        unfused = gu_names + down_names
+        per_expert_fused = fused_gu_names + down_names if gate_up is not None else []
+
+        literal_set = set(literal_children)
+        stacked_lit = any(n in literal_set for n in stacked)
+        fused_gu_lit = any(n in literal_set for n in fused_gu_names)
+        unfused_gu_lit = any(n in literal_set for n in gu_names)
+        down_lit = any(n in literal_set for n in down_names)
+
+        def any_sub_regex(names: list[str]) -> bool:
+            return bool(sub_regexes) and any(
+                p.search(n) is not None for n in names for p in sub_regexes
+            )
+
+        selected: list[str] = []
+        if stacked_lit and not unfused_gu_lit and not down_lit and not fused_gu_lit:
+            selected = stacked
+        elif fused_gu_lit and not unfused_gu_lit and not stacked_lit:
+            selected = per_expert_fused
+        elif not stacked_lit and not fused_gu_lit:
+            unfused_gu_hit = unfused_gu_lit or any_sub_regex(gu_names)
+            fused_gu_hit = not unfused_gu_hit and any_sub_regex(fused_gu_names)
+            if fused_gu_hit:
+                selected = per_expert_fused
+            elif unfused_gu_hit or down_lit or any_sub_regex(down_names):
+                selected = unfused
+            elif any_sub_regex(stacked):
+                selected = stacked
+        else:
+            # Conflicting literal layouts (e.g. stacked + per-expert keys).
+            if stacked_lit:
+                selected.extend(stacked)
+            if fused_gu_lit:
+                selected.extend(per_expert_fused)
+            if unfused_gu_lit or down_lit:
+                selected.extend(unfused)
+
+        if not literal_children:
+            return selected
+
+        # Include any unrecognized literal child keys alongside layer_name
+        # (when no known layout matched) so partial overrides fail closed.
+        seen = set(selected)
+        extra_literals = [k for k in literal_children if k not in seen]
+        if extra_literals:
+            if not selected:
+                selected = [layer_name]
+            selected = selected + extra_literals
+        return selected
 
     @staticmethod
     def _normalize_group_size(
