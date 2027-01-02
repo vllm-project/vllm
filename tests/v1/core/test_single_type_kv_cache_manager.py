@@ -9,6 +9,7 @@ import torch
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -977,6 +978,246 @@ def test_sliding_window_possible_cached_prefix():
         [True, True, False, True, False, False, True, True, False, False, False, True],
         8,
     )
+
+
+def _sliding_window_full_scan(
+    block_pool,
+    block_hashes,
+    block_size,
+    alignment_tokens,
+    sliding_window,
+    extra_retained_tokens,
+):
+    """Reference implementation: the previous right-to-left full scan."""
+    need = cdiv(
+        sliding_window - 1 + extra_retained_tokens,
+        block_size,
+    )
+    max_num_blocks = len(block_hashes)
+    computed = [block_pool.null_block] * max_num_blocks
+    num_contiguous_blocks = 0
+    match_found = False
+    for i in range(max_num_blocks - 1, -1, -1):
+        cached_block = block_pool.get_cached_block(block_hashes[i], [0])
+        if cached_block is None:
+            num_contiguous_blocks = 0
+            continue
+        if (
+            num_contiguous_blocks == 0
+            and block_size != alignment_tokens
+            and ((i + 1) * block_size) % alignment_tokens != 0
+        ):
+            continue
+        computed[i] = cached_block[0]
+        num_contiguous_blocks += 1
+        if num_contiguous_blocks >= need:
+            del computed[i + num_contiguous_blocks :]
+            match_found = True
+            break
+    if not match_found:
+        del computed[num_contiguous_blocks:]
+        while (
+            block_size != alignment_tokens
+            and len(computed) * block_size % alignment_tokens != 0
+        ):
+            computed.pop()
+    return computed, len(computed) * block_size
+
+
+@pytest.mark.parametrize(
+    (
+        "block_size",
+        "alignment_tokens",
+        "sliding_window",
+        "extra_retained_tokens",
+    ),
+    [
+        (1, 1, 1, 0),
+        (2, 2, 8, 0),
+        (2, 4, 8, 0),  # align_period = 2
+        (2, 6, 8, 0),  # align_period = 3
+        (4, 4, 8, 0),
+        (4, 8, 8, 0),
+        (4, 16, 9, 0),
+        (4, 2, 8, 0),  # alignment smaller than block_size
+        (4, 12, 13, 0),
+        (4, 8, 9, 3),  # MTP-retained tail crosses a block boundary
+        (4, 8, 8, 8),
+        (8, 8, 1, 0),  # one-token window
+        (8, 16, 1, 0),  # one-token window with align_period = 2
+        (8, 24, 17, 5),
+        (16, 32, 64, 17),
+    ],
+)
+def test_sliding_window_cache_hit_matches_brute_force(
+    block_size, alignment_tokens, sliding_window, extra_retained_tokens
+):
+    """The strided probe search must match the previous full scan."""
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        sliding_window=sliding_window,
+        extra_retained_tokens=extra_retained_tokens,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+
+    rng = random.Random(0)
+    for _ in range(150):
+        num_blocks = rng.randint(0, 24)
+        cache_prob = rng.choice([0.2, 0.5, 0.8, 1.0])
+        block_is_cached = [rng.random() < cache_prob for _ in range(num_blocks)]
+        block_hash_list = [
+            BlockHash(str(i).encode()) for i in range(len(block_is_cached))
+        ]
+        block_pool.cached_block_hash_to_block._cache.clear()
+        for i, block_hash in enumerate(block_hash_list):
+            if block_is_cached[i]:
+                block_pool.cached_block_hash_to_block.insert(
+                    make_block_hash_with_group_id(block_hash, 0),
+                    block_pool.blocks[i + 10],
+                )
+
+        computed_blocks, hit_length = manager.find_longest_cache_hit(
+            block_hashes=block_hash_list,
+            max_length=len(block_hash_list) * block_size,
+            kv_cache_group_ids=[0],
+            block_pool=block_pool,
+            block_size=block_size,
+            manager_config=sliding_window_spec.manager_config,
+            alignment_tokens=alignment_tokens,
+        )
+        expected_blocks, expected_length = _sliding_window_full_scan(
+            block_pool,
+            block_hash_list,
+            block_size,
+            alignment_tokens,
+            sliding_window,
+            extra_retained_tokens,
+        )
+
+        assert hit_length == len(computed_blocks[0]) * block_size
+        assert hit_length == expected_length
+        assert [block.block_id for block in computed_blocks[0]] == [
+            block.block_id for block in expected_blocks
+        ]
+        assert all(
+            block == block_pool.null_block or block_is_cached[block.block_id - 10]
+            for block in computed_blocks[0]
+        )
+
+
+@pytest.mark.parametrize("cached_block", [None, 4])
+def test_sliding_window_single_token_window(cached_block):
+    """A one-token window needs no contiguous blocks; the probe loop must
+    terminate and reuse a single cached block."""
+    block_size = 2
+    num_blocks = 8
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        sliding_window=1,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+    block_hashes = [BlockHash(str(i).encode()) for i in range(num_blocks)]
+    if cached_block is not None:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[cached_block], 0),
+            block_pool.blocks[10],
+        )
+
+    computed_blocks, hit_length = manager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=num_blocks * block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=sliding_window_spec.spec.block_size,
+        manager_config=sliding_window_spec.manager_config,
+        alignment_tokens=block_size,
+    )
+
+    expected_blocks = 0 if cached_block is None else cached_block + 1
+    assert hit_length == expected_blocks * block_size
+    assert len(computed_blocks[0]) == expected_blocks
+    if cached_block is not None:
+        assert computed_blocks[0][cached_block] is block_pool.blocks[10]
+
+
+def test_sliding_window_hit_covers_mtp_retained_tail():
+    """A hit must retain the extra MTP tail tokens below the window."""
+    block_size = 4
+    sliding_window = 9
+    extra_retained_tokens = 3
+    num_blocks = 5
+    sliding_window_spec = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        sliding_window=sliding_window,
+        extra_retained_tokens=extra_retained_tokens,
+    )
+    # The retained reach (11 tokens) needs 3 contiguous blocks; the bare
+    # window (8 tokens) would fit in 2.
+    assert (
+        cdiv(
+            SlidingWindowManager.sliding_window_reach(
+                sliding_window_spec.manager_config
+            ),
+            block_size,
+        )
+        == 3
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+    block_hashes = [BlockHash(str(i).encode()) for i in range(num_blocks)]
+    for i in (2, 3):
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(block_hashes[i], 0),
+            block_pool.blocks[i + 10],
+        )
+
+    computed_blocks, hit_length = manager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=num_blocks * block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=sliding_window_spec.manager_config,
+        alignment_tokens=block_size,
+    )
+    assert hit_length == 0
+    assert all(block == block_pool.null_block for block in computed_blocks[0])
+
+    block_pool.cached_block_hash_to_block.insert(
+        make_block_hash_with_group_id(block_hashes[1], 0),
+        block_pool.blocks[11],
+    )
+    computed_blocks, hit_length = manager.find_longest_cache_hit(
+        block_hashes=block_hashes,
+        max_length=num_blocks * block_size,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=block_size,
+        manager_config=sliding_window_spec.manager_config,
+        alignment_tokens=block_size,
+    )
+    # Blocks 1..3 now form a retained run; block 0 stays null.
+    assert hit_length == 4 * block_size
+    assert computed_blocks[0] == [block_pool.null_block, *block_pool.blocks[11:14]]
 
 
 def test_sliding_window_cache_hit_with_finer_hash_alignment():
