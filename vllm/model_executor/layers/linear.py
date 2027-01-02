@@ -776,6 +776,12 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             disable_tp=disable_tp,
         )
         if padding_size:
+            from vllm.model_executor.model_loader.reload.padding import (
+                PaddingSpec,
+                set_padding_specs,
+            )
+
+            padding_specs = (PaddingSpec((slice(-padding_size, None),)),)
             for param in (self.weight, self.bias):
                 if param is None:
                     continue
@@ -783,9 +789,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 set_weight_attrs(
                     param, {"weight_loader_numel": param[:-padding_size].numel()}
                 )
-                # The loader zeroes the padding too, but a load plan skips loader
-                # fills: direct reload zero-fills it at begin instead.
-                param.fill_on_reload = True
+                set_padding_specs(param, padding_specs)
 
     def _zero_output_padding(self, param: torch.Tensor) -> None:
         if self.padding_size and (param is self.weight or param is self.bias):

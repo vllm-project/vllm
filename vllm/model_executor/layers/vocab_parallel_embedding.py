@@ -381,6 +381,30 @@ class VocabParallelEmbedding(PluggableLayer):
             weight_loader=self.weight_loader,
         )
         self.update_param_tp_status()
+        for param in self.parameters(recurse=False):
+            self._register_vocab_padding_specs(param)
+
+    def _register_vocab_padding_specs(self, param: torch.Tensor) -> None:
+        if getattr(param, "output_dim", None) != 0:
+            return
+        rows = self.num_embeddings_per_partition
+        valid = self.num_org_embeddings_per_partition
+        if getattr(param, "packed_dim", None) == 0:
+            factor = getattr(param, "packed_factor", None) or getattr(
+                param, "pack_factor", None
+            )
+            if not factor or rows % factor != 0 or valid % factor != 0:
+                return
+            rows //= factor
+            valid //= factor
+        if param.shape[:1] != (rows,) or valid >= rows:
+            return
+        from vllm.model_executor.model_loader.reload.padding import (
+            PaddingSpec,
+            set_padding_specs,
+        )
+
+        set_padding_specs(param, (PaddingSpec((slice(valid, None),)),))
 
     def _finalize_cpu_embedding(self) -> None:
         if current_platform.is_cpu() and isinstance(
@@ -655,6 +679,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.bias = Parameter(data, requires_grad=False)
         weight_attrs = dict(output_dim=0, weight_loader=self.weight_loader)
         set_weight_attrs(weight=self.bias, weight_attrs=weight_attrs)
+        self._register_vocab_padding_specs(self.bias)
 
     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
         """Tie the weights with word embeddings."""

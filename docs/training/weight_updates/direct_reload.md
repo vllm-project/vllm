@@ -8,9 +8,9 @@ Each update must cover the model's own checkpoint weights. With
 leave out whole linear and MoE layers (e.g. the frozen base weights of merged
 LoRA training): they keep their runtime weights and skip post-load processing.
 A layer must be sent whole or not at all, together with any layer it shares a
-parameter with, and padded weights must still be resent; otherwise the update
-raises. Level-2 sleep discards all weights, so it cannot be used between
-partial updates.
+parameter with, and legacy `fill_on_reload` padded weights must still be resent;
+otherwise the update raises. Level-2 sleep discards all weights, so it cannot be
+used between partial updates.
 A configuration
 direct reload refuses (see [Known Limitations](#known-limitations)) reloads
 layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log

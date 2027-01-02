@@ -25,6 +25,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
 )
@@ -249,6 +253,78 @@ def test_padded_merged_reuses_load_plan_without_preserving_stale_padding(
             model.gate_up_proj.weight, expected.gate_up_proj.weight, rtol=0, atol=0
         )
         assert model.gate_up_proj.weight.data_ptr() == address
+
+
+@pytest.mark.parametrize(
+    "vocab_size,tp_size,tp_rank,tied",
+    [
+        (50, 1, 0, False),  # single rank with trailing padding
+        (50, 2, 0, False),  # TP rank 0: full valid shard (no padding)
+        (50, 2, 1, False),  # TP rank 1: partial valid shard + padding
+        (30, 2, 1, False),  # TP rank 1: zero valid rows (all padding)
+        (50, 1, 0, True),  # tied embed_tokens / lm_head
+    ],
+)
+def test_padded_vocab_embedding_and_lm_head_reuse_load_plan(
+    default_vllm_config, monkeypatch, vocab_size, tp_size, tp_rank, tied
+):
+    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: tp_size)
+
+    shapes = {"embed.weight": ((vocab_size, 8), BF16)}
+    if not tied:
+        shapes["lm_head.weight"] = ((vocab_size, 8), BF16)
+        shapes["lm_head.bias"] = ((vocab_size,), BF16)
+
+    def make():
+        model = _Toy()
+        model.embed = VocabParallelEmbedding(
+            num_embeddings=vocab_size,
+            embedding_dim=8,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        model.lm_head = ParallelLMHead(
+            num_embeddings=vocab_size,
+            embedding_dim=8,
+            bias=not tied,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        if tied:
+            model.lm_head.tie_weights(model.embed)
+        return model
+
+    # Track cold-start loads (as BaseModelLoader does) so 0-valid-row TP ranks
+    # exercise the real completeness check on LoadPlan reloads.
+    model = make()
+    track_loaded_params(model)
+    model.load_weights(_checkpoint(shapes, seed=0).items())
+    process_weights_after_loading(model, _MODEL_CONFIG, _CPU)
+    params = dict(model.named_parameters())
+    ptrs = {n: p.data_ptr() for n, p in params.items()}
+    valid = model.embed.num_org_embeddings_per_partition
+    plan = None
+    for seed in (1, 2):
+        with torch.no_grad():
+            for p in params.values():
+                p[valid:].fill_(float("nan"))
+        start_reload(model)
+        if plan is None:
+            plan = _plan(model, shapes)
+            for name in shapes:
+                dest = plan.get_dest(name)
+                assert dest == [] if valid == 0 else bool(dest)
+        weights = _checkpoint(shapes, seed=seed)
+        _planned_reload(model, plan, weights)
+        expected = dict(_cold_start(make, weights).named_parameters())
+        for name, actual_p in params.items():
+            torch.testing.assert_close(actual_p, expected[name], rtol=0, atol=0)
+            assert actual_p.data_ptr() == ptrs[name]
+        if tied:
+            assert model.lm_head.weight is model.embed.weight
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
@@ -1045,7 +1121,7 @@ def test_sparse_plan_equals_cold_start(
     toy_shapes = {**_TOY_SHAPES, "scalar.weight": ((), torch.float32)}
     for make, shapes in [
         (_linear_model(), _LINEAR_SHAPES),
-        (_linear_model(padding_size=3), _LINEAR_SHAPES),  # fill_on_reload padding
+        (_linear_model(padding_size=3), _LINEAR_SHAPES),  # PaddingSpec padding
         (_experts_model(tp_rank, 2, 0, 1), _EXPERT_SHAPES),  # unneeded experts
         (_experts_model(0, 1, tp_rank, 2), _EXPERT_SHAPES),
         (_sparse_toy, toy_shapes),  # transpose, cast, tied, 0-D, a fallback
