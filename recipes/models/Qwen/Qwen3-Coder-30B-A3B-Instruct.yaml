@@ -1,0 +1,187 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "Qwen3-Coder-30B-A3B-Instruct"
+  slug: "qwen3-coder-30b-a3b-instruct"
+  provider: "Qwen"
+  description: "30.5B total / 3.3B active MoE coding model with native 256K context and dedicated agentic tool-call format."
+  date_added: 2025-07-31
+  date_updated: 2026-12-31
+  tasks:
+    - text
+  performance_headline: "Single-GPU H200 FP8: 234 tok/s (C=1) to 5,038 tok/s (C=64) output, 1.14M KV tokens, and 2.54x multi-turn rescue with 64 GiB CPU KV offload"
+  related_recipes:
+    - "Qwen/Qwen3-Coder-480B-A35B-Instruct"
+    - "Qwen/Qwen3-30B-A3B"
+  hardware:
+    h200: verified
+
+model:
+  model_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+  min_vllm_version: "0.10.0"
+  architecture: moe
+  parameter_count: "30.5B"
+  active_parameters: "3.3B"
+  context_length: 262144
+  base_args: []
+  base_env: {}
+
+features:
+  tool_calling:
+    description: "Enable automatic tool choice with the Qwen3 Coder parser"
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "qwen3_coder"
+
+opt_in_features: []
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 74
+    description: "Full BF16 weights (30.5B total / 3.3B active) — fits on a single 80GB+ GPU (H100/H200/A100-80GB)"
+  fp8:
+    model_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8"
+    precision: fp8
+    vram_minimum_gb: 37
+    description: "Official Qwen FP8 (E4M3, 128x128 block-wise) checkpoint — verified on 1x H200 SXM5 with 107.4 GiB (1,135,616 tokens) available for KV cache"
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_tep
+  - single_node_dep
+  - multi_node_tp
+  - multi_node_tp_pp
+  - multi_node_dep
+  - multi_node_tep
+  - pd_cluster
+
+kv_offload_support:
+  offloading_cpu: verified
+
+hardware_overrides: {}
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+presets:
+  h200_fp8_single_gpu:
+    label: "H200 FP8 (1x GPU)"
+    hardware: h200
+    strategy: single_node_tp
+    variants:
+      - fp8
+    workload: "Coding / Multi-turn Agentic"
+    description: "Verified 1x H200 SXM5 FP8 deployment on vLLM 0.36.0 (CUDA 13.0) with qwen3_coder tool calling and 1,135,616 GPU KV cache tokens."
+    source:
+      label: "Spheron Research Study 11"
+      href: "https://www.spheron.network/research/mooncake-store-vs-vllm-offload-h200/"
+      key: "h200_fp8_vllm_0360"
+      revision: "2026-12-31"
+    tp: 1
+    select:
+      features:
+        tool_calling: true
+    points:
+      c1:
+        label: "1"
+        concurrency: 1
+      c16:
+        label: "16"
+        concurrency: 16
+        default: true
+      c64:
+        label: "64"
+        concurrency: 64
+    runbook: |
+      Verified end-to-end on 1x NVIDIA H200 SXM5 (141 GiB HBM3e, PCIe Gen5 x16, driver `580.196.11`) with `vllm 0.36.0`, `torch 2.14.0+cu130`, and `Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8`.
+
+      - **KV cache capacity:** `107.4 GiB` available KV cache = `1,135,616` tokens (`4.33x` max concurrency at native 262,144 context).
+      - **Tool calling:** Verified with `qwen3_coder` (`finish_reason: "tool_calls"` with valid structured JSON arguments).
+
+      **Official `vllm bench serve` throughput (`random`, 1,024 input / 256 output, 0 errors across 336 prompts):**
+
+      | Concurrency | Prompts | Output tok/s | Total tok/s | Median TTFT | Median TPOT |
+      |---|---:|---:|---:|---:|---:|
+      | 1 | 16 | 234.2 | 1,178.4 | 61.4 ms | 4.04 ms |
+      | 16 | 64 | 2,065.4 | 10,391.9 | 175.2 ms | 7.05 ms |
+      | 64 | 256 | 5,037.8 | 25,346.6 | 319.8 ms | 11.77 ms |
+
+      **Multi-turn CPU KV cache offloading (`OffloadingConnector`, 64 GiB host RAM):** Under constrained HBM (`30.51 GiB` / `320,512` KV tokens) with `C=32` concurrent multi-turn coding sessions (`692K` peak working set), enabling 64 GiB CPU KV offload rescues throughput **2.54x** (`267.7 -> 680.1` output tok/s), cuts median TTFT from `4,681 ms` to `863 ms`, and raises prefix cache hit rate from `8.2%` to `87.6%` at `56.89 GB/s` peak PCIe Gen5 DMA RX.
+
+notes:
+  - title: "Non-thinking model"
+    when:
+      variants: [default, fp8]
+    body: |
+      `Qwen3-Coder-30B-A3B-Instruct` operates only in non-thinking mode and does not emit `<think>` blocks; `--reasoning-parser` is not needed.
+  - title: "Single-GPU H200 headroom & CPU KV offload"
+    when:
+      hardware: [h200]
+      variants: [fp8]
+    body: |
+      On 1x H200 SXM5, the FP8 checkpoint leaves `107.4 GiB` (`1,135,616` tokens) for GPU KV cache. For multi-turn coding agents that exceed GPU HBM, enabling the `Offloading (CPU)` KV offload option sustains up to `56.89 GB/s` PCIe Gen5 DMA transfer and rescues throughput by `2.54x` at `C=32`.
+
+troubleshooting:
+  - title: "FlashInfer DeepGEMM cubin assertion on CUDA 13"
+    when:
+      hardware: [hopper]
+      variants: [fp8]
+    body: |
+      On CUDA 13 hosts where FlashInfer DeepGEMM raises `Assertion failed: !cubin.empty()`, install the `flashinfer-cubin` package and ensure `CUDA_HOME` points to your CUDA 13 toolkit directory.
+  - title: "KeyError: 'qwen3_moe' on older transformers"
+    body: |
+      Upgrade `transformers` to `>= 4.51.0` so the `qwen3_moe` architecture is recognized.
+
+guide: |
+  ## Overview
+
+  [Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) is a 30.5B-parameter Mixture-of-Experts coding model (3.3B active parameters, 128 experts with 8 active per token) featuring native 262,144-token context and a dedicated agentic function-calling format (`qwen3_coder`). Unlike general Qwen3 thinking models, it runs strictly in non-thinking mode and does not output `<think>` blocks.
+
+  The official FP8 checkpoint ([`Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8`](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8)) has been verified end-to-end on 1x NVIDIA H200 SXM5 with vLLM `0.36.0`, including chat completions, `qwen3_coder` structured tool calling, `vllm bench serve` throughput sweeps (`C=1`, `16`, `64`), and 64 GiB host-RAM KV cache offloading (`OffloadingConnector`). The BF16 variant uses the same `Qwen3MoeForCausalLM` serving path and fits on a single 80GB+ GPU.
+
+  ## Prerequisites
+
+  - **Hardware:** 1x GPU with >= 40 GB VRAM for FP8 (verified on 1x H200 SXM5), or >= 80 GB VRAM for BF16.
+  - **vLLM:** `>= 0.10.0` (verified on `0.36.0` with CUDA 13.0).
+  - **Transformers:** `>= 4.51.0`.
+
+  ## Client Usage
+
+  Recommended sampling defaults from the model card are `temperature=0.7`, `top_p=0.8`, `top_k=20`, and `repetition_penalty=1.05`.
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+
+  response = client.chat.completions.create(
+      model="Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8",
+      messages=[{"role": "user", "content": "What is the weather in San Francisco?"}],
+      tools=[
+          {
+              "type": "function",
+              "function": {
+                  "name": "get_weather",
+                  "description": "Get the current weather for a city.",
+                  "parameters": {
+                      "type": "object",
+                      "properties": {"city": {"type": "string"}},
+                      "required": ["city"],
+                  },
+              },
+          }
+      ],
+      temperature=0.7,
+      top_p=0.8,
+  )
+  print(response.choices[0].message.tool_calls)
+  ```
+
+  ## References
+
+  - [Model card (BF16)](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)
+  - [Official FP8 checkpoint](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8)
+  - [Qwen3-Coder GitHub](https://github.com/QwenLM/Qwen3-Coder)
+  - [Spheron Research Study 11 — H200 vLLM & KV Offload Benchmark](https://www.spheron.network/research/mooncake-store-vs-vllm-offload-h200/)
