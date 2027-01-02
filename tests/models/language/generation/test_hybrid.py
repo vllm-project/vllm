@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import math
 import shutil
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
@@ -108,6 +109,35 @@ def test_models(
         name_0="hf",
         name_1="vllm",
     )
+
+
+def test_qwen3_next_equal_head_decode(
+    vllm_runner,
+    gpu_memory_cleared,
+    monkeypatch,
+) -> None:
+    """Exercise packed decode with one interleaved gate pair per key head."""
+    monkeypatch.setenv("VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE", "1")
+    with vllm_runner(
+        "tiny-random/qwen3-next-moe",
+        # Match linear_num_key_heads (8); dummy weights avoid shape mismatch.
+        hf_overrides={"linear_num_value_heads": 8},
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        attention_backend=ATTN_BACKEND,
+        max_model_len=128,
+        max_num_seqs=MAX_NUM_SEQS,
+    ) as runner:
+        params = SamplingParams(
+            temperature=0, max_tokens=3, ignore_eos=True, detokenize=False, logprobs=1
+        )
+        result = runner.llm.generate({"prompt_token_ids": [1, 2, 3]}, params)
+
+    output = result[0].outputs[0]
+    assert len(output.token_ids) == 3
+    assert output.logprobs is not None
+    for token, step in zip(output.token_ids, output.logprobs, strict=True):
+        assert math.isfinite(step[token].logprob)
 
 
 @pytest.mark.parametrize("model", [SSM_MODELS[0], HYBRID_MODELS[0]])
