@@ -9,11 +9,14 @@ state machine: job submission, transfer completion polling, and lookup.
 
 import ctypes
 import itertools
+import mmap
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -21,7 +24,11 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
+from tests.v1.kv_offload.conftest import (
+    TEST_HASH_ALGO,
+    make_offloading_config,
+    positions_for,
+)
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -43,11 +50,13 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     JobKind,
@@ -246,7 +255,7 @@ class MockNixlAgent:
         backends=None,
         skip_desc_merge=False,
     ):
-        handle = SimpleNamespace(_id=self._handle_counter)
+        handle = SimpleNamespace(_id=self._handle_counter, op=op)
         local_idxs = [int(i) for i in local_indices]
         remote_idxs = [int(i) for i in remote_indices]
         assert len(local_idxs) == len(remote_idxs)
@@ -336,6 +345,14 @@ def _make_tier(
         primary_kv_view = memoryview(tensor.numpy())
     if store_config is None:
         store_config = _STORE_CONFIG
+
+    agent: MockNixlAgent
+
+    def create_agent(name, cfg):
+        nonlocal agent
+        agent = MockNixlAgent(name, cfg, shared_objects=shared_objects)
+        return agent
+
     with (
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config",
@@ -343,12 +360,7 @@ def _make_tier(
                 capture_telemetry=capture_telemetry
             ),
         ),
-        patch(
-            "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent",
-            side_effect=lambda name, cfg: MockNixlAgent(
-                name, cfg, shared_objects=shared_objects
-            ),
-        ),
+        patch("vllm.v1.kv_offload.tiering.obj.manager.nixl_agent", create_agent),
     ):
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
@@ -359,7 +371,7 @@ def _make_tier(
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
-    return tier, tier._agent
+    return tier, agent
 
 
 _CLIENT_STORE_CONFIGS = {
@@ -962,6 +974,293 @@ class TestMockObjTierFailures:
         release_xfer.assert_called_once()
         with pytest.raises(ValueError, match="released"):
             _ = manager.primary_tier.get_kv_memoryview().nbytes
+
+
+class TestMockObjTierStorePacing:
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+
+    @pytest.fixture
+    def spec(self):
+        config = make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            worker_kv_bytes_per_block=mmap.PAGESIZE,
+            cpu_bytes_to_use=96 * mmap.PAGESIZE,
+        )
+        return TieringOffloadingSpec(replace(config, enable_kv_cache_events=True))
+
+    @pytest.fixture
+    def make_paced_tier(self, make_tier, spec):
+        return partial(make_tier, offloading_spec=spec, store_pacing=True)
+
+    @staticmethod
+    def promotion(
+        job_id: int, source: OffloadKey, chunk_ids: np.ndarray
+    ) -> TransferJob:
+        return TieringTransferJob(
+            job_id=job_id,
+            req_context=_CTX,
+            keys=[source],
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda keys, positions, ctx: (list(keys), chunk_ids),
+        )
+
+    def seed_object(self, tier, ctx) -> OffloadKey:
+        """Make one key a cached hit on the secondary alone."""
+        seed = key(100)
+        assert tier.lookup([seed], ctx) == [LookupResult.RETRY]
+        tier.on_schedule_end(self.step)
+        tier.submit_store(make_job(-1, [seed], req_context=ctx))
+        tier.on_schedule_end(self.step)
+        [result] = tier.get_finished_jobs()
+        assert result.success
+        return seed
+
+    @pytest.mark.parametrize("value", ["false", 1, None])
+    def test_pacing_requires_a_boolean(self, spec, value):
+        with pytest.raises(ValueError, match="store_pacing must be a boolean, got"):
+            _make_tier(offloading_spec=spec, store_pacing=value)
+
+    def test_pacing_excludes_inherited_backpressure(self):
+        config = make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            extra_config={
+                "backpressure": {"backpressure_cls": "EMABackpressureDetector"},
+                "secondary_tiers": [
+                    {"type": "obj", "store_config": _STORE_CONFIG, "store_pacing": True}
+                ],
+            },
+        )
+        spec = TieringOffloadingSpec(config)
+        parent = _parent_ctx(memoryview(np.empty((1, 1024), dtype=np.uint8)))
+        with pytest.raises(ValueError, match="store_pacing and backpressure"):
+            SecondaryTierFactory.create_secondary_tier(
+                spec.secondary_tier_configs[0], parent, spec
+            )
+
+    @pytest.mark.parametrize("read", ["load", "retry"])
+    def test_small_store_yields_to_reads(self, make_paced_tier, read):
+        tier, _ = make_paced_tier()
+        seed = self.seed_object(tier, _CTX)
+        if read == "load":
+            tier.submit_load(self.promotion(1, seed, np.array([3], dtype=np.int32)))
+        else:
+            assert tier.lookup([seed, key(9)], _CTX) == [
+                LookupResult.HIT,
+                LookupResult.RETRY,
+            ]
+        tier.submit_store(make_job(2, [key(0)]))
+        tier.on_schedule_end(self.step)
+        results = list(tier.get_finished_jobs())
+        assert [r.job_id for r in results] == ([1] if read == "load" else [])
+
+        tier.on_schedule_end(self.step)
+        [result] = tier.get_finished_jobs()
+        assert result.job_id == 2 and result.success
+
+    @pytest.mark.parametrize("raised", [False, True])
+    def test_failed_load_submission_does_not_delay_stores(
+        self, make_paced_tier, raised
+    ):
+        tier, agent = make_paced_tier()
+        if raised:
+            load = self.promotion(1, key(9), np.array([1], dtype=np.int64))
+            with pytest.raises(AssertionError):
+                tier.submit_load(load)
+        else:
+            with patch.object(agent, "make_prepped_xfer", return_value=None):
+                tier.submit_load(
+                    self.promotion(1, key(9), np.array([0], dtype=np.int32))
+                )
+        tier.submit_store(make_job(2, [key(0)]))
+        tier.on_schedule_end(self.step)
+        expected = [(2, True)] if raised else [(1, False), (2, True)]
+        assert [(r.job_id, r.success) for r in tier.get_finished_jobs()] == expected
+
+    def test_catch_up_publishes_one_result_and_event(self, make_paced_tier):
+        objects: dict[str, bytes] = {}
+        tier, _ = make_paced_tier(
+            num_blocks=96,
+            shared_objects=objects,
+            enable_kv_events=True,
+        )
+        keys = [key(i) for i in range(96)]
+        positions = dict(zip(keys, positions_for(keys)))
+        assert tier.lookup(keys, _CTX) == [LookupResult.RETRY] * len(keys)
+        tier.submit_store(make_job(1, keys, positions=positions))
+        tier.on_schedule_end(self.step)
+        assert not list(tier.get_finished_jobs())
+        assert len(objects) == 12 * 4
+        assert not list(tier.take_events())
+
+        tier.on_schedule_end(self.step)
+        [result] = tier.get_finished_jobs()
+        assert result.job_id == 1 and result.success
+        assert result.transfer_time == pytest.approx(24 * 0.001)
+        assert len(objects) == len(keys)
+        assert tier.lookup(keys, _CTX) == [LookupResult.HIT] * len(keys)
+        [event] = tier.take_events()
+        assert event.keys == keys and event.positions == list(positions.values())
+        assert not list(tier.get_finished_jobs())
+
+    def test_slice_submission_failure_fails_store_once(self, make_paced_tier):
+        tier, agent = make_paced_tier(num_blocks=12, enable_kv_events=True)
+        tier.submit_store(make_job(1, [key(i) for i in range(12)]))
+        with patch.object(agent, "make_prepped_xfer", return_value=None):
+            tier.on_schedule_end(self.step)
+        assert list(tier.get_finished_jobs()) == [JobResult(1, False)]
+        tier.on_schedule_end(self.step)
+        assert not list(tier.get_finished_jobs())
+        assert not list(tier.take_events())
+
+    def test_failed_second_slice_does_not_publish_partial_store(self, make_paced_tier):
+        objects: dict[str, bytes] = {}
+        tier, agent = make_paced_tier(
+            num_blocks=8, shared_objects=objects, enable_kv_events=True
+        )
+        keys = [key(i) for i in range(8)]
+        assert lookup_and_wait(tier, keys) == [LookupResult.MISS] * len(keys)
+        tier.submit_store(make_job(1, keys))
+        tier.on_schedule_end(self.step)
+
+        poll = agent.check_xfer_state
+        agent.check_xfer_state = lambda handle: "ERR" if objects else poll(handle)
+        assert list(tier.get_finished_jobs()) == [JobResult(1, False)]
+        assert len(objects) == 4
+        assert not list(tier.get_finished_jobs())
+        assert not list(tier.take_events())
+        assert tier.lookup(keys, _CTX) == [LookupResult.MISS] * len(keys)
+
+    @pytest.fixture
+    def cascade(self, tmp_path, manager_lock, make_paced_tier, spec):
+        region = SharedOffloadRegion(
+            engine_id="paced-cascade",
+            num_chunks=spec.num_chunks,
+            rank=None,
+            kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+            cpu_page_size=spec.cpu_page_size_per_worker,
+            mmap_path=str(tmp_path / "primary"),
+            populate=False,
+            private=True,
+            unlink_owner=True,
+        )
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=region.num_chunks, mmap_region=region
+        )
+        objects: dict[str, bytes] = {}
+        try:
+            tier, agent = make_paced_tier(
+                primary_kv_view=primary.get_kv_memoryview(),
+                lock=manager_lock,
+                shared_objects=objects,
+            )
+            manager = TieringOffloadingManager(manager_lock, primary, [tier])
+        except Exception:
+            primary.shutdown()
+            raise
+        try:
+            yield manager, tier, agent, objects
+        finally:
+            manager.shutdown()
+
+    def test_shutdown_timeout_preserves_primary_until_retry(self, cascade):
+        manager, tier, agent, objects = cascade
+        view = manager.primary_tier.get_kv_memoryview()
+        seed = self.seed_object(tier, _CTX)
+        tier.submit_store(make_job(1, [key(i) for i in range(9)]))
+        tier.submit_store(make_job(2, [key(9)], [9]))
+        tier.on_schedule_end(self.step)
+        tier.submit_load(self.promotion(3, seed, np.array([10], dtype=np.int32)))
+
+        with (
+            patch.object(agent, "check_xfer_state", return_value="PROC"),
+            patch.object(agent, "deregister_memory") as deregister,
+            patch("vllm.v1.kv_offload.tiering.obj.manager.time") as clock,
+        ):
+            clock.monotonic.side_effect = [0.0, 60.0]
+            with pytest.raises(TimeoutError, match="3 object store transfers"):
+                tier.shutdown()
+            deregister.assert_not_called()
+            assert view.nbytes > 0
+
+        manager.shutdown()
+        manager.shutdown()
+        with pytest.raises(ValueError, match="released"):
+            _ = view.nbytes
+        assert len(objects) == 1 + 8
+        assert sorted((r.job_id, r.success) for r in tier.get_finished_jobs()) == [
+            (1, False),
+            (2, False),
+            (3, True),
+        ]
+
+    def test_reset_releases_partially_dispatched_cascade(self, cascade):
+        manager, _, _, objects = cascade
+        primary = manager.primary_tier
+        keys = [key(i) for i in range(9)]
+        positions = positions_for(keys)
+        trigger = StoreTrigger.ON_COMPUTE
+        with manager.lock:
+            capacity = primary.get_num_available_chunks()
+            manager.on_new_request(_CTX)
+            assert manager.prepare_store(keys, positions, _CTX, trigger=trigger)
+            manager.complete_store(keys, positions, _CTX, trigger=trigger)
+            manager.on_schedule_end(self.step)
+            assert primary.get_num_available_chunks() == capacity - len(keys)
+
+            manager.reset_cache()
+            assert len(objects) == 8
+            assert not manager.has_pending_work()
+            assert primary.get_num_available_chunks() == capacity
+            manager.on_request_finished(_CTX)
+
+    @pytest.mark.parametrize("read", ["load", "retry"])
+    @pytest.mark.parametrize("size,steps", [(9, 7), (64, 2)])
+    def test_cascade_holds_primary_pins_until_last_slice(
+        self, cascade, read, size, steps
+    ):
+        manager, tier, agent, objects = cascade
+        reader = ReqContext(req_id="reader")
+        keys = [key(i) for i in range(size)]
+        positions = positions_for(keys)
+        trigger = StoreTrigger.ON_COMPUTE
+        with manager.lock:
+            manager.on_new_request(reader)
+            manager.on_new_request(_CTX)
+            seed = [self.seed_object(tier, reader)] if read == "load" else []
+            if seed:
+                assert manager.commit_hits(seed, [16], reader) is not None
+                manager.on_schedule_end(self.step)
+
+            poll = agent.check_xfer_state
+
+            def hold_load(handle):
+                return "PROC" if handle.op == "READ" else poll(handle)
+
+            with patch.object(agent, "check_xfer_state", hold_load):
+                out = manager.prepare_store(keys, positions, _CTX, trigger=trigger)
+                assert out is not None and list(out.keys_to_store) == keys
+                manager.complete_store(keys, positions, _CTX, trigger=trigger)
+                for i in range(steps):
+                    if seed:
+                        assert manager.lookup(seed, reader) == [
+                            LookupResult.HIT_PENDING
+                        ]
+                    else:
+                        probe = [key(101 + i)]
+                        assert manager.lookup(probe, reader) == [LookupResult.RETRY]
+                    manager.on_schedule_end(self.step)
+                    assert manager.primary_tier.is_evictable(keys[0]) is False
+                manager.on_schedule_end(self.step)
+                assert len(objects) == size + len(seed)
+                assert all(manager.primary_tier.is_evictable(k) for k in keys)
+
+            manager.on_schedule_end(self.step)
+            manager.on_request_finished(reader)
+            manager.on_request_finished(_CTX)
+            assert not manager.has_pending_work()
+            assert manager.primary_tier.get_num_available_chunks() == 96
 
 
 class TestMockObjTierShutdown:

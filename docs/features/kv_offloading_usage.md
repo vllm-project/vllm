@@ -717,11 +717,18 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of storage backend I/O threads. |
+| `store_pacing` | no | `false` | Give reads priority by limiting concurrent store transfers. Cannot be combined with `backpressure`. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+
+With `store_pacing: true`, the tier sends stores in slices of up to four keys
+and holds them back while loads or lookups are pending. Stores keep their CPU
+chunks until they finish, so the tier sends more slices at once as they take up
+more of the CPU pool, and stops yielding to reads at about 60%. A store succeeds
+only if all of its slices do.
 
 #### S3-Compatible Storage
 

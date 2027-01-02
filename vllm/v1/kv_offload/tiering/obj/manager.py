@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, check_bool_option
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.tiering.obj.config import (
     InfiniaStoreConfig,
     ObjStoreConfig,
 )
+from vllm.v1.kv_offload.tiering.obj.store_pacer import StorePacer, StoreSlice
 
 if TYPE_CHECKING:
     from nixl._api import nixl_prepped_dlist_handle, nixl_xfer_handle
@@ -160,6 +161,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
+        store_pacing: bool = False,
     ):
         """Args:
         offloading_spec: Offloading configuration.
@@ -178,8 +180,15 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             does both.
         client: Object store client: nixl-obj, nixl-azure-blob, or
             nixl-infinia.
+        store_pacing: Send stores in slices that yield to reads.
 
         """
+        check_bool_option("store_pacing", store_pacing)
+        if store_pacing and backpressure_detector is not None:
+            raise ValueError(
+                f"{tier_type!r} tier cannot enable both store_pacing and "
+                "backpressure. Disable one of them."
+            )
         super().__init__(
             offloading_spec,
             parent_ctx,
@@ -209,7 +218,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         obj_config = config_cls(**store_config)
         params = {**obj_config.to_nixl_params(), "num_threads": str(io_threads)}
         self._agent.create_backend(self._backend, params)
-        self._transfers: dict[int, TransferEntry] = {}
+        self._transfers: dict[JobId | StoreSlice, TransferEntry] = {}
+        self._store_pacer = (
+            StorePacer(self._submit_store_slice, len(parent_ctx.kv_view))
+            if store_pacing
+            else None
+        )
         # Buffered results awaiting the next get_finished_jobs() call:
         # submission-time failures + poll-time completions accumulated
         # during drain_jobs().
@@ -285,9 +299,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     def _submit_transfer(
         self,
-        job_id: int,
+        token: JobId | StoreSlice,
         block_ids: np.ndarray,
-        obj_keys: Iterable[str],
+        keys: Iterable[OffloadKey],
         op: str,
     ) -> None:
         """Submit an async transfer. op is 'WRITE' (store) or 'READ' (load)."""
@@ -296,8 +310,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         # The OBJ backend maps devId -> obj_key. All descriptors must have
         # unique devIds or later registrations overwrite earlier ones.
         nixl_files = [
-            (0, self.block_size_bytes, dev_id, key)
-            for dev_id, key in enumerate(obj_keys, self._next_obj_dev_id)
+            (0, self.block_size_bytes, dev_id, self._file_mapper.get_file_name(key))
+            for dev_id, key in enumerate(keys, self._next_obj_dev_id)
         ]
         self._next_obj_dev_id += len(nixl_files)
 
@@ -327,7 +341,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             if state == "ERR":
                 raise RuntimeError("transfer returned ERR")
         except Exception as exc:
-            logger.warning("NIXL %s submission failed for job %d: %s", op, job_id, exc)
+            logger.warning("NIXL %s submission failed for job %s: %s", op, token, exc)
             for method, handle in (
                 ("release_xfer_handle", xfer_handle),
                 ("release_dlist_handle", obj_handle),
@@ -338,15 +352,29 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                         getattr(self._agent, method)(handle)
                     except Exception as cleanup_exc:
                         logger.warning(
-                            "%s failed for job %d: %s", method, job_id, cleanup_exc
+                            "%s failed for job %s: %s", method, token, cleanup_exc
                         )
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
+            self._transfer_done(token, success=False, transfer_time=None)
             return
 
-        self._transfers[job_id] = TransferEntry(
+        self._transfers[token] = TransferEntry(
             xfer_handle=xfer_handle,
             files_desc=files_desc,
             obj_handle=obj_handle,
+        )
+
+    def _transfer_done(
+        self, token: JobId | StoreSlice, success: bool, transfer_time: float | None
+    ) -> None:
+        if isinstance(token, StoreSlice):
+            assert self._store_pacer is not None
+            self._store_pacer.on_slice_finished(token, success, transfer_time)
+            return
+        if self._store_pacer is not None:
+            # With pacing, only loads use a job ID as the transfer token.
+            self._store_pacer.on_load_finished(token)
+        self._pending_results.append(
+            JobResult(job_id=token, success=success, transfer_time=transfer_time)
         )
 
     def lookup(
@@ -357,13 +385,17 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self._request_is_ready(req_context):
             return [LookupResult.MISS] * len(keys)
         results: list[LookupResult] = []
+        retried = False
         for result in self._lookup_manager.lookup(keys, req_context):
             if result is None:
+                retried = True
                 results.append(LookupResult.RETRY)
             elif result:
                 results.append(LookupResult.HIT)
             else:
                 results.append(LookupResult.MISS)
+        if retried and self._store_pacer is not None:
+            self._store_pacer.on_lookup_retry()
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
@@ -373,9 +405,16 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             return
         self._store_jobs[job_metadata.job_id] = job_metadata
-        obj_keys = (self._file_mapper.get_file_name(k) for k in job_metadata.keys)
+        if self._store_pacer is not None:
+            self._store_pacer.submit_store(job_metadata)
+            return
         self._submit_transfer(
-            job_metadata.job_id, job_metadata.chunk_ids, obj_keys, NIXL_WRITE
+            job_metadata.job_id, job_metadata.chunk_ids, job_metadata.keys, NIXL_WRITE
+        )
+
+    def _submit_store_slice(self, store_slice: StoreSlice) -> None:
+        self._submit_transfer(
+            store_slice, store_slice.chunk_ids, store_slice.keys, NIXL_WRITE
         )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -389,11 +428,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 JobResult(job_id=job_metadata.job_id, success=True)
             )
             return
-        self._load_job_keys[job_metadata.job_id] = list(job_metadata.keys)
-        obj_keys = (self._file_mapper.get_file_name(k) for k in job_metadata.keys)
-        self._submit_transfer(
-            job_metadata.job_id, job_metadata.chunk_ids, obj_keys, NIXL_READ
-        )
+        job_id = job_metadata.job_id
+        keys = list(job_metadata.keys)
+        self._submit_transfer(job_id, job_metadata.chunk_ids, keys, NIXL_READ)
+        self._load_job_keys[job_id] = keys
+        if self._store_pacer is not None and job_id in self._transfers:
+            self._store_pacer.on_load_submitted(job_id)
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         if self._finish_request(req_context):
@@ -402,16 +442,17 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         if self.is_ready():
             self._lookup_manager.flush()
+            if self._store_pacer is not None:
+                self._store_pacer.release_stores()
 
     def _poll_active_transfers(self) -> None:
-        """Poll all in-flight transfers once; move newly-completed (success or
-        failure) into `_pending_results` and release their NIXL handles."""
-        for job_id, entry in list(self._transfers.items()):
+        """Report completions only after releasing the NIXL transfer handles."""
+        for token, entry in list(self._transfers.items()):
             try:
                 state = self._agent.check_xfer_state(entry.xfer_handle)
             except Exception as exc:
                 success = False
-                logger.warning("check_xfer_state raised for job %d: %s", job_id, exc)
+                logger.warning("check_xfer_state raised for job %s: %s", token, exc)
             else:
                 if state == NIXL_PROC:
                     continue
@@ -419,7 +460,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                     success = True
                 else:
                     success = False
-                    logger.warning("transfer failed job=%d state=%s", job_id, state)
+                    logger.warning("transfer failed job=%s state=%s", token, state)
 
             transfer_time = None
             if success:
@@ -442,7 +483,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 # Keep the entry until NIXL confirms that the transfer handle
                 # can be released. The transfer may still access primary-tier
                 # memory, so publishing its result would allow unsafe reuse.
-                logger.warning("release_xfer_handle failed for job %d: %s", job_id, exc)
+                logger.warning("release_xfer_handle failed for job %s: %s", token, exc)
                 continue
 
             # Once the transfer handle is released, these remaining cleanup
@@ -451,22 +492,14 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             try:
                 self._agent.release_dlist_handle(entry.obj_handle)
             except Exception as exc:
-                logger.warning(
-                    "release_dlist_handle failed for job %d: %s", job_id, exc
-                )
+                logger.warning("release_dlist_handle failed for job %s: %s", token, exc)
             try:
                 self._agent.deregister_memory(entry.files_desc)
             except Exception as exc:
-                logger.warning("deregister_memory failed for job %d: %s", job_id, exc)
+                logger.warning("deregister_memory failed for job %s: %s", token, exc)
 
-            del self._transfers[job_id]
-            self._pending_results.append(
-                JobResult(
-                    job_id=job_id,
-                    success=success,
-                    transfer_time=transfer_time,
-                )
-            )
+            del self._transfers[token]
+            self._transfer_done(token, success, transfer_time)
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         """Poll transfers; a failed promotion marks its cached verdicts False
@@ -474,6 +507,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._poll_active_transfers()
         results = self._pending_results
         self._pending_results = []
+        if self._store_pacer is not None:
+            results.extend(self._store_pacer.take_finished())
         for result in results:
             job = self._store_jobs.pop(result.job_id, None)
             if result.success and job is not None:
@@ -496,10 +531,11 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         """Block until every submitted transfer has completed or failed.
 
         nixl exposes only `check_xfer_state` (poll-based), so this loops
-        until `_transfers` is empty. Results accumulate in
-        `_pending_results` and are surfaced by the next
-        `get_finished_jobs()` call.
+        until `_transfers` is empty. Unsent stores fail. The next
+        `get_finished_jobs()` call returns all results.
         """
+        if self._store_pacer is not None:
+            self._store_pacer.cancel_queued()
         self._drain_transfers(_SLOW_DRAIN_WARNING_S)
         if self._transfers:
             logger.warning(
@@ -523,6 +559,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         super().shutdown()
         if not self.is_ready():
             return
+        if self._store_pacer is not None:
+            self._store_pacer.cancel_queued()
         self._lookup_manager.shutdown()
         # Releasing the handle of an in-flight transfer may leave its I/O running,
         # so wait for it. Raising makes the parent keep the primary memory mapped.
