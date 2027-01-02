@@ -8,7 +8,7 @@ In push mode, scheduler-side responsibilities are:
   (D's identity + locally allocated block IDs) into
   `_push_pending_registrations`. The D worker drains it from
   `meta.push_registrations` next step and sends a NIXL notification to the
-  P worker (no scheduler-level networking).
+  P worker.
 * P side (prefill): on `request_finished`, stash the finished block IDs
   into `_finished_request_blocks` for the lease, and into
   `_newly_finished_push_blocks` so the P worker picks them up via
@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING, Any
+
+import msgspec
+import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
@@ -69,6 +72,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     """
 
     _TRANSFER_MODE: str = "push"
+    _start_socket: zmq.Socket | None = None
+    _progress: dict[str, tuple[TransferId, int]] | None = None
 
     def __init__(
         self,
@@ -108,6 +113,17 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
+        self._start_endpoint = vllm_config.kv_transfer_config.get_from_extra_config(
+            "push_prefill_start_endpoint", None
+        )
+        if (
+            self._start_endpoint
+            and vllm_config.kv_transfer_config.get_from_extra_config(
+                "push_prefill_progress", False
+            )
+        ):
+            self._progress = {}
+        self._connect_start_socket()
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=not vllm_config.kv_transfer_config.is_kv_consumer
@@ -115,6 +131,83 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
+
+    def _connect_start_socket(self) -> None:
+        if self._start_endpoint:
+            sock = zmq.Context.instance().socket(zmq.PUSH)
+            sock.sndhwm = 256
+            sock.connect(self._start_endpoint)
+            self._start_socket = sock
+
+    def shutdown(self) -> None:
+        if self._start_socket is not None:
+            self._start_socket.close(linger=0)
+            self._start_socket = None
+        super().shutdown()
+
+    def checkpoint_restore(self) -> None:
+        super().checkpoint_restore()
+        self._connect_start_socket()
+
+    def _notify_prefill_starts(self, output: SchedulerOutput) -> None:
+        """Best effort only. The proxy also observes the HTTP prefill response."""
+        if self._progress:
+            for req_id in output.finished_req_ids:
+                self._progress.pop(req_id, None)
+            cached = output.scheduled_cached_reqs
+            for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens):
+                if req_id in self._progress:
+                    transfer_id, total = self._progress[req_id]
+                    self._send_progress(output, req_id, transfer_id, total, computed)
+        for req in output.scheduled_new_reqs:
+            if not output.num_scheduled_tokens.get(req.req_id):
+                continue
+            sampling = req.sampling_params
+            if sampling is None or not sampling.extra_args:
+                continue
+            params = sampling.extra_args.get("kv_transfer_params")
+            if not params or not params.get("do_remote_decode"):
+                continue
+            transfer_id = get_transfer_id(params)
+            if transfer_id is None:
+                continue
+            self._send_progress(
+                output,
+                req.req_id,
+                transfer_id,
+                len(req.prefill_token_ids),
+                req.num_computed_tokens,
+            )
+
+    def _send_progress(
+        self,
+        output: SchedulerOutput,
+        req_id: str,
+        transfer_id: TransferId,
+        total: int,
+        computed: int,
+    ) -> None:
+        assert self._start_socket is not None
+        remaining = total - computed
+        hint: tuple = (transfer_id, remaining)
+        if self._progress is not None:
+            scheduled = output.num_scheduled_tokens.get(req_id, 0)
+            if not scheduled:
+                return
+            if scheduled < remaining:
+                self._progress[req_id] = (transfer_id, total)
+            else:
+                self._progress.pop(req_id, None)
+            hint = (
+                transfer_id,
+                remaining,
+                scheduled,
+                output.total_num_scheduled_tokens,
+            )
+        try:
+            self._start_socket.send(msgspec.msgpack.encode(hint), flags=zmq.DONTWAIT)
+        except zmq.Again:
+            logger.warning_once("Dropping prefill progress hints: proxy queue full")
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -353,6 +446,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     ) -> KVConnectorMetadata:
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
+        if self._start_socket is not None:
+            self._notify_prefill_starts(scheduler_output)
 
         # Watchdog: any D-side registration whose deadline has passed without
         # a corresponding push completion is treated as failed and cleaned up.

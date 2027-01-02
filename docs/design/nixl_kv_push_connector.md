@@ -22,6 +22,41 @@ interactions specific to the push design. The pull-mode design is
 unchanged; the push connector reuses the same handshake, NIXL agent
 setup, and metadata path wherever possible.
 
+## Choosing when to dispatch decode
+
+The [push proxy example](../../examples/disaggregated/disaggregated_serving/disagg_proxy_pushconnector_demo.py)
+defaults to `--decode-allocation-policy early`. It submits both legs together,
+so D can hold KV blocks while the request is still in P's waiting queue.
+
+To keep that queueing time out of D's reservation, add
+`"push_prefill_start_endpoint": "tcp://127.0.0.1:5602"` to P's
+`kv_connector_extra_config` and start the proxy with
+`--decode-allocation-policy prefill_start --prefill-start-endpoint tcp://127.0.0.1:5602`.
+No change is needed on D. The proxy binds this address. For separate hosts,
+use a trusted private network reachable from P and one endpoint per proxy.
+
+P sends the transfer ID and uncached prompt length when the first nonempty
+prefill batch is scheduled. This marks admission, not GPU kernel execution.
+Only the proxy dispatches D. Allocation still depends on D's scheduler.
+The hint is nonblocking and carries no KV data. If it is lost, the successful
+prefill response releases D instead. This can delay the handshake on short
+requests or when D is busy. The existing KV lease must cover that delay.
+
+For long prompts, set `"push_prefill_progress": true` alongside the endpoint
+on P and use `--decode-allocation-policy just_in_time` on the proxy.
+P reports each scheduled chunk's remaining tokens, chunk size and batch
+load. The proxy revises the deadline on each hint using the number of
+remaining rounds and a rolling median step duration for similar batch sizes.
+It subtracts the observed median time from dispatch to receipt of
+the first registration hint per request (last 64 samples per D after warm-up).
+This interval includes HTTP dispatch and D queueing. It does not measure
+the KV write itself. All timestamps are taken on the proxy.
+
+Missing history or a start-only hint falls back to `prefill_start`.
+A successful P response always releases D. Under varying load, dropped
+hints or pipeline overlap, estimates may be inaccurate and increase latency.
+Use one proxy per endpoint and tune the policy using the target workload.
+
 ## High-level flow
 
 ```mermaid
