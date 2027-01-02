@@ -2761,6 +2761,62 @@ def test_aborted_reader_tombstone_not_charged_to_next_request(monkeypatch):
         s.shutdown()
 
 
+@pytest.mark.parametrize("abort", [False, True])
+@pytest.mark.parametrize("outcome", ["completed", "tombstoned", "quarantined"])
+def test_shared_read_failure_is_scoped_to_announced_peer(monkeypatch, abort, outcome):
+    s = _consumer_sched(monkeypatch)
+    first, second, third = _FakeSession(), _FakeSession(), _FakeSession()
+    s._sessions.update({("h", 1): first, ("h", 2): second, ("other", 1): third})
+
+    def reader(name, host="h", port=1):
+        params = _params("h1", 1)
+        params["h1"].update(peer_host=host, peer_port=port)
+        return _Request([_feature("h1")], params, name)
+
+    a, same = reader("A"), reader("same", port="1")
+    b, c = reader("B", port=2), reader("C", host="other")
+    try:
+        for req in (a, same, b, c):
+            assert not s.ensure_cache_available(req, 0)
+        since = s._deferred_since["h1"].copy()
+        if abort:
+            s.request_finished(a)
+        s.build_connector_meta(scheduler_output=None)
+        getattr(first._results, outcome).add("h1")
+
+        if outcome == "quarantined":
+            entry = s._cache.get("h1")
+            assert entry is not None
+            # Admission during quarantine still fails even for a different peer.
+            assert not s.ensure_cache_available(reader("early", port=2), 0)
+            assert s.take_unavailable_requests() == {"early"}
+            assert s._cache.get("h1") is entry and not entry.ready
+            s.build_connector_meta(scheduler_output=None)
+            first._results.settled.append(("h1", list(entry.block_ids)))
+
+        success = outcome == "completed"
+        for req in [same] if abort else [a, same]:
+            assert s.ensure_cache_available(req, 0) is success
+            assert s.take_unavailable_requests() == (
+                set() if success else {req.request_id}
+            )
+        if not success:
+            for req in (b, c):
+                assert not s.ensure_cache_available(req, 0)
+                assert not s.take_unavailable_requests()
+                assert s._deferred_since["h1"][req.request_id] == since[req.request_id]
+            s.build_connector_meta(scheduler_output=None)
+            second._results.completed.add("h1")
+
+        assert s.ensure_cache_available(b, 0)
+        assert s.ensure_cache_available(c, 0)
+        assert first.started == ["h1"]
+        assert second.started == ([] if success else ["h1"])
+        assert third.started == []
+    finally:
+        s.shutdown()
+
+
 def test_shared_in_flight_tombstone_fails_only_surviving_readers(monkeypatch):
     """Aborted reader drops its ownership while surviving readers keep theirs."""
     s = _consumer_sched(monkeypatch)

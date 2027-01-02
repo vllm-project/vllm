@@ -30,6 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     bypasses_encoder,
     get_encoder_output_width,
@@ -157,7 +158,7 @@ class ECCPUScheduler:
         self._orphaned_xfers: list[Any] = []
         self._quarantined_blocks: dict[str, int] = {}
         self._in_flight: set[str] = set()
-        self._in_flight_readers: dict[str, set[str]] = {}
+        self._in_flight_readers: dict[str, dict[str, PeerAddr | None]] = {}
         self._tombstones: dict[str, set[str]] = {}
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
@@ -847,8 +848,8 @@ class ECCPUScheduler:
             # Do not attach newly arriving readers to an abandoned read whose
             # original readers all aborted; let the transfer settle and allow
             # new waiters to try their own announced producer if it fails.
-            if self._in_flight_readers.get(mm_hash):
-                self._in_flight_readers[mm_hash].add(request.request_id)
+            if readers := self._in_flight_readers.get(mm_hash):
+                readers[request.request_id] = self._announced_peer(remote)
             return False
         if mm_hash in self._step_completed:
             return False
@@ -873,17 +874,23 @@ class ECCPUScheduler:
             raise _RemoteUnavailable("the read could not be started") from error
         if started:
             self._in_flight.add(mm_hash)
-            self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
+            self._in_flight_readers[mm_hash] = {
+                request.request_id: self._announced_peer(remote)
+            }
         return False
+
+    @staticmethod
+    def _announced_peer(remote: dict[str, Any]) -> PeerAddr | None:
+        try:
+            return remote["peer_host"], int(remote["peer_port"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
 
     def _check_read_quarantine(self, mm_hash: str, remote: dict[str, Any]) -> None:
         if self._data is not None:
-            try:
-                peer = (remote["peer_host"], int(remote["peer_port"]))
-            except (KeyError, TypeError, ValueError, OverflowError) as error:
-                raise _RemoteUnavailable(
-                    "the announced peer address was unusable"
-                ) from error
+            peer = self._announced_peer(remote)
+            if peer is None:
+                raise _RemoteUnavailable("the announced peer address was unusable")
             if not self._data.can_submit_read(peer):
                 raise _RemoteUnavailable(
                     "the peer has READs whose release is unconfirmed"
@@ -1070,11 +1077,11 @@ class ECCPUScheduler:
             session.poll(all_messages.get(addr, []), now)
         for addr in self._transport.poll_dead():
             self._on_peer_down(addr)
-        for session in self._sessions.values():
-            self._process_session_results(session)
+        for addr, session in self._sessions.items():
+            self._process_session_results(session, addr)
         self._poll_orphaned_xfers(now)
 
-    def _process_session_results(self, session: Any) -> None:
+    def _process_session_results(self, session: Any, addr: PeerAddr) -> None:
         r = session.take_results()
         # Count shared reads once, even when several requests wait on a hash.
         for metric, total in (
@@ -1093,18 +1100,19 @@ class ECCPUScheduler:
                 self._deferred_since.pop(mm_hash, None)
             self._step_completed.add(mm_hash)
             logger.debug("EC consumer: NIXL xfer complete mm_hash=%s", mm_hash)
-        for mm_hash in r.tombstoned:
+        for mm_hash in r.tombstoned | r.quarantined:
             self._in_flight.discard(mm_hash)
+            # Readers sharing this READ may have announced another producer.
+            readers = self._in_flight_readers.pop(mm_hash, {})
+            for request_id, peer in readers.items():
+                if peer == addr:
+                    self._tombstones.setdefault(mm_hash, set()).add(request_id)
+        for mm_hash in r.tombstoned:
             self._cache.discard(mm_hash)
-            if readers := self._in_flight_readers.pop(mm_hash, None):
-                self._tombstones.setdefault(mm_hash, set()).update(readers)
             logger.debug("EC consumer: NIXL xfer failed mm_hash=%s", mm_hash)
         for mm_hash in r.quarantined:
             # DMA still running: keep the blocks reserved (entry stays
             # not-ready, hence non-evictable) until the xfer settles.
-            self._in_flight.discard(mm_hash)
-            if readers := self._in_flight_readers.pop(mm_hash, None):
-                self._tombstones.setdefault(mm_hash, set()).update(readers)
             entry = self._cache.get(mm_hash)
             if entry is not None:
                 self._quarantined_blocks[mm_hash] = len(entry.block_ids)
@@ -1136,7 +1144,7 @@ class ECCPUScheduler:
         if session is None:
             return
         session.on_peer_down()
-        self._process_session_results(session)
+        self._process_session_results(session, addr)
         # A READ still in flight may write into its blocks after the session
         # is gone, so keep polling it instead of letting close() drop it.
         self._orphaned_xfers.extend(session.take_quarantined())
@@ -1379,7 +1387,7 @@ class ECCPUScheduler:
             self._clear_remote_wait(request.request_id, mm_hash)
             readers = self._in_flight_readers.get(mm_hash)
             if readers is not None:
-                readers.discard(request.request_id)
+                readers.pop(request.request_id, None)
                 if not readers:
                     del self._in_flight_readers[mm_hash]
             owners = self._tombstones.get(mm_hash)
