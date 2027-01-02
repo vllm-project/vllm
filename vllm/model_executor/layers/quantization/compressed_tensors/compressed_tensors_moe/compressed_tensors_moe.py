@@ -18,9 +18,6 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa
     WNA16_SUPPORTED_BITS,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    should_ignore_layer,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp8Dynamic,
@@ -30,6 +27,97 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
+def _expert_layouts(layer):
+    """Build source names without calling a partially initialized layer."""
+    moe = layer.moe_config
+    # Substituted experts retain the full router but only store compute rows.
+    logical = min(moe.num_experts, moe.num_logical_experts)
+    primary = (
+        layer.ckpt_gate_proj_name,
+        layer.ckpt_down_proj_name,
+        layer.ckpt_up_proj_name,
+    )
+    for names in (primary, *layer.alternate_expert_names):
+        mapping = layer.build_expert_params_mapping(
+            *names,
+            num_experts=logical + layer.expert_map_manager.num_fused_shared_experts,
+            num_redundant_experts=moe.num_experts - logical,
+            routed_experts_prefix="",
+            include_fused=True,
+            is_gated=moe.is_act_and_mul,
+        )
+        split = {}
+        fused = {}
+        stacked = {}
+        for _, path, expert, shard in mapping:
+            index, _, projection = (
+                path.removeprefix("experts.").removesuffix(".").partition(".")
+            )
+            if not index.isdecimal():
+                stacked[shard] = path
+            elif projection in names:
+                split[expert, shard] = path
+            else:
+                fused[expert, shard] = path
+        yield split, fused, stacked
+
+
+def _moe_projection_target(quant_config, layer: torch.nn.Module, layer_name: str):
+    """Choose one scheme for the projections stored in the checkpoint."""
+    rules = quant_config._projection_resolver(layer)
+    if rules.ignored:
+        return None
+    if not any(
+        rule.startswith(("re:", f"{layer_name}."))
+        for rule in (*rules.targets.targets, *rules.ignore.targets)
+    ):
+        return rules.default
+
+    names = {}
+    layouts = []
+    slots = {}
+    for split, fused, stacked in _expert_layouts(layer):
+        if not split:
+            continue
+        if not slots:
+            slots = split
+        family = [tuple(dict.fromkeys(split.values()))]
+        if fused:
+            family.append(tuple(dict.fromkeys((split | fused).values())))
+        if stacked:
+            index = 0 if layer.prefer_stacked_experts else len(family)
+            family.insert(index, tuple(dict.fromkeys(stacked.values())))
+        layouts.append(family)
+        for layout in family:
+            for path in layout:
+                suffix = path.removeprefix("experts.").removesuffix(".")
+                names[path] = f"{layer_name}.{suffix}"
+
+    if not names:
+        return rules.default
+    matches = {path: rules.resolve(name) for path, name in names.items()}
+    present = [
+        path
+        for path, name in names.items()
+        if rules.checkpoint and name in rules.checkpoint
+    ]
+    if present:
+        chosen = rules.uniform(layer_name, [matches[path].target for path in present])
+    else:
+        chosen = rules.expert_target(layer_name, layouts, matches)
+
+    conflicts = {
+        path: names[path] if rules.conflicts(match, chosen) else None
+        for path, match in matches.items()
+    }
+    if any(conflicts.values()):
+        # A model that renames a split tensor may have only its slot left.
+        for slot, path in slots.items():
+            conflicts[slot] = conflicts[path]
+        layer.projection_conflicts = conflicts
+    return chosen
+
+
 class CompressedTensorsMoEMethod(FusedMoEMethodBase):
     @staticmethod
     def get_moe_method(
@@ -37,53 +125,10 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         layer_name: str,
     ) -> FusedMoEMethodBase:
-        # RoutedExperts was made by combining multiple Linears so need to
-        # make sure quantization config for Linear can target it
-        quant_config._add_fused_moe_to_target_scheme_map()
-        projection_names = [
-            name
-            for name in (
-                layer.ckpt_gate_proj_name,
-                layer.ckpt_up_proj_name,
-                layer.ckpt_down_proj_name,
-            )
-            if name is not None
-        ]
-        # TODO: refactor this to use expert_mapping and check all layer numbers
-        unfused_names = [f"{layer_name}.0.{name}" for name in projection_names]
-        all_scheme_dicts = [
-            quant_config.get_scheme_dict(layer, name) for name in unfused_names
-        ]
-        if all(scheme is None for scheme in all_scheme_dicts) and not any(
-            should_ignore_layer(
-                name,
-                ignore=quant_config.ignore,
-                fused_mapping=quant_config.packed_modules_mapping,
-            )
-            for name in unfused_names
-        ):
-            # Stacked checkpoints target modules without a per-expert index.
-            gate_up = {
-                ("gate_proj", "up_proj"): "gate_up_proj",
-                ("w1", "w3"): "w13",
-            }.get((layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name))
-            if gate_up is not None:
-                projection_names = [gate_up, layer.ckpt_down_proj_name]
-            all_scheme_dicts = [
-                quant_config.get_scheme_dict(layer, f"{layer_name}.{name}")
-                for name in projection_names
-            ]
-
-        # Include ignored/unmatched projections (None) in the uniformity check.
-        scheme_dict = all_scheme_dicts[0]
-        if any(scheme != scheme_dict for scheme in all_scheme_dicts):
-            raise ValueError(
-                "All MoE projections need to have same "
-                "quantization scheme but found multiple"
-            )
-
-        if scheme_dict is None:  # ignored layer
+        target = _moe_projection_target(quant_config, layer, layer_name)
+        if target is None:
             return UnquantizedFusedMoEMethod(layer.moe_config)
+        scheme_dict = quant_config._scheme_for_target(target)
 
         # TODO: @dsikka: refactor this to use schemes as other kernels
         # are supported + check if the layer is being ignored.

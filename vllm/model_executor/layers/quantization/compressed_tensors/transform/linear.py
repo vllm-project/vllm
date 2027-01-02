@@ -25,6 +25,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.transform.module
 from vllm.model_executor.layers.quantization.compressed_tensors.transform.utils import (  # noqa: E501
     TransformTuple,
 )
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    get_fused_shard_names,
+)
 
 
 class CompressedTensorsLinearTransformMethod(LinearMethodBase):
@@ -177,7 +180,7 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
                 raise ValueError("Must have same input")
 
             for part_index in range(num_partitions):
-                if self.input_tfms[part_index] != self.input_tfms[0]:
+                if self.input_tfms.get(part_index) != self.input_tfms[0]:
                     raise ValueError("Must have same input")
 
         if len(self.output_tfms) > 0:
@@ -241,24 +244,5 @@ def get_schemes_args(
 def get_layer_partition_names(
     layer_name: str, packed_modules_mapping: dict[str, list[str]]
 ) -> list[str]:
-    """Get all partition names associated with this layer.
-    Names are returned in order of their partition indices.
-
-    ```python
-    mapping = {"gate_up_proj", "gate_proj", "up_proj"}
-
-    assert get_layer_partition_names("mlp.gate_up_proj", mapping) == [
-        "gate_proj",
-        "up_proj",
-    ]
-    assert get_layer_partition_names("mlp.down_proj", mapping) == ["down_proj"]
-    ```
-    """
-    for fused_suffix, part_suffixes in packed_modules_mapping.items():
-        if layer_name.endswith(fused_suffix):
-            return [
-                layer_name.removesuffix(fused_suffix) + part_suffix
-                for part_suffix in part_suffixes
-            ]
-
-    return [layer_name]
+    """Return fully qualified names in checkpoint shard order."""
+    return get_fused_shard_names(layer_name, packed_modules_mapping) or [layer_name]

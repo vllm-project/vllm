@@ -30,7 +30,11 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.utils import copy_weight_, kernel_parameters
+from vllm.model_executor.utils import (
+    check_weight_dtype,
+    copy_weight_,
+    kernel_parameters,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -89,6 +93,9 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # Additional checkpoint spellings for (gate, down, up), kept as separate
+    # families until a checkpoint identifies the names it actually contains.
+    alternate_expert_names: tuple[tuple[str, str, str], ...] = ()
 
     def __init__(
         self,
@@ -119,6 +126,7 @@ class RoutedExperts(PluggableLayer):
         e_score_correction_bias: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         hash_indices_table: torch.Tensor | None = None,
+        prefer_stacked_experts: bool = False,
     ):
         super().__init__()
         self.layer_name = layer_name
@@ -135,6 +143,7 @@ class RoutedExperts(PluggableLayer):
                 "pass None."
             )
         self.is_fused_checkpoint_transposed = is_fused_checkpoint_transposed
+        self.prefer_stacked_experts = prefer_stacked_experts
         self.expert_map_manager = expert_map_manager
         self.hidden_size = moe_config.hidden_dim
         self.global_num_experts = moe_config.num_experts
@@ -695,6 +704,8 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: Literal[False],
+        *,
+        checkpoint_name: str | None = None,
     ) -> None: ...
 
     @overload
@@ -706,6 +717,8 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: Literal[True],
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool: ...
 
     def weight_loader(
@@ -716,7 +729,22 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: bool = False,
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool | None:
+        # A checkpoint can store stacked weights and per-expert scales.
+        # Renamed split weights are identified by their expert and shard.
+        conflicts = getattr(self, "projection_conflicts", None)
+        if conflicts and weight_name.endswith(("weight", "weight_packed")):
+            key = (
+                checkpoint_name
+                if checkpoint_name is not None
+                else (expert_id, shard_id)
+            )
+            if checkpoint_name is not None and key not in conflicts:
+                raise ValueError(f"Unknown checkpoint projection {checkpoint_name!r}")
+            if conflict := conflicts.get(key):
+                raise ValueError(f"Incompatible quantization scheme for {conflict}")
         quant_config_name = self.quant_config and self.quant_config.get_name()
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
@@ -1020,6 +1048,17 @@ class RoutedExperts(PluggableLayer):
 
         # Case model weights
         if "weight" in weight_name:
+            # Alias matching cannot tell which projections the checkpoint
+            # actually stores. Check the incoming shard before copy_ casts it.
+            if (
+                quant_config_name == "compressed-tensors"
+                and loaded_weight.dtype != param.dtype
+            ):
+                check_weight_dtype(
+                    f"{weight_name}, expert {global_expert_id}, shard {shard_id}",
+                    loaded_weight.dtype,
+                    param.dtype,
+                )
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
@@ -1036,6 +1075,7 @@ class RoutedExperts(PluggableLayer):
     ) -> Iterable[str]:
         expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
+        conflicts = getattr(self, "projection_conflicts", None)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 
@@ -1073,6 +1113,7 @@ class RoutedExperts(PluggableLayer):
                         # Fused tensors use the first contiguous run of matches.
                         break
                     continue
+                source = {"checkpoint_name": weight_name} if conflicts else {}
                 matched = True
                 is_per_expert_fused_w13 = (
                     not is_fused
@@ -1164,6 +1205,7 @@ class RoutedExperts(PluggableLayer):
                         shard_id=shard_id,
                         expert_id=expert_id,
                         return_success=True,
+                        **source,
                     )
                     if success:
                         logger.debug(

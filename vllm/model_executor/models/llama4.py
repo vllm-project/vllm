@@ -138,6 +138,8 @@ class Llama4MoE(nn.Module):
             renormalize=False,
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
+            # Llama 4 stores experts as two stacked parameters by default.
+            routed_experts_args={"prefer_stacked_experts": True},
             is_sequence_parallel=self.is_sequence_parallel,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -510,14 +512,22 @@ class Llama4Model(LlamaModel):
             if fused and isinstance(new_loaded_weight, torch.Tensor):
                 new_loaded_weight = new_loaded_weight.contiguous()
 
-            # Load the weight into the module parameter with corresponding
-            # shard id and expert id.
+            # A stacked tensor and individual expert weights share the same
+            # destination. Preserve the source key through the split.
+            source = {}
+            if (
+                fused
+                and self.quant_config is not None
+                and self.quant_config.get_name() == "compressed-tensors"
+            ):
+                source["checkpoint_name"] = weight_name
             weight_loader(
                 param,
                 new_loaded_weight,
                 full_param_name,
                 shard_id=shard_id,
                 expert_id=expert_id,
+                **source,
             )
             loaded_params.add(full_param_name)
             expert_param_loaded = True
@@ -535,9 +545,6 @@ class Llama4Model(LlamaModel):
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
-        # Indicate whether the expert weights are fused into a single weight
-        # tensor.
-        fused_experts_params = False
         # Expert parameter mapping for the case where the expert weights are
         # not fused into a single weight tensor.
         expert_params_mapping = fused_moe_make_expert_params_mapping(
@@ -568,9 +575,9 @@ class Llama4Model(LlamaModel):
             # If the name contains "experts.gate_up_proj" or "experts.down_proj"
             # without the expert indices, it means the expert weights are fused
             # into a single weight tensor across all experts.
-            if "experts.gate_up_proj" in name or "experts.down_proj" in name:
-                fused_experts_params = True
-                expert_params_mapping = expert_params_mapping_fused
+            fused_experts_params = (
+                "experts.gate_up_proj" in name or "experts.down_proj" in name
+            )
 
             # Iterate over stacked_params_mapping to check if the current weight
             # is one of the stacked parameters. If so, load the weight with the
@@ -625,7 +632,9 @@ class Llama4Model(LlamaModel):
                     loaded_weight,
                     params_dict,
                     loaded_params,
-                    expert_params_mapping,
+                    expert_params_mapping_fused
+                    if fused_experts_params
+                    else expert_params_mapping,
                     fused=fused_experts_params,
                 ):
                     continue
