@@ -163,6 +163,7 @@ impl ChatEventStream {
                 | ChatEvent::BlockEnd { .. }
                 | ChatEvent::ToolCallStart { .. }
                 | ChatEvent::ToolCallArgumentsDelta { .. }
+                | ChatEvent::ToolCallAbort { .. }
                 | ChatEvent::ToolCallEnd { .. } => {}
             }
         }

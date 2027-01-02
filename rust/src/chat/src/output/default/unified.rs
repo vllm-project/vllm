@@ -12,7 +12,9 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
-use vllm_parser::unified::{Phase, UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
+use vllm_parser::unified::{
+    Phase, UnifiedParser, UnifiedParserError, UnifiedParserEvent, UnifiedParserOutput,
+};
 use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
 
 use crate::Result;
@@ -118,7 +120,7 @@ impl UnifiedParserState {
 
                 let mut events = Vec::new();
                 self.process_parser_output(output, &mut events)?;
-                self.open_call_index = None;
+                self.abort_open_call(&mut events, &error);
 
                 let recovered = self.parser.reset();
                 if recovered.text.is_empty() && events.is_empty() {
@@ -149,11 +151,10 @@ impl UnifiedParserState {
 
         match self.parser.finish() {
             Ok(output) => self.process_parser_output(output, &mut events)?,
-            // The output stopped inside a tool call (`max_tokens`, a stop
-            // string): drop the unfinished markup like Python's parser engine
-            // instead of returning it as text. Earlier events stand.
+            // A token limit or stop string cut the call short. Drop its markup
+            // instead of treating it as malformed text.
             Err(error) if error.is_incomplete_tool_call() => {
-                self.open_call_index = None;
+                self.abort_open_call(&mut events, &error);
                 let _ = self.parser.reset();
             }
             Err(error) => {
@@ -162,7 +163,7 @@ impl UnifiedParserState {
                     "unified parser finish failed; closing open parser state"
                 );
                 self.parser_failed = true;
-                self.open_call_index = None;
+                self.abort_open_call(&mut events, &error);
                 let recovered = self.parser.reset();
                 self.push_piece_delta(
                     &mut events,
@@ -173,6 +174,16 @@ impl UnifiedParserState {
         }
 
         Ok(events)
+    }
+
+    fn abort_open_call(&mut self, events: &mut Vec<AssistantEvent>, error: &UnifiedParserError) {
+        if self.open_call_index.take().is_some()
+            && let Some(source) = self.parser.take_unfinished_tool_call()
+        {
+            events.push(AssistantEvent::ToolCallAbort {
+                fallback: (!error.is_incomplete_tool_call()).then_some(source),
+            });
+        }
     }
 
     /// Apply one parsed unified output to the current stream state.
@@ -199,6 +210,20 @@ impl UnifiedParserState {
                 UnifiedParserEvent::ToolCall(item) => {
                     self.text_phase = None;
                     self.process_tool_item(item, events)?;
+                }
+                UnifiedParserEvent::ToolCallEnd {
+                    tool_index,
+                    arguments,
+                } => {
+                    if self.open_call_index != Some(tool_index) {
+                        return Err(Error::ToolCallStreamInvariant {
+                            message: format!(
+                                "received end for tool index {tool_index} without its start"
+                            ),
+                        });
+                    }
+                    self.open_call_index = None;
+                    events.push(AssistantEvent::ToolCallEnd { arguments });
                 }
             }
         }
@@ -417,6 +442,7 @@ mod tests {
         tool_call_id: Option<String>,
         finish_output: Option<UnifiedParserOutput>,
         finish_error_reset_text: Option<String>,
+        unfinished_call: Option<String>,
     }
 
     impl ScriptedParser {
@@ -427,6 +453,7 @@ mod tests {
                 tool_call_id: Some("call_test".to_string()),
                 finish_output: None,
                 finish_error_reset_text: None,
+                unfinished_call: None,
             }
         }
 
@@ -469,6 +496,10 @@ mod tests {
 
         fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
             self.tool_call_id.as_deref()
+        }
+
+        fn take_unfinished_tool_call(&mut self) -> Option<String> {
+            self.unfinished_call.take()
         }
 
         fn finish(&mut self) -> vllm_parser::unified::Result<UnifiedParserOutput> {
@@ -1004,6 +1035,49 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn unified_stream_recovers_only_unfinished_calls() {
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+
+        for unfinished in [false, true] {
+            for error_at_finish in [false, true] {
+                let partial_call = tool_call("weather", r#"{"city":"Par"#);
+                let mut parser = if error_at_finish {
+                    ScriptedParser::new([ScriptedStep::Output(partial_call)])
+                        .with_finish_error("tail")
+                } else {
+                    ScriptedParser::new([ScriptedStep::Error {
+                        committed: partial_call,
+                        reset_text: "tail".into(),
+                    }])
+                };
+                parser.unfinished_call = unfinished.then(|| "prefix".to_string());
+                let parsed = collect(parser, vec![finished_delta("bad")]).await;
+                let events =
+                    structured_chat_event_stream(stream::iter(parsed.into_iter().map(Ok)), None)
+                        .collect::<Vec<_>>()
+                        .await
+                        .into_iter()
+                        .collect::<crate::Result<Vec<_>>>()
+                        .unwrap();
+
+                assert_eq!(
+                    events.iter().any(|event| matches!(event, ChatEvent::ToolCallAbort { .. })),
+                    unfinished
+                );
+                let Some(ChatEvent::Done { message, .. }) = events.last() else {
+                    panic!("expected final message");
+                };
+                assert_eq!(message.tool_calls().count(), usize::from(!unfinished));
+                assert_eq!(
+                    message.text(),
+                    if unfinished { "prefixtail" } else { "tail" }
+                );
+            }
+        }
     }
 
     #[tokio::test]

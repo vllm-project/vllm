@@ -62,6 +62,10 @@ impl SeedOssToolParser {
 }
 
 impl ToolParser for SeedOssToolParser {
+    fn take_unfinished_tool_call(&mut self) -> Option<String> {
+        self.inner.take_unfinished_tool_call()
+    }
+
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.inner.parse_into(chunk, output)
     }
@@ -224,7 +228,7 @@ mod tests {
         );
 
         assert!(output.normal_text().is_empty());
-        assert!(output.calls().is_empty());
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
 
         output.append(parser.parse_chunk("_call>").unwrap());
         output.append(parser.finish().unwrap());

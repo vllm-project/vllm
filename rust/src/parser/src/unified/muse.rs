@@ -1668,6 +1668,7 @@ mod tests {
             .map(|event| match event {
                 UnifiedParserEvent::Text { text, phase } => (phase, text.text),
                 UnifiedParserEvent::Reasoning(text) => (None, format!("reasoning: {}", text.text)),
+                UnifiedParserEvent::ToolCallEnd { .. } => (None, "call end".to_string()),
                 UnifiedParserEvent::ToolCall(call) => (None, format!("call: {:?}", call.name)),
             })
             .collect::<Vec<_>>();
