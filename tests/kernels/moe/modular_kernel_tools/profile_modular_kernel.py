@@ -12,8 +12,6 @@ import torch.distributed as dist
 
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -21,8 +19,8 @@ from .common import (
     Config,
     RankTensors,
     WeightTensors,
-    _make_gscale,
     make_modular_kernel,
+    make_quant_config,
 )
 from .parallel_utils import ProcessGroupInfo, parallel_launch_with_config
 
@@ -82,24 +80,7 @@ def profile_modular_kernel(
     # weights for rank
     rank_weights = weights.slice_weights(pgi.rank, config.num_local_experts)
 
-    if config.quant_dtype == "nvfp4":
-        gscale = _make_gscale(config.num_local_experts)
-    else:
-        gscale = None
-
-    quant_config = FusedMoEQuantConfig.make(
-        config.quant_dtype,
-        w1_scale=rank_weights.w1_scale,
-        w2_scale=rank_weights.w2_scale,
-        a1_scale=rank_tensors.hidden_states_scale,
-        g1_alphas=(1 / rank_weights.w1_gs) if rank_weights.w1_gs is not None else None,
-        g2_alphas=(1 / rank_weights.w2_gs) if rank_weights.w2_gs is not None else None,
-        a1_gscale=gscale,
-        a2_gscale=gscale,
-        block_shape=config.quant_block_shape,
-        per_act_token_quant=config.is_per_act_token_quant,
-        per_out_ch_quant=config.is_per_out_ch_quant,
-    )
+    quant_config = make_quant_config(config, rank_weights, rank_tensors)
 
     # make modular kernel
     mk = make_modular_kernel(config, vllm_config, quant_config)
@@ -117,7 +98,7 @@ def profile_modular_kernel(
         "w2": rank_weights.w2,
         "topk_weights": rank_tensors.topk_weights,
         "topk_ids": topk_ids,
-        "activation": MoEActivation.SILU,
+        "activation": config.activation,
         "expert_map": rank_tensors.expert_map,
         "global_num_experts": config.E,
         "apply_router_weight_on_input": config.topk == 1
