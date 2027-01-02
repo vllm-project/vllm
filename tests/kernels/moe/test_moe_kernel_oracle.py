@@ -22,6 +22,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -83,6 +84,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     NvFp4MoEKernelOracle,
+    convert_to_nvfp4_moe_kernel_format,
     make_nvfp4_moe_kernel,
     map_nvfp4_backend,
     select_nvfp4_moe_backend,
@@ -104,6 +106,7 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     map_w4a8_int8_backend,
     select_w4a8_int8_moe_backend,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
@@ -1032,6 +1035,63 @@ def test_hpc_clamp_rejected_during_backend_selection():
     )
     assert not supported
     assert reason is not None and "SwiGLU clamp" in reason
+
+
+def _nvfp4_activation_scales(backend, a13_scale, a2_scale, use_a16=False):
+    """The activation scales `backend` gets for four experts."""
+    fp8 = torch.float8_e4m3fn
+    config = make_dummy_moe_config(num_experts=4, hidden_dim=128, intermediate_size=64)
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=8,
+        top_k=1,
+        global_num_experts=4,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    layer = RoutedExperts("experts", torch.bfloat16, config, None, expert_map)
+    out = convert_to_nvfp4_moe_kernel_format(
+        nvfp4_backend=backend,
+        layer=layer,
+        w13=torch.zeros(4, 128, 64, dtype=torch.uint8),
+        w13_scale=torch.ones(4, 128, 8).to(fp8),
+        w13_scale_2=torch.ones(4),
+        a13_scale=torch.tensor(a13_scale),
+        w2=torch.zeros(4, 128, 32, dtype=torch.uint8),
+        w2_scale=torch.ones(4, 128, 4).to(fp8),
+        w2_scale_2=torch.ones(4),
+        a2_scale=torch.tensor(a2_scale),
+        is_act_and_mul=True,
+        use_a16=use_a16,
+    )
+    return out[3].tolist(), out[7].tolist()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("missing", [torch.nan, torch.inf, 0.0])
+def test_nvfp4_uncalibrated_activation_scales_are_filled(
+    default_vllm_config, monkeypatch, missing
+):
+    a13 = [[1.0, 2.0], [4.0, 4.0], [missing, missing], [2.0, 2.0]]
+    a2 = [1.0, 2.0, missing, 8.0]
+    cutlass = NvFp4MoeBackend.VLLM_CUTLASS
+    for backend, filled in (
+        (cutlass, ([2.0, 4.0, 4.0, 2.0], [1.0, 2.0, 8.0, 8.0])),
+        (NvFp4MoeBackend.FLASHINFER_CUTLASS, ([4.0] * 4, [8.0] * 4)),
+        (NvFp4MoeBackend.EMULATION, (1 / 4, 1 / 8)),
+    ):
+        assert _nvfp4_activation_scales(backend, a13, a2) == filled
+
+    with pytest.raises(ValueError, match="'experts' has no calibrated w2 "):
+        _nvfp4_activation_scales(cutlass, [[1.0, 1.0]] * 4, [missing] * 4)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with pytest.raises(ValueError, match=r"calibrated w13 .* \[2\]; VLLM_STRICT"):
+        _nvfp4_activation_scales(cutlass, a13, a2)
+    # W4A16 does not read these scales, and MoE-EP has its own check.
+    _nvfp4_activation_scales(NvFp4MoeBackend.B12X, a13, a2, use_a16=True)
+    _nvfp4_activation_scales(NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, a13, a2)
 
 
 @pytest.mark.parametrize("on_gfx950", [True, False])

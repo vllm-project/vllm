@@ -1122,10 +1122,11 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         global_sf_num_experts = (
             global_num_experts if self.use_global_sf else num_experts
         )
+        # NaN marks a scale that the checkpoint leaves out.
         w13_input_scale = PerTensorScaleParameter(
-            data=torch.empty(
-                global_sf_num_experts,
-                w13_num_shards,
+            data=torch.full(
+                (global_sf_num_experts, w13_num_shards),
+                torch.nan,
                 dtype=torch.float32,
             ),
             weight_loader=weight_loader,
@@ -1133,7 +1134,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         layer.register_parameter("w13_input_scale", w13_input_scale)
 
         w2_input_scale = PerTensorScaleParameter(
-            data=torch.empty(global_sf_num_experts, dtype=torch.float32),
+            data=torch.full((global_sf_num_experts,), torch.nan, dtype=torch.float32),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w2_input_scale", w2_input_scale)

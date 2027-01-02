@@ -335,6 +335,34 @@ def select_nvfp4_moe_backend(
     )
 
 
+def _fill_uncalibrated_scale(
+    layer: RoutedExperts, name: str, scale: torch.Tensor
+) -> torch.Tensor:
+    """Experts without a calibrated scale take the largest one of the layer.
+
+    ModelOpt leaves such a scale out (NaN here), compressed-tensors can store 0 (inf
+    once inverted).
+    """
+    valid = scale.isfinite() & (scale != 0)
+    if valid.all():
+        return scale
+    message = (
+        f"NVFP4 MoE layer '{layer.layer_name}' has no calibrated {name} activation "
+        f"scale for expert rows {(~valid).nonzero()[:, 0].unique().tolist()}"
+    )
+    if not valid.any():
+        raise ValueError(message)
+    if envs.VLLM_STRICT_QUANT_SCHEME:
+        raise ValueError(f"{message}; VLLM_STRICT_QUANT_SCHEME forbids filling it")
+    logger.warning_once(
+        "%s; using the largest one. Set VLLM_STRICT_QUANT_SCHEME=1 to refuse such "
+        "checkpoints.",
+        message,
+        scope="process",
+    )
+    return scale.where(valid, scale[valid].max())
+
+
 def convert_to_nvfp4_moe_kernel_format(
     nvfp4_backend: NvFp4MoeBackend,
     layer: RoutedExperts,
@@ -361,6 +389,15 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
+    # The first three do not read these scales; MoE-EP has its own check.
+    if not (use_a16 or a13_scale is None or a2_scale is None) and nvfp4_backend not in (
+        NvFp4MoeBackend.MARLIN,
+        NvFp4MoeBackend.HUMMING,
+        NvFp4MoeBackend.FLASHINFER_B12X,
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+    ):
+        a13_scale = _fill_uncalibrated_scale(layer, "w13", a13_scale)
+        a2_scale = _fill_uncalibrated_scale(layer, "w2", a2_scale)
     if nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
             if not use_a16:

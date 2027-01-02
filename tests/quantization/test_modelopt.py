@@ -1762,6 +1762,42 @@ def test_modelopt_nvfp4_moe_dispatches_to_marlin_when_w4a16(
         assert kwargs["activation_key"] is kNvfp4Dynamic
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+def test_modelopt_nvfp4_moe_fills_missing_input_scales(
+    tmp_path, dist_init, workspace_init, monkeypatch
+):
+    """ModelOpt leaves out the input_scale of an expert it did not calibrate."""
+    from safetensors.torch import save_file
+
+    config, weights = _tiny_checkpoint(moe=True)
+    for name in [name for name in weights if ".experts." in name]:
+        rows, cols = weights[name].shape
+        scale = torch.ones(rows, cols // 16).to(torch.float8_e4m3fn)
+        weights[name] = torch.zeros(rows, cols // 2, dtype=torch.uint8)
+        weights[f"{name}_scale"] = scale
+        weights[f"{name}_scale_2"] = torch.tensor(1e-2)
+        if ".experts.2." not in name:
+            input_scale = name.replace(".weight", ".input_scale")
+            weights[input_scale] = torch.tensor(0.5)
+    config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "exclude_modules": ["lm_head", "*.mlp.gate", "*self_attn*"],
+    }
+    config.save_pretrained(tmp_path)
+    save_file(weights, tmp_path / "model.safetensors", {"format": "pt"})
+    # Uninitialized memory must not be taken for a calibrated scale.
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: empty(*a, **kw).fill_(8))
+
+    model, _ = load_model_without_vllm_runner(
+        str(tmp_path),
+        vllm_config_kwargs={"kernel_config": {"moe_backend": "emulation"}},
+    )
+    experts = model.model.layers[0].mlp.experts.routed_experts
+    assert experts.w13_input_scale.item() == experts.w2_input_scale.item() == 2.0
+
+
 @pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt_mixed"])
 @pytest.mark.parametrize("per_token", [False, True])
 def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
