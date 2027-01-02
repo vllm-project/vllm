@@ -1474,3 +1474,18 @@ def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
         assert resets == ["reset_encoder_cache"]
     else:
         assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_frozen_encoder_survives_clearing_pause(mode):
+    core, scheduler = _pausable_engine_core_proc()
+    core._frozen_encoder = True
+    core.reject_new_requests = False
+    core.mm_receiver_cache = None
+    core.pause_generation(mode=mode, clear_cache=True)
+    scheduler.reset_prefix_cache.assert_called_once_with(True, True)
+    scheduler.reset_encoder_cache.assert_not_called()
+    assert "reset_encoder_cache" not in _executor_calls(core)
+    core.reset_encoder_cache()
+    scheduler.reset_encoder_cache.assert_called_once()
+    assert _executor_calls(core).count("reset_encoder_cache") == 1

@@ -10,7 +10,7 @@ actual NCCL communication.
 import os
 import weakref
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -377,6 +377,8 @@ def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
 
     engine = object.__new__(EngineCore)
     engine._weight_version = WeightVersionState()
+    engine.scheduler = Mock()
+    engine.scheduler.get_ec_connector.return_value = None
     worker_calls: list[str] = []
 
     def collective_rpc(method: str) -> list[bool]:

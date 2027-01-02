@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from vllm.config.utils import hash_factors
 from vllm.distributed.ec_transfer.ec_connector.tiering.filesystem import (
     ECReadResult,
     ECWriteResult,
@@ -99,10 +100,19 @@ class ECTieringManager:
         primary: _PrimaryTier,
         secondary: _SecondaryTier,
         namespace_digest: str,
+        encoder_weight_version: str | None = None,
     ) -> None:
         self._primary = primary
         self._secondary = secondary
+        self._base_namespace_digest = namespace_digest
         self._namespace_digest = namespace_digest
+        if encoder_weight_version is not None:
+            self._namespace_digest = hash_factors(
+                {
+                    "namespace": namespace_digest,
+                    "encoder_weight_version": encoder_weight_version,
+                }
+            )
         self._descriptors: dict[str, _StoreDescriptor] = {}
         self._pending_writes: dict[str, str] = {}
         self._pending_reads: dict[str, str] = {}
@@ -186,6 +196,12 @@ class ECTieringManager:
     def request_finished(self, request_id: str) -> None:
         self.release_prefetch(request_id)
         self._secondary.release_request(request_id)
+
+    def select_weight_version(self, weight_version: str) -> None:
+        """Derive keys from the original configuration, independent of update order."""
+        self._namespace_digest = hash_factors(
+            {"namespace": self._base_namespace_digest, "weight_version": weight_version}
+        )
 
     def reset(self) -> None:
         """Stop promoting encodings from before a weight update.

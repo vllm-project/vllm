@@ -244,6 +244,50 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 
+## Reusing encoder outputs across weight updates
+
+Pause generation with `mode="wait"` to drain requests or `mode="abort"` to
+abort them. Keep the engine paused until the update succeeds. On failure,
+recover the weights before resuming. vLLM does not roll back tensor updates.
+
+### Frozen encoder and projector
+
+When only the language model changes, give the entire frozen embedding path
+an immutable ID at startup:
+
+```bash
+--ec-manager-config '{"encoder_weight_version":"vision-a/3"}'
+```
+
+This works with the local GPU cache alone. With CPU or filesystem tiering,
+it also preserves the CPU entries and uses the encoder ID for shared files.
+A clearing pause still resets the KV cache. Resident encoder outputs survive
+the pause and LLM weight update, subject to normal eviction.
+
+Call `finish_weight_update()` after loading the new weights. Passing a model
+version is optional and only updates the reported model version. Omitting it
+leaves that version unchanged. Neither call changes the encoder ID.
+
+vLLM trusts the supplied ID. Restart with a new ID before changing the encoder,
+projector, or any other weights that affect embeddings. An explicit
+`reset_encoder_cache()` still invalidates local entries and switches the
+filesystem tier to private keys. LLM version updates cannot undo that reset.
+Sleep that discards device memory can also invalidate resident entries.
+
+### Encoder changes with the checkpoint
+
+Alternatively, with `ECTieringConnector`, set `initial_weight_version` in the
+`fs` entry of `ec_connector_extra_config.secondary_tiers` to the startup
+checkpoint ID, for example `"run-a/41"`. This option is mutually exclusive
+with `ec_manager_config.encoder_weight_version`. Use IDs that identify immutable
+checkpoints across all engines and restarts sharing the directory.
+
+After loading a checkpoint, `finish_weight_update(weight_version="run-a/42")`
+selects its files after worker success. Omitting the version leaves the cache
+private. Selecting a previously loaded checkpoint can restore access to its
+files until eviction. Only call `update_weight_version()` when the corresponding
+weights are already loaded. It changes cache selection without loading weights.
+
 ## Extending the System
 
 Every piece of the system is replaceable: the weights you send (`WeightSource`),
