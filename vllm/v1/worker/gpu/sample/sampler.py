@@ -97,6 +97,9 @@ class Sampler:
         self.use_xpu_sampler = (
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
         )
+        # Static read-only count buffers reused on pure single-token decode steps.
+        self._ones = torch.ones(max_num_reqs, dtype=torch.int32, device=device)
+        self._zeros = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
@@ -193,14 +196,23 @@ class Sampler:
         # 1 sampled token per request, except chunked-prefill requests
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_empty(input_batch.num_reqs),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
-            single_token=True,
+        all_single_token = (
+            not input_batch.has_prefill
+            and input_batch.num_draft_tokens == 0
+            and logits.shape[0] == input_batch.num_reqs
         )
+        if all_single_token:
+            num_sampled = self._ones[: input_batch.num_reqs]
+            num_rejected = self._zeros[: input_batch.num_reqs]
+        else:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                input_batch.seq_lens.new_empty(input_batch.num_reqs),
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.req_states.prefill_len.gpu,
+                single_token=True,
+            )
 
         sampling_mask_tensors = None
         if self.return_sampling_mask:
@@ -224,6 +236,7 @@ class Sampler:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
+            all_single_token=all_single_token,
         )
         return sampler_output
 

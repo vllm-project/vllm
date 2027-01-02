@@ -16,6 +16,9 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
 
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -199,3 +202,70 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+def test_pure_decode_sampler_sets_all_single_token_and_skips_count_d2h():
+    """Pure decode batches (has_prefill=False) reuse static ones/zeros counts
+    and let AsyncOutput produce token lists without D2H-copying num_sampled."""
+    sampler = _make_sampler()
+    for req_idx in range(3):
+        sampler.add_request(req_idx, SamplingParams(temperature=0.0))
+    sampler.apply_staged_writes()
+
+    buffers = InputBuffers(max_num_reqs=4, max_num_tokens=16, device=DEVICE)
+    # Pure decode batch (is_prefill=False -> has_prefill=False) reuses the
+    # preallocated static count slices without running the count kernel.
+    sampler.req_states.prefill_len.np[:3] = [10, 1, 5]
+    sampler.req_states.prefill_len.copy_to_uva()
+    decode_batch = InputBatch.make_dummy(3, 3, buffers, is_prefill=False)
+    logits = torch.zeros((3, VOCAB_SIZE), dtype=torch.float32, device=DEVICE)
+    logits[0, 11] = 10.0
+    logits[1, 22] = 10.0
+    logits[2, 33] = 10.0
+
+    decode_out = sampler(logits, decode_batch)
+    assert decode_out.all_single_token is True
+    assert decode_out.num_sampled.data_ptr() == sampler._ones.data_ptr()
+    assert decode_out.num_rejected.data_ptr() == sampler._zeros.data_ptr()
+    assert decode_out.num_sampled.tolist() == [1, 1, 1]
+    assert decode_out.num_rejected.tolist() == [0, 0, 0]
+
+    # Prefill batch with chunked prefill (seq_len < prefill_len) must still
+    # compute exact counts via get_num_sampled_and_rejected.
+    prefill_batch = InputBatch.make_dummy(3, 3, buffers, is_prefill=True)
+    prefill_out = sampler(logits, prefill_batch)
+    assert prefill_out.all_single_token is False
+    assert prefill_out.num_sampled.tolist() == [0, 1, 0]
+    assert prefill_out.num_rejected.tolist() == [0, 0, 0]
+
+    if not current_platform.is_cuda():
+        return
+
+    # Verify AsyncOutput skips num_sampled D2H copy when all_single_token=True
+    # and still produces identical ModelRunnerOutput token lists.
+    main_stream = torch.cuda.current_stream()
+    copy_stream = torch.cuda.Stream()
+
+    async_decode = AsyncOutput(
+        ModelRunnerOutput(req_ids=["r0", "r1", "r2"]),
+        decode_out,
+        decode_out.num_sampled,
+        main_stream=main_stream,
+        copy_stream=copy_stream,
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+    assert async_decode.num_sampled_tokens_np is None
+    assert async_decode.get_output().sampled_token_ids == [[11], [22], [33]]
+
+    async_prefill = AsyncOutput(
+        ModelRunnerOutput(req_ids=["r0", "r1", "r2"]),
+        prefill_out,
+        prefill_out.num_sampled,
+        main_stream=main_stream,
+        copy_stream=copy_stream,
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+    assert async_prefill.num_sampled_tokens_np is not None
+    assert async_prefill.get_output().sampled_token_ids == [[], [22], []]
