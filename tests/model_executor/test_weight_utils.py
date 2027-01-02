@@ -531,5 +531,32 @@ def test_dummy_norm_weights_are_neutral(default_vllm_config):
             assert torch.all(param == values[name]), (type(norm).__name__, name)
 
 
+@pytest.mark.parametrize("strategy", [None, "lazy", "eager"])
+def test_safetensors_iterator_loads_mx_dtypes(tmp_path, strategy):
+    """Every load strategy decodes E8M0 scales and packed FP4 like safe_open."""
+    from safetensors.torch import save_file
+
+    tensors = {
+        "weight": torch.randn(4, 8).to(torch.float8_e4m3fn),
+        "weight_scale": torch.tensor([[1.0, 0.5], [2.0, 0.25]]).to(
+            torch.float8_e8m0fnu
+        ),
+        "packed": torch.randint(0, 256, (2, 4), dtype=torch.uint8).view(
+            torch.float4_e2m1fn_x2
+        ),
+        "bias": torch.randn(3, dtype=torch.bfloat16),
+        "empty": torch.empty(0, 2, dtype=torch.float32),
+    }
+    path = str(tmp_path / "model.safetensors")
+    save_file(tensors, path)
+
+    loaded = dict(weight_utils.safetensors_weights_iterator([path], False, strategy))
+    assert loaded.keys() == tensors.keys()
+    for name, ref in tensors.items():
+        assert loaded[name].dtype == ref.dtype, name
+        assert loaded[name].shape == ref.shape, name
+        assert torch.equal(loaded[name].view(torch.uint8), ref.view(torch.uint8))
+
+
 if __name__ == "__main__":
     test_download_weights_from_hf()
