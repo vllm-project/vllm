@@ -706,9 +706,9 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 !!! note "HY4 and HY4 Flash"
 
     HY4 and HY4 Flash run on NVIDIA CUDA and on AMD ROCm gfx950 GPUs (MI350X,
-    MI355X). HY4 Flash also runs on MI300X and MI325X (gfx942) without DFly,
-    which requires gfx950. HY4 loads on gfx942 but is untested there. On
-    ROCm, set `VLLM_ROCM_USE_AITER=1` and
+    MI355X). HY4 Flash also runs on MI300X and MI325X (gfx942). DFly is
+    accepted on gfx942 but has not been validated there. HY4 loads on gfx942
+    but is untested there. On ROCm, set `VLLM_ROCM_USE_AITER=1` and
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`: AITER's default sparse MLA
     decode kernel reads the wrong KV rows once a layer's KV cache exceeds
     4 GiB (ROCm/aiter#6277), and vLLM warns when the Triton kernel is not
