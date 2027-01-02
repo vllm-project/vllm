@@ -29,6 +29,7 @@ from vllm.parser.deepseek_v4 import (
     DSML_PARAM_START,
     _dsml_arg_converter,
     _dsml_arg_value_extender,
+    _invoke_prefixes,
     _unwrap_wrapper_args,
 )
 from vllm.parser.engine.events import EventType
@@ -58,7 +59,9 @@ def deepseek_v32_config() -> ParserEngineConfig:
         terminals={
             "TOOL_START": DSML_FUNC_START,
             "TOOL_END": DSML_FUNC_END,
-            "INVOKE_PREFIX": DSML_INVOKE_PREFIX,
+            "INVOKE_PREFIX": _invoke_prefixes(
+                DSML_INVOKE_PREFIX, f"<{_DSML}function_call>", f"<{_DSML}tool_call>"
+            ),
             "INVOKE_NAME_END": DSML_INVOKE_NAME_END,
             "INVOKE_END": DSML_INVOKE_END,
             "PARAM_START": DSML_PARAM_START,
