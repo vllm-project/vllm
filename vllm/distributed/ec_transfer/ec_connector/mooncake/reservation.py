@@ -8,6 +8,7 @@ cannot free a destination while Mooncake may still be writing into it.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -118,6 +119,8 @@ class ConsumerReservationManager:
         self._tombstone_limit = tombstone_limit
         self._records: dict[str, ConsumerReservation] = {}
         self._active_ids: dict[str, None] = {}
+        # Renewals and removals can leave this lower bound early.
+        self._next_expiry: float = math.inf
         self._tombstones: OrderedDict[str, None] = OrderedDict()
         self._writers: dict[str, ConsumerReservation] = {}
         self._followers: dict[str, dict[str, None]] = {}
@@ -437,10 +440,16 @@ class ConsumerReservationManager:
             self._memory.retire_stale(encoder_cache, freed=freed)
 
     def _expire_locked(self, now: float) -> int:
+        if now < self._next_expiry:
+            self._reap_tombstones(now)
+            return 0
+
         expired = 0
+        next_expiry = math.inf
         for transfer_id in list(self._active_ids):
             record = self._records[transfer_id]
             if record.expires_at > now:
+                next_expiry = min(next_expiry, record.expires_at)
                 continue
             if record.state is ConsumerReservationState.READY:
                 self._terminate(record, ConsumerReservationState.EXPIRED)
@@ -450,6 +459,7 @@ class ConsumerReservationManager:
                     self._terminate(record, ConsumerReservationState.CANCELLED)
                 else:
                     self._defer(record, ConsumerReservationState.EXPIRE_PENDING)
+        self._next_expiry = next_expiry
         self._reap_tombstones(now)
         return expired
 
@@ -458,7 +468,7 @@ class ConsumerReservationManager:
     ) -> None:
         """Keep the destination until the writer completes or abandons it."""
         self._transition(record, state)
-        record.expires_at = float("inf")
+        record.expires_at = math.inf
 
     def _terminate(
         self, record: ConsumerReservation, state: ConsumerReservationState
@@ -521,6 +531,7 @@ class ConsumerReservationManager:
         self._records[record.transfer_id] = record
         if record.state in _ACTIVE_STATES:
             self._active_ids[record.transfer_id] = None
+            self._next_expiry = min(self._next_expiry, record.expires_at)
 
     def _remove(self, transfer_id: str) -> None:
         self._records.pop(transfer_id, None)
