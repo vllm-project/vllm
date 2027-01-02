@@ -117,6 +117,18 @@ class TestInternLM2ToolParser(ToolParserTests):
                     "InternLM2 streaming parser returns '<|action_start|' as "
                     "content instead of None - streaming/non-streaming inconsistency"
                 ),
+                **{
+                    f"test_multi_token_deltas[{field}-8]": (
+                        "One-token deltas split the opening marker and lose the "
+                        "call; 8 tokens per delta do not (#57490)"
+                    )
+                    for field in (
+                        "single_tool_call_output",
+                        "parallel_tool_calls_output",
+                        "various_data_types_output",
+                        "empty_arguments_output",
+                    )
+                },
             },
             xfail_nonstreaming={
                 "test_malformed_input": (

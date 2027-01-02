@@ -116,6 +116,7 @@ def run_tool_extraction(
     request: ChatCompletionRequest | None = None,
     streaming: bool = False,
     assert_one_tool_per_delta: bool = True,
+    tokens_per_delta: int = 1,
 ) -> tuple[str | None, list[ToolCall]]:
     if streaming:
         reconstructor = run_tool_extraction_streaming(
@@ -123,6 +124,7 @@ def run_tool_extraction(
             model_output,
             request,
             assert_one_tool_per_delta=assert_one_tool_per_delta,
+            tokens_per_delta=tokens_per_delta,
         )
         return reconstructor.other_content or None, reconstructor.tool_calls
     else:
@@ -140,13 +142,18 @@ def run_tool_extraction_nonstreaming(
     return tool_parser.extract_tool_calls(model_output, request)
 
 
-def split_string_into_token_deltas(tokenizer: TokenizerLike, text: str) -> list[str]:
+def split_string_into_token_deltas(
+    tokenizer: TokenizerLike, text: str, tokens_per_delta: int = 1
+) -> list[str]:
     # Split a string into a series of deltas using the provided tokenizer. Each
-    # delta will be the string equivalent of a single token.
+    # delta is the text of `tokens_per_delta` tokens (the last may be shorter),
+    # as when decoding emits several tokens per step (MTP, stream intervals).
     token_ids = tokenizer.encode(text, add_special_tokens=False)
     previously_decoded_text = ""
     deltas = []
-    for i in range(1, len(token_ids) + 1):
+    for i in range(
+        tokens_per_delta, len(token_ids) + tokens_per_delta, tokens_per_delta
+    ):
         current_tokens = token_ids[:i]
         current_text = tokenizer.decode(current_tokens)
         new_text = current_text[len(previously_decoded_text) :]
@@ -160,10 +167,11 @@ def run_tool_extraction_streaming(
     model_deltas: Iterable[str],
     request: ChatCompletionRequest | None = None,
     assert_one_tool_per_delta: bool = True,
+    tokens_per_delta: int = 1,
 ) -> StreamingToolReconstructor:
     if isinstance(model_deltas, str):
         model_deltas = split_string_into_token_deltas(
-            tool_parser.model_tokenizer, model_deltas
+            tool_parser.model_tokenizer, model_deltas, tokens_per_delta
         )
 
     request = request or ChatCompletionRequest(messages=[], model="test-model")
