@@ -63,6 +63,10 @@ def _is_capturing() -> bool:
 
 @contextmanager
 def uva_pool_capture_guard():
+    registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is not None:
+        for pool in list(registry.pools):
+            pool._graph_buffers.update(pool._uva_bufs)
     token = _CAPTURE_DEPTH.set(_CAPTURE_DEPTH.get() + 1)
     try:
         yield
@@ -222,6 +226,7 @@ class UvaBufferPool:
         self._same_step_retired: list[
             tuple[UvaBuffer | NonUvaBuffer, _SlotCompletion | None]
         ] = []
+        self._graph_buffers: set[UvaBuffer | NonUvaBuffer] = set()
         # Keep old storage alive when a captured graph still points to it.
         self._retired_buffers: list[UvaBuffer | NonUvaBuffer] = []
         self._registry.pools.add(self)
@@ -275,13 +280,24 @@ class UvaBufferPool:
         buf = self._uva_bufs[idx]
         registry = self._registry
         completion = registry.latest_completion
-        new_step = completion is not self._step_marker
+        tracking_steps = completion is not None
+        new_step = tracking_steps and completion is not self._step_marker
         if new_step:
             self._reap_same_step_retired(completion)
             self._step_marker = completion
             self._step_used_slots.clear()
-        slot_used_in_step = idx in self._step_used_slots
+        slot_used_in_step = tracking_steps and idx in self._step_used_slots
         capturing = _is_capturing()
+        if capturing:
+            # CUDA graph capture cannot contain host/UVA allocation. The
+            # capture path prepares its pool capacities before entering this
+            # guard, so reuse the existing slot without querying or waiting.
+            if n > buf.cpu.shape[0]:
+                raise RuntimeError(
+                    "UVA pool growth is not supported during CUDA graph capture"
+                )
+            self._mark_pending(idx)
+            return buf
         # The completion event is published once per step. Bind it lazily to
         # the slot when that slot is about to be reused. This avoids walking
         # every pool on the step tail while still protecting read-only pools
@@ -293,21 +309,13 @@ class UvaBufferPool:
             # Allocate a private generation instead of overwriting a buffer
             # that the same step may still be reading.
             replacement = self._new_buffer(buf, n)
-            if capturing:
+            if buf in self._graph_buffers:
                 self._retired_buffers.append(buf)
             else:
                 self._same_step_retired.append((buf, None))
                 self._registry.same_step_retired_pools.add(self)
             buf = replacement
             self._uva_bufs[idx] = buf
-        elif capturing and self._slot_completions[idx] is not None:
-            # Direct pool use inside capture must also avoid query/synchronize.
-            # Preserve the old generation and capture a fresh address.
-            replacement = self._new_buffer(buf, n)
-            self._retired_buffers.append(buf)
-            buf = replacement
-            self._uva_bufs[idx] = buf
-            self._slot_completions[idx] = None
         else:
             self._retire_slot(idx)
             if n > buf.cpu.shape[0]:
@@ -389,6 +397,8 @@ def synchronize_uva_pool_completions() -> None:
         pool._retire_all()
         pool._same_step_retired.clear()
         registry.same_step_retired_pools.discard(pool)
+        pool._step_marker = object()
+        pool._step_used_slots.clear()
 
 
 def clear_uva_pool_retired_buffers() -> None:
@@ -404,6 +414,7 @@ def clear_uva_pool_retired_buffers() -> None:
     for pool in list(registry.pools):
         pool._retired_buffers.clear()
         pool._same_step_retired.clear()
+        pool._graph_buffers.clear()
         registry.same_step_retired_pools.discard(pool)
 
 

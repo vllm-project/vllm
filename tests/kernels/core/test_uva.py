@@ -144,6 +144,10 @@ def test_uva_pool_overwrites_exposed_prefix(input_type, size):
             # An empty list has no trailing shape; preserve NumPy's rejection.
             with pytest.raises(ValueError, match="could not broadcast"):
                 pool.copy_to_uva([])
+            # The failed host write still advanced the ring selection before
+            # NumPy rejected the shape. Finish that synthetic step so the next
+            # iteration does not model a second write in the same step.
+            buffer_utils.record_uva_pool_step_completion()
             continue
         shape = (length, *size[1:])
         expected = (
@@ -243,6 +247,11 @@ def test_uva_pool_protects_same_step_slot_reuse(device):
         second = np.full(8, 2, dtype=np.int32)
         third = np.full(8, 3, dtype=np.int32)
 
+        # Establish the previous engine step. Same-step tracking starts after
+        # a completion generation has been published.
+        pool.copy_to_uva(np.zeros(8, dtype=np.int32))
+        buffer_utils.record_uva_pool_step_completion()
+        torch.accelerator.synchronize()
         uva = pool.copy_to_uva(first)
         torch.cuda._sleep(200_000_000)
         snapshot = uva.clone()
