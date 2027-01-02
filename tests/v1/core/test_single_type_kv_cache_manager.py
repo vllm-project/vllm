@@ -581,14 +581,16 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
     ]
 
 
+@pytest.mark.parametrize("num_request_tokens", [37, 40])
 @pytest.mark.parametrize(
-    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8])]
+    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [7, 8])]
 )
 def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
-    retention_interval, cached
+    retention_interval, cached, num_request_tokens
 ):
     """Sparse retention caches only the blocks a replay of the prompt reads,
-    not every chunk's tail, and the replay still hits."""
+    not every chunk's tail. The replay still hits, and so does a shorter request
+    sharing the prompt up to the hit, whose window starts earlier."""
     block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
     layer = new_dflash_window_layer()
     manager = get_sliding_window_manager(layer, block_pool)
@@ -614,13 +616,13 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     ] == cached
     _, hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
         block_hashes=request.block_hashes,
-        max_length=39,
+        max_length=num_request_tokens - 1,
         kv_cache_group_ids=[0],
         block_pool=block_pool,
         block_size=4,
         manager_config=layer.manager_config,
         alignment_tokens=4,
-        num_request_tokens=40,
+        num_request_tokens=num_request_tokens,
     )
     assert hit_length == 36
 
