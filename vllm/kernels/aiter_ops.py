@@ -64,10 +64,12 @@ def flatten_to_2d_is_free(x: Tensor) -> bool:
     the kernel saves. A strided last dim flattens without a copy but not into a
     dense buffer, so it is rejected too.
     """
+    if x.dim() == 0:
+        return True
+    if x.size(-1) > 1 and x.stride(-1) != 1:
+        return False
     if x.dim() <= 2:
         return True
-    if x.stride(-1) != 1:
-        return False
     expected_stride = x.size(-1)
     for i in range(x.dim() - 2, -1, -1):
         if x.size(i) != 1 and x.stride(i) != expected_stride:
@@ -227,16 +229,23 @@ def _rocm_aiter_rmsnorm2d_fwd_with_add_inplace_impl(
     from aiter import rmsnorm2d_fwd_with_add
 
     hidden_size = x.shape[-1]
-    x_2d = x.reshape(-1, hidden_size)
-    residual_2d = residual.reshape(-1, hidden_size)
+    x_contiguous = x.is_contiguous()
+    residual_contiguous = residual.is_contiguous()
 
     # The kernel reduces a row before writing it, so the output may alias the
     # input and the residual output the residual input. It indexes both outputs
-    # densely though, while flattening to 2D is free for strided activations as
-    # well, so those go through a dense temporary and are copied back.
-    out = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+    # densely though, and `Tensor.reshape` may allocate a copy for >2-D strided
+    # inputs without aliasing the caller's storage, so check contiguity on the
+    # original tensors and copy back into `x` / `residual` when needed.
+    out = (
+        x.view(-1, hidden_size)
+        if x_contiguous
+        else x.reshape(-1, hidden_size).contiguous()
+    )
     residual_out = (
-        residual_2d if residual_2d.is_contiguous() else residual_2d.contiguous()
+        residual.view(-1, hidden_size)
+        if residual_contiguous
+        else residual.reshape(-1, hidden_size).contiguous()
     )
     rmsnorm2d_fwd_with_add(
         out,  # output
@@ -247,10 +256,10 @@ def _rocm_aiter_rmsnorm2d_fwd_with_add_inplace_impl(
         variance_epsilon,
         gemma_norm=gemma_norm,
     )
-    if out is not x_2d:
-        x_2d.copy_(out)
-    if residual_out is not residual_2d:
-        residual_2d.copy_(residual_out)
+    if not x_contiguous:
+        x.copy_(out.view_as(x))
+    if not residual_contiguous:
+        residual.copy_(residual_out.view_as(residual))
 
 
 direct_register_aiter_op(
