@@ -52,6 +52,67 @@ first 256 characters of the requested model name, followed by `...` when
 truncated, to bound its size in responses and error logs. Model lookup still
 uses the complete name.
 
+## Streaming errors and aborts
+
+For `/v1/completions` and `/v1/chat/completions`, the Python frontend can send
+HTTP 200 before the first token. Check the HTTP status, then inspect the
+server-sent events (SSE).
+
+| Signal | What it means |
+| --- | --- |
+| Top-level `error` | Check before reading `choices`. Errors can arrive before or after text. |
+| `finish_reason: "abort"` | The choice was cut short, even without an `error`. |
+| `finish_reason: "stop"` | The choice reached a stop condition. |
+| `finish_reason: "length"` | A length limit may have truncated the answer. |
+| `choices: []` | A usage-only chunk adds no text. |
+| `data: [DONE]` | The stream ended, possibly after an abort or error. |
+
+Collect `text` (completions) or `delta.content` (chat) by choice `index`, including
+the final chunk. Keep the text as partial on error, abort, or if the finish
+reason or `[DONE]` is missing.
+
+??? code "Raw SSE with Python, `httpx` and `httpx-sse`"
+
+    Set `url` and `body` for one prompt and one text choice (`n=1`). This example
+    accepts only `"stop"` followed by `[DONE]` and saves streamed errors in `detail`.
+
+    ```python
+    import httpx
+    from httpx_sse import SSEError, connect_sse
+
+
+    def read_text(stream):
+        stream.response.raise_for_status()
+        text, reason = "", "incomplete"
+        try:
+            for event in stream.iter_sse():
+                if event.data == "[DONE]":
+                    return text, reason, None
+                chunk = event.json()
+                if "error" in chunk:
+                    return text, "error", chunk["error"]
+                for choice in chunk["choices"]:
+                    delta = choice.get("delta", {})
+                    text += choice.get("text") or delta.get("content") or ""
+                    reason = choice.get("finish_reason") or reason
+                    if reason == "abort":
+                        return text, reason, None
+        except (SSEError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return text, "malformed", exc
+        except httpx.TransportError as exc:
+            return text, "disconnected", exc
+        return text, "incomplete", None
+
+
+    with (
+        httpx.Client(timeout=60) as client,
+        connect_sse(client, "POST", url, json={**body, "stream": True}) as stream,
+    ):
+        text, outcome, detail = read_text(stream)
+    if outcome != "stop":
+        print(f"Partial answer ({outcome})", text)
+    ```
+
 ## Completions API
 
 In your terminal, you can [install](../../getting_started/installation/README.md) vLLM, then start the server with the [`vllm serve`](../../configuration/serve_args.md) command. (You can also use our [Docker](../../deployment/docker.md) image.)
