@@ -19,6 +19,64 @@ else:
     TokenizerLike = object
 
 
+@dataclass(slots=True)
+class NamedToolCallScanner:
+    """Incremental JSON value scanner for one forced named-tool stream."""
+
+    started: bool = False
+    tracking_json: bool = False
+    depth: int = 0
+    in_string: bool = False
+    escaped: bool = False
+    done: bool = False
+
+    def scan(self, delta_text: str) -> str:
+        """Return the prefix of `delta_text` up to the end of the JSON value."""
+        if self.done or not delta_text:
+            return ""
+        if self.started and not self.tracking_json:
+            return delta_text
+
+        for i, ch in enumerate(delta_text):
+            if not self.started:
+                if ch.isspace():
+                    continue
+                self.started = True
+                if ch in "{[":
+                    self.tracking_json = True
+                    self.depth = 1
+                elif ch == '"':
+                    self.tracking_json = True
+                    self.in_string = True
+                else:
+                    return delta_text
+                continue
+
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif ch == "\\":
+                    self.escaped = True
+                elif ch == '"':
+                    self.in_string = False
+                    if self.depth == 0:
+                        self.done = True
+                        return delta_text[: i + 1]
+                continue
+
+            if ch == '"':
+                self.in_string = True
+            elif ch in "{[":
+                self.depth += 1
+            elif ch in "}]":
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.done = True
+                    return delta_text[: i + 1]
+
+        return delta_text
+
+
 def extract_named_tool_call_streaming(
     *,
     delta_text: str,
@@ -28,8 +86,13 @@ def extract_named_tool_call_streaming(
     tool_call_id_type: str,
     tokenizer: "TokenizerLike",
     tool_call_array_index: int = 0,
+    scanner: NamedToolCallScanner | None = None,
 ) -> tuple[DeltaMessage | None, bool]:
     """Build a streaming tool-call delta for forced named tool choice."""
+    if scanner is not None:
+        delta_text = scanner.scan(delta_text)
+        if function_name_returned and not delta_text:
+            return None, function_name_returned
     if function_name_returned:
         delta_tool_call = DeltaToolCall(
             function=DeltaFunctionCall(arguments=delta_text),
