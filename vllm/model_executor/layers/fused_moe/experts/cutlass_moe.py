@@ -902,10 +902,10 @@ def run_cutlass_moe_mxfp4(
         sorted_expert_ids = torch.empty_like(a_map)
 
     if apply_router_weight_on_input:
+        # The modular prepare step already weighted the input before quantization.
         assert num_topk == 1, (
             "apply_router_weight_on_input is only implemented for topk=1"
         )
-        a.mul_(topk_weights.to(out_dtype))
 
     ops.get_cutlass_moe_mm_data(
         topk_ids,

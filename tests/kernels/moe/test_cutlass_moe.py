@@ -489,24 +489,33 @@ def test_cutlass_fp4_moe_padded_routes_do_not_change_valid_output(quantization: 
         torch.testing.assert_close(actual[1:], torch.zeros_like(actual[1:]))
 
 
+@pytest.mark.parametrize("topk", [1, 2])
 @torch.inference_mode()
-def test_cutlass_mxfp4_oracle_matches_direct_kernel(monkeypatch, workspace_init):
-    """The MXFP4 oracle selects CUTLASS for W4A4 and swizzles checkpoint
-    scales into the layout the kernel expects."""
+def test_cutlass_mxfp4_oracle_matches_direct_kernel(monkeypatch, workspace_init, topk):
+    """Check W4A4 scale layout and exactly one router weight per expert."""
     if not CutlassExpertsMxfp4._supports_current_device():
         pytest.skip("CUTLASS mxfp4 MoE is not supported on this GPU")
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
 
     set_random_seed(7)
-    e, m, n, k, topk = 8, 33, 256, 512, 2
+    e, m, n, k = 8, 33, 256, 512
     device = torch.device("cuda")
     w1 = torch.randint(0, 256, (e, 2 * n, k // 2), device=device, dtype=torch.uint8)
     w2 = torch.randint(0, 256, (e, k, n // 2), device=device, dtype=torch.uint8)
     w1_scale = torch.randint(118, 124, (e, 2 * n, k // 32), device=device).byte()
     w2_scale = torch.randint(118, 124, (e, k, n // 32), device=device).byte()
     a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
-    score = torch.randn((m, e), device=device, dtype=torch.bfloat16)
-    topk_weights, topk_ids, _ = fused_topk(a, score, topk, renormalize=False)
+    if topk == 1:
+        rows = torch.arange(m, device=device, dtype=torch.int32)[:, None]
+        topk_ids = rows % e
+        topk_weights = 0.5 + 0.25 * (rows % 2).float()
+        # Apply the weight once in BF16 before the direct kernel quantizes.
+        ref_a = a * topk_weights.to(a.dtype)
+        ref_weights = torch.ones_like(topk_weights)
+    else:
+        score = torch.randn((m, e), device=device, dtype=torch.bfloat16)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, renormalize=False)
+        ref_a, ref_weights = a, topk_weights
 
     def swizzle(scale: torch.Tensor) -> torch.Tensor:
         rows, cols = scale.shape[1:]
@@ -517,12 +526,12 @@ def test_cutlass_mxfp4_oracle_matches_direct_kernel(monkeypatch, workspace_init)
     expected = torch.empty_like(a)
     run_cutlass_moe_mxfp4(
         output=expected,
-        a=a,
+        a=ref_a,
         w1_fp4=w1,
         w1_blockscale=swizzle(w1_scale),
         w2_fp4=w2,
         w2_blockscale=swizzle(w2_scale),
-        topk_weights=topk_weights,
+        topk_weights=ref_weights,
         topk_ids=topk_ids,
         activation=MoEActivation.SILU,
         workspace13=torch.empty((m * topk, max(2 * n, k)), device=device).to(a),
@@ -564,9 +573,10 @@ def test_cutlass_mxfp4_oracle_matches_direct_kernel(monkeypatch, workspace_init)
             activation=MoEActivation.SILU,
             global_num_experts=e,
             expert_map=None,
-            apply_router_weight_on_input=False,
+            apply_router_weight_on_input=topk == 1,
         )
 
+    assert expected.abs().max() > 0
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
