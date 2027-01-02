@@ -199,7 +199,6 @@ class LateInteractionRunner:
             packed,
             torch.tensor(offsets, device=device, dtype=torch.int32),
             torch.tensor(lengths, device=device, dtype=torch.int32),
-            max(lengths),
         )
         return list(scores.unbind(0))
 

@@ -89,19 +89,19 @@ async def test_score_api_queries_str_1_documents_str_1(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query", [TEXTS_1[0], " ".join(TEXTS_1 * 3)], ids=["short", "multi_tile"]
+)
 async def test_score_api_queries_str_1_documents_str_n(
-    hf_model, server: RemoteOpenAIServer
+    hf_model, server: RemoteOpenAIServer, query
 ):
-    text_pairs = [
-        [TEXTS_1[0], TEXTS_2[0]],
-        [TEXTS_1[0], TEXTS_2[1]],
-    ]
+    text_pairs = [[query, doc] for doc in TEXTS_2]
 
     score_response = requests.post(
         server.url_for("score"),
         json={
             "model": MODEL_NAME,
-            "queries": TEXTS_1[0],
+            "queries": query,
             "documents": TEXTS_2,
         },
     )
