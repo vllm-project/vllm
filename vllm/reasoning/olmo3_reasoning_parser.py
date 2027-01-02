@@ -240,6 +240,8 @@ class Olmo3ReasoningParser(ReasoningParser):
         self.think_end_rest_token_ids: list[int] = [
             self.vocab[token] for token in self.think_end_rest_split
         ]
+        if type(self) is Olmo3ReasoningParser and self.think_end_rest_token_ids:
+            self._reasoning_end_last_token_id = self.think_end_rest_token_ids[-1]
 
     @property
     def reasoning_start_str(self) -> str:
