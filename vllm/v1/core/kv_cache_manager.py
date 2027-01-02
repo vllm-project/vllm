@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
@@ -577,19 +578,27 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
-        ):
-            # Attention KV must cover the local boundary; only a shorter Mamba
-            # state can be supplied by the connector.
+        num_local = per_group_hits[fa_group_id]
+        for gid, hit in enumerate(per_group_hits):
+            if hit == num_local:
+                continue
+            group = self.kv_cache_config.kv_cache_groups[gid]
+            if hit < num_local and (
+                not group.prefix_cacheable
+                or issubclass(group.manager_cls, MambaManager)
+            ):
+                continue
+            # DFlash nulls precede all readable blocks. A null tail means
+            # the entire hit is padding, not evidence of FA eviction.
+            if (
+                0 < num_local < hit
+                and issubclass(group.manager_cls, DFlashSlidingWindowManager)
+                and computed[gid][-1].is_null
+            ):
+                del computed[gid][num_local // group.block_size :]
+                continue
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
