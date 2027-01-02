@@ -982,14 +982,6 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
                 device=positions.device,
             )
 
-        # NOTE(sarckk): There is currently a bug caused by
-        # vLLM converting output of last piecewise CUDA graph
-        # to weakref, causing memory to be prematurely freed
-        # when there are multiple compilation units
-        # Keep .clone() until fix in
-        # https://github.com/vllm-project/vllm/pull/22282
-        hidden_states = self_decoder_hidden_states.clone()
-
         # Copy inputs for cudagraph
         num_padded_logits_indices = logits_indices_padded.size(0)
         self.positions[:num_padded_logits_indices].copy_(
@@ -1023,12 +1015,21 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
 
         if num_logits_indices is not None:
             assert num_logits_indices > 0
-            # Merge cross-decoder and self-decoder hidden states
+            selected_hidden_states = self.altup_unembed(
+                cross_decoder_hidden_states[:num_logits_indices].clone()
+            )
+            selected_hidden_states = self.norm(selected_hidden_states)
+            hidden_states = torch.zeros(
+                (batch_size, selected_hidden_states.size(-1)),
+                dtype=selected_hidden_states.dtype,
+                device=selected_hidden_states.device,
+            )
             hidden_states[logits_indices_padded[:num_logits_indices]] = (
-                cross_decoder_hidden_states[:num_logits_indices]
+                selected_hidden_states
             )
         else:
-            hidden_states = cross_decoder_hidden_states
+            hidden_states = self.altup_unembed(cross_decoder_hidden_states)
+            hidden_states = self.norm(hidden_states)
 
         return hidden_states
 
@@ -1087,21 +1088,21 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
         if self.fast_prefill_enabled:
-            hidden_states = self.fast_prefill_forward(
+            return self.fast_prefill_forward(
                 input_ids,
                 positions,
                 inputs_embeds,
                 per_layer_inputs,
                 **kwargs,
             )
-        else:
-            hidden_states = self.normal_forward(
-                input_ids,
-                positions,
-                inputs_embeds,
-                per_layer_inputs,
-                **kwargs,
-            )
+
+        hidden_states = self.normal_forward(
+            input_ids,
+            positions,
+            inputs_embeds,
+            per_layer_inputs,
+            **kwargs,
+        )
         hidden_states = self.altup_unembed(hidden_states)
         return self.norm(hidden_states)
 
