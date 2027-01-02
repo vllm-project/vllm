@@ -735,33 +735,48 @@ fn to_template_string_content(
 /// order.
 const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 
-/// Append [`CONTINUE_FINAL_MESSAGE_TAG`] to the trailing text of the final
-/// message, returning the original text for post-render validation.
-// TODO: transformers v5 also allows continuing a non-`content` field (e.g.
-// `reasoning_content`) by passing a field name; only the boolean form is
-// supported here.
+/// Append [`CONTINUE_FINAL_MESSAGE_TAG`] to the trailing non-empty text of the
+/// final message, returning the original text for post-render validation.
+///
+/// When `content` has no non-empty text (for example, an unfinished reasoning
+/// turn), fall back to appending the tag to non-empty `reasoning` and
+/// `reasoning_content` fields so templates that read either field truncate
+/// inside the open reasoning block.
 fn append_continue_final_message_tag(message: &mut TemplateMessage<'_>) -> Result<String> {
     let text = match &mut message.content {
-        TemplateContent::String(text) => Some(text),
-        // Pick the last text part in the message.
+        TemplateContent::String(text) if !text.is_empty() => Some(text),
+        TemplateContent::String(_) => None,
+        // Pick the last non-empty text part in the message.
         TemplateContent::OpenAi(parts) => parts.iter_mut().rev().find_map(|part| match part {
-            TemplateContentPart::Text { text } => Some(text),
-            TemplateContentPart::Image
+            TemplateContentPart::Text { text } if !text.is_empty() => Some(text),
+            TemplateContentPart::Text { .. }
+            | TemplateContentPart::Image
             | TemplateContentPart::Video
             | TemplateContentPart::Audio
             | TemplateContentPart::ToolReference { .. } => None,
         }),
     };
-    let text = text.ok_or_else(|| {
+    if let Some(text) = text {
+        let original = text.clone();
+        text.push_str(CONTINUE_FINAL_MESSAGE_TAG);
+        return Ok(original);
+    }
+
+    let mut original = None;
+    for reasoning in [&mut message.reasoning, &mut message.reasoning_content] {
+        if let Some(reasoning) = reasoning
+            && !reasoning.is_empty()
+        {
+            original.get_or_insert_with(|| reasoning.clone());
+            reasoning.push_str(CONTINUE_FINAL_MESSAGE_TAG);
+        }
+    }
+    original.ok_or_else(|| {
         invalid_continue_final_message!(
             "continue_final_message is set but there is no text to continue \
              in the final message"
         )
-    })?;
-
-    let original = text.clone();
-    text.push_str(CONTINUE_FINAL_MESSAGE_TAG);
-    Ok(original)
+    })
 }
 
 /// Truncate the rendered prompt at [`CONTINUE_FINAL_MESSAGE_TAG`] so that it
@@ -1384,6 +1399,150 @@ mod tests {
             error.kind(),
             ErrorKind::invalid_param("continue_final_message")
         );
+    }
+
+    #[test]
+    fn continue_final_message_continues_reasoning_when_content_is_absent_qwen3() {
+        let mut request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "What is 17 * 23?"),
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "First, 17 * 23 is 17 * 20".to_string(),
+            }]),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+        let rendered = render(Some(QWEN3_0_6B_TEMPLATE), &request).unwrap();
+
+        expect![[r#"
+            <|im_start|>user
+            What is 17 * 23?<|im_end|>
+            <|im_start|>assistant
+            <think>
+            First, 17 * 23 is 17 * 20"#]]
+        .assert_eq(&rendered);
+    }
+
+    #[test]
+    fn continue_final_message_continues_reasoning_for_reasoning_field_template() {
+        let mut request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "What is 17 * 23?"),
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "First, 17 * 23 is 17 * 20".to_string(),
+            }]),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning %}<think>\n{{ m.reasoning }}\n</think>\n{% endif %}{{ m.content }}<|im_end|>\n{% endfor %}";
+
+        let rendered_string = render(Some(template), &request).unwrap();
+        expect![[r#"
+            <|im_start|>user
+            What is 17 * 23?<|im_end|>
+            <|im_start|>assistant
+            <think>
+            First, 17 * 23 is 17 * 20"#]]
+        .assert_eq(&rendered_string);
+
+        let rendered_openai = render_mm(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning %}<think>\n{{ m.reasoning }}\n</think>\n{% endif %}{% for p in m.content %}{{ p.text }}{% endfor %}<|im_end|>\n{% endfor %}",
+            &request,
+            ChatTemplateContentFormatOption::OpenAi,
+        )
+        .unwrap()
+        .prompt;
+        assert_eq!(
+            rendered_openai,
+            Prompt::Text(
+                "<|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n<think>\nFirst, 17 * 23 is 17 * 20"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn continue_final_message_prefers_content_when_both_reasoning_and_content_present() {
+        let mut request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "What is 17 * 23?"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: "First, 17 * 23 is 17 * 20".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "The answer is".to_string(),
+                    phase: None,
+                },
+            ]),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+        let rendered = render(Some(QWEN3_0_6B_TEMPLATE), &request).unwrap();
+
+        expect![[r#"
+            <|im_start|>user
+            What is 17 * 23?<|im_end|>
+            <|im_start|>assistant
+            <think>
+            First, 17 * 23 is 17 * 20
+            </think>
+
+            The answer is"#]]
+        .assert_eq(&rendered);
+    }
+
+    #[test]
+    fn continue_final_message_errors_when_both_content_and_reasoning_empty() {
+        let mut request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "hi"),
+            ChatMessage::text(ChatRole::Assistant, ""),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+        let error = render(Some(QWEN3_0_6B_TEMPLATE), &request).unwrap_err();
+        assert_matches!(error, Error::InvalidContinueFinalMessage { .. });
+        assert_eq!(
+            error.kind(),
+            ErrorKind::invalid_param("continue_final_message")
+        );
+
+        let mut openai_request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "hi"),
+            ChatMessage::assistant_blocks(Vec::new()),
+        ]);
+        openai_request.chat_options.generation_prompt_mode =
+            GenerationPromptMode::ContinueFinalAssistant;
+
+        let openai_error = render_mm(
+            "{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}",
+            &openai_request,
+            ChatTemplateContentFormatOption::OpenAi,
+        )
+        .unwrap_err();
+        assert_matches!(openai_error, Error::InvalidContinueFinalMessage { .. });
+        assert_eq!(
+            openai_error.kind(),
+            ErrorKind::invalid_param("continue_final_message")
+        );
+    }
+
+    #[test]
+    fn continue_final_message_continues_reasoning_qwen35() {
+        let mut request = sample_request(vec![
+            ChatMessage::text(ChatRole::User, "What is 17 * 23?"),
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "First, 17 * 23 is 17 * 20".to_string(),
+            }]),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+
+        let rendered = render(Some(QWEN3_5_0_8B_TEMPLATE), &request).unwrap();
+
+        expect![[r#"
+            <|im_start|>user
+            What is 17 * 23?<|im_end|>
+            <|im_start|>assistant
+            <think>
+            First, 17 * 23 is 17 * 20"#]]
+        .assert_eq(&rendered);
     }
 
     #[test]
