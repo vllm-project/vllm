@@ -40,10 +40,12 @@ class _StreamPlaceholder:
     def __init__(self, *args, **kwargs) -> None:
         self.wait_stream = noop
         self.wait_event = noop
-        self.record_event = noop
         self.synchronize = noop
         self.query = lambda: True
         self.device = torch.device("cpu")
+
+    def record_event(self, event: _EventPlaceholder | None = None) -> _EventPlaceholder:
+        return event if event is not None else _EventPlaceholder()
 
     def __enter__(self, *args, **kwargs):
         return self
