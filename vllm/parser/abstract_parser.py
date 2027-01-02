@@ -391,6 +391,85 @@ class DelegatingParser(Parser):
         state.history_tool_call_cnt += 1
         return tool_call_id
 
+    def _strip_included_stop_suffix(
+        self,
+        content: str | None,
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> str | None:
+        """Drop a trailing stop string/token kept in the output.
+
+        ``include_stop_str_in_output`` (and derender, which keeps special
+        tokens for parsers) appends the stop token/string that ended
+        generation. Forced tool-call parsing expects bare JSON, so that
+        suffix would invalidate named arguments and silently drop
+        required calls.
+
+        A custom stop string can be part of the JSON itself (for example
+        ``stop="}"``), so stripping is JSON-guided: content that already
+        parses is left alone, and a suffix is only dropped when doing so
+        yields parseable JSON. Special tokens are never JSON content, so
+        they are dropped even when the remainder still does not parse.
+        """
+        if not content:
+            return content
+
+        def _parses(text: str) -> bool:
+            try:
+                json.loads(text)
+            except ValueError:
+                return False
+            return True
+
+        if _parses(content):
+            return content
+        stop_suffixes: list[str] = []
+        stop = getattr(request, "stop", None)
+        if isinstance(stop, str):
+            stop_suffixes.append(stop)
+        elif stop:
+            stop_suffixes.extend(s for s in stop if isinstance(s, str))
+        special_suffixes: list[str] = []
+        tokenizer = self.model_tokenizer
+        if tokenizer is not None:
+            try:
+                special_suffixes.extend(tokenizer.all_special_tokens or [])
+            except Exception:
+                pass
+            eos = getattr(tokenizer, "eos_token", None)
+            if isinstance(eos, str):
+                special_suffixes.append(eos)
+        special_suffixes = sorted(
+            {s for s in special_suffixes if s}, key=len, reverse=True
+        )
+        suffixes = sorted(
+            {s for s in stop_suffixes + special_suffixes if s},
+            key=len,
+            reverse=True,
+        )
+        if not suffixes:
+            return content
+        stripped = content.rstrip()
+        while True:
+            for suffix in suffixes:
+                if stripped.endswith(suffix):
+                    stripped = stripped[: -len(suffix)].rstrip()
+                    break
+            else:
+                break
+            if _parses(stripped):
+                return stripped
+        stripped = content.rstrip()
+        changed = False
+        while True:
+            for suffix in special_suffixes:
+                if stripped.endswith(suffix):
+                    stripped = stripped[: -len(suffix)].rstrip()
+                    changed = True
+                    break
+            else:
+                break
+        return stripped if changed else content
+
     def _extract_tool_calls(
         self,
         content: str | None,
@@ -421,6 +500,11 @@ class DelegatingParser(Parser):
                 and (is_named_tool_choice or is_required_tool_choice)
             )
         )
+
+        if supports_required_and_named and (
+            is_named_tool_choice or is_required_tool_choice
+        ):
+            content = self._strip_included_stop_suffix(content, request)
 
         tool_calls = list[FunctionCall]()
         if is_named_tool_choice and supports_required_and_named:

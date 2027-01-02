@@ -271,6 +271,102 @@ def test_parse_required_tool_choice(tokenizer):
     assert json.loads(tool_calls[1].arguments) == {"timezone": "UTC"}
 
 
+@pytest.mark.parametrize("use_stop_string", [False, True])
+def test_parse_named_tool_choice_included_stop_suffix(tokenizer, use_stop_string):
+    # include_stop_str_in_output appends the stop token/string that ended
+    # generation; it must not leak into the tool-call arguments.
+    parser = make_parser(tokenizer, reasoning=False, tool=True)
+    suffix = "STOP" if use_stop_string else tokenizer.eos_token
+    request = make_request(
+        tools=TOOLS,
+        tool_choice={
+            "type": "function",
+            "function": {"name": "get_weather"},
+        },
+        stop=["STOP"] if use_stop_string else [],
+        include_stop_str_in_output=True,
+    )
+    _, content, tool_calls = parser.parse(
+        TOOL_ARGUMENTS + suffix, request, enable_auto_tools=True
+    )
+
+    assert content is None
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "get_weather"
+    assert tool_calls[0].arguments == TOOL_ARGUMENTS
+
+
+@pytest.mark.parametrize("use_stop_string", [False, True])
+def test_parse_required_tool_choice_included_stop_suffix(tokenizer, use_stop_string):
+    parser = make_parser(tokenizer, reasoning=False, tool=True)
+    suffix = "STOP" if use_stop_string else tokenizer.eos_token
+    functions_json = json.dumps(
+        [{"name": "get_weather", "parameters": {"city": "Dallas"}}]
+    )
+    request = make_request(
+        tools=TOOLS,
+        tool_choice="required",
+        stop=["STOP"] if use_stop_string else [],
+        include_stop_str_in_output=True,
+    )
+    _, content, tool_calls = parser.parse(
+        functions_json + suffix, request, enable_auto_tools=True
+    )
+
+    assert content is None
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "get_weather"
+    assert json.loads(tool_calls[0].arguments) == {"city": "Dallas"}
+
+
+def test_parse_named_tool_choice_stop_string_inside_json(tokenizer):
+    # A custom stop string can be part of the JSON itself; stripping it
+    # would corrupt otherwise-valid arguments.
+    parser = make_parser(tokenizer, reasoning=False, tool=True)
+    request = make_request(
+        tools=TOOLS,
+        tool_choice={
+            "type": "function",
+            "function": {"name": "get_weather"},
+        },
+        stop=["}"],
+        include_stop_str_in_output=True,
+    )
+    _, content, tool_calls = parser.parse(
+        TOOL_ARGUMENTS, request, enable_auto_tools=True
+    )
+
+    assert content is None
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "get_weather"
+    assert tool_calls[0].arguments == TOOL_ARGUMENTS
+
+
+def test_parse_required_tool_choice_stop_string_inside_json(tokenizer):
+    parser = make_parser(tokenizer, reasoning=False, tool=True)
+    functions_json = json.dumps(
+        [{"name": "get_weather", "parameters": {"city": "Dallas"}}]
+    )
+    request = make_request(
+        tools=TOOLS,
+        tool_choice="required",
+        stop=["]"],
+        include_stop_str_in_output=True,
+    )
+    _, content, tool_calls = parser.parse(
+        functions_json, request, enable_auto_tools=True
+    )
+
+    assert content is None
+    assert tool_calls is not None
+    assert len(tool_calls) == 1
+    assert tool_calls[0].name == "get_weather"
+    assert json.loads(tool_calls[0].arguments) == {"city": "Dallas"}
+
+
 def test_parse_required_tool_choice_kimi_k2_ids(tokenizer):
     parser = make_parser(
         tokenizer, reasoning=False, tool=True, model_config=KIMI_K2_MODEL_CONFIG
