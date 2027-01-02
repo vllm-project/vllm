@@ -35,6 +35,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import (
     flatten_input_text_content,
     get_system_or_developer_message,
     is_function_recipient,
+    parse_mcp_recipient,
 )
 from vllm.entrypoints.openai.responses.protocol import (
     ResponseInputOutputItem,
@@ -389,36 +390,11 @@ def _parse_final_message(
     )
 
 
-def _parse_mcp_recipient(recipient: str) -> tuple[str, str]:
-    """Parse MCP recipient into (server_label, tool_name).
-
-    For dotted recipients like "repo_browser.list":
-        - server_label: "repo_browser" (namespace/server)
-        - tool_name: "list" (specific tool)
-
-    For simple recipients like "filesystem":
-        - server_label: "filesystem"
-        - tool_name: "filesystem"
-    """
-    if "." in recipient:
-        server_label = recipient.split(".")[0]
-        tool_name = recipient.split(".")[-1]
-    else:
-        server_label = recipient
-        tool_name = recipient
-    return server_label, tool_name
-
-
 def _parse_mcp_call(
     message: Message, recipient: str, incomplete: bool = False
 ) -> list[ResponseOutputItem]:
     """Parse MCP calls into MCP call items."""
-    # Handle built-in tools that need server_label mapping
-    if recipient in BUILTIN_TOOL_TO_MCP_SERVER_LABEL:
-        server_label = BUILTIN_TOOL_TO_MCP_SERVER_LABEL[recipient]
-        tool_name = recipient
-    else:
-        server_label, tool_name = _parse_mcp_recipient(recipient)
+    server_label, tool_name = parse_mcp_recipient(recipient)
 
     output_items = []
     for content in message.content:
