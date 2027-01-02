@@ -170,6 +170,52 @@ def _get_checkpoint_quant_keys(
     )
 
 
+def _get_shared_expert_stored_weight_keys(
+    quant_config: "QuantizationConfig",
+    shared_expert_prefix: str,
+    projection_names: list[str],
+) -> set["QuantKey | None"]:
+    """Return the set of stored checkpoint weight keys across all shared-expert
+    projections, including individual shards of fused projections."""
+    from vllm.model_executor.layers.linear import LinearBase
+
+    stored_keys: set[QuantKey | None] = set()
+    for projection_name in projection_names:
+        fused_prefix = f"{shared_expert_prefix}.{projection_name}"
+        shards = [
+            shard
+            for shard in quant_config.packed_modules_mapping.get(projection_name, ())
+            if shard != projection_name
+        ]
+        try:
+            fused_key = get_checkpoint_quant_keys(
+                quant_config, fused_prefix, LinearBase
+            )[0]
+        except ValueError:
+            if not shards:
+                raise
+            for shard in shards:
+                stored_keys.add(
+                    get_checkpoint_quant_keys(
+                        quant_config,
+                        f"{shared_expert_prefix}.{shard}",
+                        LinearBase,
+                    )[0]
+                )
+            continue
+        stored_keys.add(fused_key)
+        if fused_key is not None and shards:
+            for shard in shards:
+                stored_keys.add(
+                    get_checkpoint_quant_keys(
+                        quant_config,
+                        f"{shared_expert_prefix}.{shard}",
+                        LinearBase,
+                    )[0]
+                )
+    return stored_keys
+
+
 def is_shared_expert_quant_fse_compatible(
     quant_config: "QuantizationConfig | None",
     expert_prefix: str,
@@ -231,25 +277,40 @@ def is_shared_expert_quant_fse_compatible(
             f"{shared_expert_prefix}.{projection_name}"
             for projection_name in projection_names
         ]
-        is_online_quantized = any(
-            online_quant_config.resolve_quant_method_cls(layer_type, prefix) is not None
-            for layer_type, prefix in [
-                (RoutedExperts, expert_prefix),
-                *((LinearBase, prefix) for prefix in shared_prefixes),
-            ]
+        resolved_shared_targets = [
+            online_quant_config.resolve_quant_method_cls(LinearBase, prefix)
+            for prefix in shared_prefixes
+        ]
+        is_online_quantized = (
+            online_quant_config.resolve_quant_method_cls(RoutedExperts, expert_prefix)
+            is not None
+            or any(target is not None for target in resolved_shared_targets)
         )
         if is_online_quantized:
-            # Only check that the routed and shared experts run with the same
-            # keys. Unsupported loading paths (e.g. the format the shared expert
-            # is stored in) raise NotImplementedError at weight loading.
+            # Check that the routed and shared experts run with the same keys,
+            # do not request online Hadamard input rotations, and share a single
+            # stored checkpoint weight format across all shared-expert projections.
+            is_deepseek_v4_mega_moe = (
+                isinstance(quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config))
+                and quant_config.expert_dtype == "fp4"
+                and moe_backend == "aiter_mega_moe"
+            )
+            stored_keys: set[QuantKey | None] = set()
             try:
-                if (
-                    isinstance(
-                        quant_config, (DeepseekV4FP8Config, DeepseekV41FP8Config)
+                if not is_deepseek_v4_mega_moe:
+                    stored_keys = _get_shared_expert_stored_weight_keys(
+                        quant_config, shared_expert_prefix, projection_names
                     )
-                    and quant_config.expert_dtype == "fp4"
-                    and moe_backend == "aiter_mega_moe"
-                ):
+                    if len(stored_keys) > 1:
+                        return (
+                            False,
+                            (
+                                "shared expert projections at "
+                                f"{shared_expert_prefix} have mixed stored "
+                                f"checkpoint formats {stored_keys}"
+                            ),
+                        )
+                if is_deepseek_v4_mega_moe:
                     routed_keys: tuple[QuantKey | None, QuantKey | None] = (
                         kMxfp4Static,
                         None,
@@ -276,6 +337,17 @@ def is_shared_expert_quant_fse_compatible(
                         f"shared expert (weight, activation) keys {shared_keys} at "
                         f"{shared_expert_prefix} do not match the routed expert keys "
                         f"{routed_keys}"
+                    ),
+                )
+            if any(
+                target is not None and target[3].hadamard_size is not None
+                for target in resolved_shared_targets
+            ):
+                return (
+                    False,
+                    (
+                        "online Hadamard rotation is not supported for fused "
+                        f"shared experts at {shared_expert_prefix}"
                     ),
                 )
             return True, None

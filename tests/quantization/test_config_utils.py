@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     find_matching_patterns,
     get_layer_name_after_index,
     is_equal_or_regex_match,
+    is_shared_expert_quant_fse_compatible,
 )
 
 
@@ -218,3 +219,164 @@ def test_quark_and_compressed_tensors_ignore_fused_layers_identically(patterns):
 
     assert should_ignore_layer(layer_name, patterns, fused_mapping)
     assert quark_should_ignore_layer(layer_name, patterns, fused_mapping)
+
+
+@pytest.mark.parametrize(
+    ("ignore", "packed_mapping", "expected_compatible"),
+    [
+        ([], {}, True),
+        (["*.shared_experts.down_proj"], {}, False),
+        (["*.shared_experts.gate_up_proj"], {}, False),
+        (
+            ["*.shared_experts.gate_proj"],
+            {"gate_up_proj": ["gate_proj", "up_proj"]},
+            False,
+        ),
+        (
+            ["*.shared_experts.gate_up_proj", "*.shared_experts.down_proj"],
+            {"gate_up_proj": ["gate_proj", "up_proj"]},
+            True,
+        ),
+    ],
+    ids=[
+        "uniform_mxfp8",
+        "mixed_down_proj_excluded",
+        "mixed_gate_up_proj_excluded",
+        "mixed_single_fused_shard_excluded",
+        "uniform_both_projections_excluded",
+    ],
+)
+def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_modelopt(
+    ignore: list[str],
+    packed_mapping: dict[str, list[str]],
+    expected_compatible: bool,
+):
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+
+    cfg = ModelOptMxFp8Config.from_config({"quant_algo": "MXFP8", "ignore": ignore})
+    cfg.packed_modules_mapping = packed_mapping
+    cfg.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        cfg,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+    )
+    assert compatible is expected_compatible
+    if expected_compatible:
+        assert reason is None
+    else:
+        assert reason is not None
+        assert "mixed stored checkpoint formats" in reason
+
+
+@pytest.mark.parametrize(
+    ("layer_quant_pattern", "exclude"),
+    [
+        ("*shared_experts.gate_proj*", []),
+        ("*shared_experts.down_proj*", []),
+        (None, ["*shared_experts.gate_proj*"]),
+        (None, ["*shared_experts.down_proj*"]),
+    ],
+    ids=[
+        "shard_layer_quant_mismatch",
+        "projection_layer_quant_mismatch",
+        "shard_exclude_mismatch",
+        "projection_exclude_mismatch",
+    ],
+)
+def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_quark(
+    layer_quant_pattern: str | None,
+    exclude: list[str],
+):
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+
+    mxfp8_spec = {
+        "input_tensors": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": True,
+            "qscheme": "per_group",
+            "ch_axis": -1,
+            "group_size": 32,
+            "scale_format": "e8m0",
+        },
+        "output_tensors": None,
+        "weight": {
+            "dtype": "fp8_e4m3",
+            "is_dynamic": False,
+            "qscheme": "per_group",
+            "ch_axis": -1,
+            "group_size": 32,
+            "scale_format": "e8m0",
+        },
+        "bias": None,
+        "target_device": None,
+    }
+    mxfp4_spec = {
+        **mxfp8_spec,
+        "input_tensors": {**mxfp8_spec["input_tensors"], "dtype": "fp4"},
+        "weight": {**mxfp8_spec["weight"], "dtype": "fp4"},
+    }
+    layer_quant_config = (
+        {layer_quant_pattern: mxfp4_spec} if layer_quant_pattern is not None else {}
+    )
+    cfg = QuarkConfig.from_config(
+        {
+            "quant_method": "quark",
+            "global_quant_config": mxfp8_spec,
+            "layer_type_quant_config": {},
+            "layer_quant_config": layer_quant_config,
+            "exclude": exclude,
+            "export": {"kv_cache_group": [], "pack_method": "reorder"},
+        }
+    )
+    cfg.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    cfg.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        cfg,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+    )
+    assert not compatible
+    assert reason is not None
+    assert "mixed stored checkpoint formats" in reason
+
+
+@pytest.mark.parametrize(
+    "shared_target",
+    [
+        "mxfp4_hadamard32",
+        {"weight": "mxfp4", "hadamard_size": 32},
+    ],
+    ids=["shorthand_hadamard32", "explicit_spec_hadamard32"],
+)
+def test_online_fse_compat_rejects_shared_expert_hadamard_targets(shared_target):
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+
+    cfg = ModelOptMxFp8Config.from_config({"quant_algo": "MXFP8"})
+    cfg.online_quantization_config = OnlineQuantizationConfig(
+        quant_config_args(
+            targets={
+                "*.mlp.experts": "mxfp4",
+                "*.shared_experts.*": shared_target,
+            }
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        cfg,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+    )
+    assert not compatible
+    assert reason is not None
+    assert "Hadamard" in reason
