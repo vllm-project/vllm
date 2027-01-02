@@ -290,12 +290,6 @@ class HYV3ToolParser(ToolParser):
         self.arg_value_start_token: str = f"<arg_value{self.suffix}>"
         self.arg_value_end_token: str = f"</arg_value{self.suffix}>"
 
-        self.tool_call_regex = re.compile(
-            rf"{self.tool_call_start_token}(.*?){self.tool_sep_token}"
-            rf"(.*?){self.tool_call_end_token}",
-            re.DOTALL,
-        )
-
         self.tool_call_portion_regex = re.compile(
             rf"{self.tool_call_start_token}(.*?){self.tool_sep_token}(.*)", re.DOTALL
         )
@@ -327,18 +321,94 @@ class HYV3ToolParser(ToolParser):
                 "start/end tokens in the tokenizer!"
             )
 
+    def _find_outside_arg_value(
+        self,
+        text: str,
+        marker: str,
+        start: int = 0,
+        end: int | None = None,
+    ) -> int:
+        """Return first ``marker`` index in ``text[start:end]`` outside arg value."""
+        limit = len(text) if end is None else min(end, len(text))
+        idx = start
+        while idx <= limit:
+            marker_pos = text.find(marker, idx, limit)
+            if marker_pos == -1:
+                return -1
+            open_pos = text.find(self.arg_value_start_token, idx, limit)
+            if open_pos == -1 or marker_pos < open_pos:
+                return marker_pos
+
+            val_body = open_pos + len(self.arg_value_start_token)
+            close_pos = text.find(self.arg_value_end_token, val_body, limit)
+            next_key = text.find(self.arg_key_start_token, val_body, limit)
+            next_val = text.find(self.arg_value_start_token, val_body, limit)
+            reopen_pos = -1
+            for cand in (next_key, next_val):
+                if cand != -1 and (reopen_pos == -1 or cand < reopen_pos):
+                    reopen_pos = cand
+
+            # If another <arg_key> or <arg_value> opens before </arg_value>,
+            # the current <arg_value> omitted its closing tag.
+            if reopen_pos != -1 and (close_pos == -1 or reopen_pos < close_pos):
+                if marker_pos < reopen_pos:
+                    return marker_pos
+                idx = reopen_pos
+                continue
+
+            if close_pos == -1:
+                after = text[marker_pos + len(marker) : limit].lstrip()
+                if after.startswith(self.tool_call_start_token) and (
+                    self.tool_call_end_token in after[len(self.tool_call_start_token) :]
+                ):
+                    return marker_pos
+                return -1
+
+            idx = close_pos + len(self.arg_value_end_token)
+        return -1
+
+    def _scan_complete_calls(self, text: str) -> tuple[list[tuple[str, str]], int]:
+        """Collect (name, args) for each complete call; return the end offset.
+
+        The closing token is located with :meth:`_find_outside_arg_value`,
+        so an end token inside an open ``<arg_value>`` does not end the
+        call early.
+        """
+        tuples: list[tuple[str, str]] = []
+        pos = 0
+        while True:
+            start = text.find(self.tool_call_start_token, pos)
+            if start == -1:
+                break
+            sep = text.find(
+                self.tool_sep_token, start + len(self.tool_call_start_token)
+            )
+            if sep == -1:
+                break
+            end = self._find_outside_arg_value(
+                text, self.tool_call_end_token, sep + len(self.tool_sep_token)
+            )
+            if end == -1:
+                break
+            tuples.append(
+                (
+                    text[start + len(self.tool_call_start_token) : sep],
+                    text[sep + len(self.tool_sep_token) : end],
+                )
+            )
+            pos = end + len(self.tool_call_end_token)
+        return tuples, pos
+
     def _extract_tool_calls(
         self,
         model_output: str,
         request: ChatCompletionRequest,
     ) -> list[ToolCall]:
         try:
-            function_call_tuples = []
             # start_token{name}sep_token{args}end_token...
-            function_calls = self.tool_call_regex.findall(model_output)
-            if function_calls:
-                function_call_tuples.extend(function_calls)
-                remaining = model_output.split(self.tool_call_end_token)[-1]
+            function_call_tuples, consumed = self._scan_complete_calls(model_output)
+            if function_call_tuples:
+                remaining = model_output[consumed:]
                 function_calls = self.tool_call_portion_regex.findall(remaining)
                 function_call_tuples += function_calls
             else:
@@ -422,18 +492,26 @@ class HYV3ToolParser(ToolParser):
         if self.tool_calls_start_token_id not in current_token_ids:
             return DeltaMessage(content=delta_text)
 
-        # Encountered tool_calls start tag; extract preceding content and buffer
+        # Encountered tool_calls start tag; extract preceding content and buffer.
+        # Only the first occurrence opens the block: the start token can also
+        # appear quoted inside an argument value, where splitting on it would
+        # discard the call it belongs to.
         content_delta: str | None = None
-        if self.tool_calls_start_token in delta_text:
-            text_parts = delta_text.split(self.tool_calls_start_token)
-            self._buffer += text_parts[-1]
-            content_delta = text_parts[0] or None
+        if (
+            self.tool_calls_start_token_id not in previous_token_ids
+            and self.tool_calls_start_token in delta_text
+        ):
+            content, _, rest = delta_text.partition(self.tool_calls_start_token)
+            self._buffer += rest
+            content_delta = content or None
         else:
             self._buffer += delta_text
 
         # Encountered finish, extract valid arguments
         if (
-            current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
+            self._find_outside_arg_value(
+                current_text, self.tool_call_end_token + self.tool_calls_end_token
+            )
             != -1
             and self._buffer.find(self.tool_call_end_token) == -1
         ):
@@ -507,7 +585,9 @@ class HYV3ToolParser(ToolParser):
     def _drain_calls(self, request: ChatCompletionRequest) -> list[DeltaToolCall]:
         deltas: list[DeltaToolCall] = []
         while (start_idx := self._buffer.find(self.tool_call_start_token)) != -1:
-            end_idx = self._buffer.find(self.tool_call_end_token, start_idx)
+            end_idx = self._find_outside_arg_value(
+                self._buffer, self.tool_call_end_token, start_idx
+            )
             if end_idx == -1:
                 break
             end_idx += len(self.tool_call_end_token)
@@ -549,10 +629,10 @@ class HYV3ToolParser(ToolParser):
         produces incompatible prefixes (e.g. `""}` vs `"Hello"}`).
         """
         buf = self._buffer
-        is_complete = self.tool_call_end_token in buf
+        end_idx = self._find_outside_arg_value(buf, self.tool_call_end_token)
+        is_complete = end_idx != -1
 
         if is_complete:
-            end_idx = buf.find(self.tool_call_end_token)
             args_text = buf[:end_idx]
             remaining = buf[end_idx + len(self.tool_call_end_token) :]
         else:
