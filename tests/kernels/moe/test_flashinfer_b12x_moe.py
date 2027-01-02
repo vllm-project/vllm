@@ -29,8 +29,19 @@ if not has_flashinfer_b12x_moe():
 from flashinfer.fp4_quantization import fp4_quantize
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from tests.config_utils import create_test_model_config
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_moe
+from tests.quantization.utils import (
+    CT_NVFP4,
+    MODELOPT_NVFP4,
+    build_moe_layer,
+    cold_start,
+    ct_config,
+    fill_weights,
+    kernel_tensors,
+    same_bytes,
+)
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -41,6 +52,7 @@ from vllm.model_executor.layers.fused_moe.config import nvfp4_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_b12x_moe import (
     FlashInferB12xExperts,
 )
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     reorder_w1w3_to_w3w1,
 )
@@ -348,6 +360,55 @@ def test_flashinfer_b12x_moe_relu2(
             atol=2e-1,
             rtol=2e-1,
         )
+
+
+@pytest.mark.parametrize(
+    "checkpoint", ["modelopt", "compressed-tensors", "compressed-tensors-w4a16"]
+)
+def test_flashinfer_b12x_fc2_input_scale_stays_one(
+    checkpoint: str, default_vllm_config, dist_init, monkeypatch
+) -> None:
+    """The FC2 input scale is 1.0, a quant config rebuild after loading changes
+    no tensor the kernel reads, and the scale keeps its tensor when the experts
+    object is rebuilt (#67914)."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+    )
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    default_vllm_config.model_config = create_test_model_config()
+    default_vllm_config.kernel_config.moe_backend = "flashinfer_b12x"
+    quant_config = {
+        "modelopt": lambda: ModelOptNvFp4Config(**MODELOPT_NVFP4, exclude_modules=[]),
+        "compressed-tensors": lambda: ct_config(*CT_NVFP4),
+        "compressed-tensors-w4a16": lambda: ct_config(*CT_NVFP4[:3], False),
+    }[checkpoint]
+    layer, method, names = cold_start(
+        lambda: build_moe_layer(quant_config()), default_vllm_config, seed=0
+    )
+    experts = method.moe_kernel.fused_experts
+    assert isinstance(experts, FlashInferB12xExperts)
+
+    read = {n: t.clone() for n, t in kernel_tensors(layer, method).items()}
+    method.get_fused_moe_quant_config(layer)  # as the DeepGEMM warmup does
+    rebuilt = kernel_tensors(layer, method)
+    assert [n for n in read if not same_bytes(rebuilt[n], read[n])] == []
+
+    kept = {n: getattr(experts, n) for n in experts.kept_constants}
+    ptrs = {n: t.data_ptr() for n, t in kept.items()}
+    fc2_input_scale = kept["_fc2_input_scale"]
+    assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
+
+    begin_direct_reload(layer)
+    fill_weights(layer, names)
+    finish_direct_reload(layer, default_vllm_config.model_config, torch.device("cuda"))
+    reloaded = method.moe_kernel.fused_experts
+    assert reloaded is not experts
+    for n, t in kept.items():
+        assert getattr(reloaded, n) is t, n
+        assert t.data_ptr() == ptrs[n], n
+    assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
 
 if __name__ == "__main__":
