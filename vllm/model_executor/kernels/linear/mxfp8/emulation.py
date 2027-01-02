@@ -13,7 +13,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
@@ -70,6 +70,13 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
 
         if envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD:
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
+            if (pack := getattr(layer, "pack_weight", None)) is not None:
+                held = layer.weight_packed = getattr(layer, "weight_packed", None)
+                packed = pack(weight, copy=layer.pack_at_load or held is not None)
+                if packed is None and held is not None:
+                    # Captured graphs read the old copy: it cannot be dropped
+                    raise RuntimeError("Cannot pack the reloaded MXFP8 weight")
+                refill_derived(layer, "weight_packed", packed)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)
 
