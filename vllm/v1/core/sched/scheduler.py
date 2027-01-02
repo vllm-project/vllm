@@ -3834,6 +3834,9 @@ class Scheduler(SchedulerInterface):
             return True
         if self.connector is None:
             return False
+        if self._pause_state == PauseState.PAUSED_ALL and not self._drain_kv_loads:
+            # The KV cache outlives the pause, and so may transfers from it.
+            return False
         # Finished requests waiting on delayed connector cleanup remain in
         # self.requests after they have been removed from scheduling queues.
         num_running, num_waiting = self.get_request_counts()

@@ -2599,7 +2599,6 @@ def recv_worker():
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
     worker._replicated_pcp_done_sending = set()
-    worker._expired_send_reqs = set()
     worker._invalid_block_ids = queue.Queue()
     worker._pending_recv_notifs = {}
     worker._reqs_to_send = {}
@@ -3644,7 +3643,7 @@ class TestPeerReplacement:
     def _results(self):
         # Peers are released by the next step's start_load_kv().
         result = self.worker.get_transfer_results()
-        self.worker._step_housekeeping()
+        self.worker._cleanup_remote_engines()
         return result
 
     def _fail_old_peer(self):
@@ -3652,12 +3651,13 @@ class TestPeerReplacement:
         self.nixl.invalid_remote_agents.add("old")
         self.transport.check_xfer_state.return_value = "ERR"
 
-    def test_expired_send_lease_reaped_per_step(self):
-        """Leases are reaped in start_load_kv(), not by (possibly polled)
-        get_transfer_results(), which reports them next."""
-        self.worker._reqs_to_process.add("sent")
-        self.worker._reqs_to_send["sent"] = time.perf_counter() - 1
-        assert not self.worker.get_transfer_results().finished_sending
+    def test_expired_send_lease_reaped_after_heartbeats(self):
+        """An expired lease is reported once, unless a heartbeat that arrived
+        before the poll renews it."""
+        self.worker._reqs_to_process.update(("sent", "renewed"))
+        expired = time.perf_counter() - 1
+        self.worker._reqs_to_send.update(sent=expired, renewed=expired)
+        self.transport.get_new_notifs.return_value = {"d": [b"HB:renewed"]}
         self.worker.start_load_kv(NixlConnectorMetadata())
         assert self.worker.get_transfer_results().finished_sending == {"sent"}
         assert not self.worker.get_transfer_results().finished_sending
