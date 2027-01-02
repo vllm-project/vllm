@@ -259,6 +259,10 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+class ChatCompletionThinkingParam(OpenAIBaseModel):
+    type: Literal["enabled", "disabled"] | None = None
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -303,6 +307,19 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
+    thinking: ChatCompletionThinkingParam | None = Field(
+        default=None,
+        description=(
+            "Enables or disables the model's thinking mode, as in the "
+            "DeepSeek API (Chat Completions only; applies where the "
+            "tokenizer or chat template reads `thinking` or "
+            "`enable_thinking`). Takes precedence over the `thinking` and "
+            "`enable_thinking` keys of `chat_template_kwargs`, clears "
+            "`reasoning_effort` when disabled, and overrides "
+            "`reasoning_effort='none'` when enabled. An empty object `{}` "
+            "preserves default behavior."
+        ),
+    )
     include_reasoning: bool = True
     parallel_tool_calls: bool | None = True
 
@@ -681,16 +698,43 @@ class ChatCompletionRequest(OpenAIBaseModel):
             documents=self.documents,
         )
 
+        chat_template_kwargs = self.chat_template_kwargs
+        reasoning_effort = self.reasoning_effort
+
+        if self.thinking is not None and self.thinking.type is not None:
+            enabled = self.thinking.type == "enabled"
+            extra_kwargs.update(thinking=enabled, enable_thinking=enabled)
+            if not enabled:
+                reasoning_effort = None
+                if chat_template_kwargs and "reasoning_effort" in chat_template_kwargs:
+                    chat_template_kwargs = {
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k != "reasoning_effort"
+                    }
+            else:
+                if reasoning_effort == "none":
+                    reasoning_effort = None
+                if (
+                    chat_template_kwargs
+                    and chat_template_kwargs.get("reasoning_effort") == "none"
+                ):
+                    chat_template_kwargs = {
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k != "reasoning_effort"
+                    }
+
         return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
+                chat_template_kwargs,
                 extra_kwargs,
             ),
             tools=tools,
             media_io_kwargs=self.media_io_kwargs,
             mm_processor_kwargs=self.mm_processor_kwargs,
-            reasoning_effort=self.reasoning_effort,
+            reasoning_effort=reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a

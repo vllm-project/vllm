@@ -308,6 +308,79 @@ def test_top_level_effort_overrides_template_effort(renderer):
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("thinking_type", "extra", "expected"),
+    [
+        ("disabled", {}, "</think>"),
+        ("enabled", {"chat_template_kwargs": {"thinking": False}}, "<think>"),
+        ("disabled", {"chat_template_kwargs": {"enable_thinking": True}}, "</think>"),
+        ("disabled", {"reasoning_effort": "high"}, "</think>"),
+        ("disabled", {"reasoning_effort": "minimal"}, "</think>"),
+        ("enabled", {"reasoning_effort": "none"}, "<think>"),
+        ("enabled", {"chat_template_kwargs": {"reasoning_effort": "none"}}, "<think>"),
+    ],
+)
+def test_top_level_thinking_selects_mode(renderer, thinking_type, extra, expected):
+    request = ChatCompletionRequest(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        messages=[{"role": "user", "content": "question"}],
+        thinking={"type": thinking_type},
+        **extra,
+    )
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    kwargs = params.get_apply_chat_template_kwargs()
+    assert render(request.messages, **kwargs).endswith("<｜Assistant｜>" + expected)
+
+
+def test_top_level_thinking_empty_object_is_noop(renderer):
+    default_req = ChatCompletionRequest(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        messages=[{"role": "user", "content": "question"}],
+    )
+    empty_req = ChatCompletionRequest(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        messages=[{"role": "user", "content": "question"}],
+        thinking={},
+    )
+    default_kwargs = renderer.resolve_chat_params(
+        default_req.build_chat_params()
+    ).get_apply_chat_template_kwargs()
+    empty_kwargs = renderer.resolve_chat_params(
+        empty_req.build_chat_params()
+    ).get_apply_chat_template_kwargs()
+    assert render(default_req.messages, **default_kwargs) == render(
+        empty_req.messages, **empty_kwargs
+    )
+
+
+def test_top_level_thinking_dropped_for_template_without_keys():
+    from vllm.renderers.hf import resolve_chat_template_kwargs
+
+    class DummyTokenizer:
+        def apply_chat_template(
+            self,
+            conversation,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            **kwargs,
+        ):
+            return ""
+
+    template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "question"}],
+        thinking={"type": "disabled"},
+    )
+    resolved = resolve_chat_template_kwargs(
+        tokenizer=DummyTokenizer(),
+        chat_template=template,
+        chat_template_kwargs=request.build_chat_params().chat_template_kwargs or {},
+    )
+    assert "thinking" not in resolved
+    assert "enable_thinking" not in resolved
+
+
 def test_encode_uses_one_bos_and_forwards_truncation():
     tokenizer = get_deepseek_v41_tokenizer(FakeHfTokenizer())
     tokenizer.apply_chat_template(
