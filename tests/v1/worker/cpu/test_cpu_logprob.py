@@ -156,7 +156,8 @@ def test_cpu_token_logprobs_accept_int32_token_ids() -> None:
     torch.testing.assert_close(actual, expected)
 
 
-def test_cpu_prompt_logprobs_honor_start_position() -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_cpu_prompt_logprobs_honor_start_position(chunked: bool) -> None:
     worker = CPUPromptLogprobsWorker(max_num_reqs=1, device=torch.device("cpu"))
     worker.add_request(
         "request",
@@ -172,14 +173,27 @@ def test_cpu_prompt_logprobs_honor_start_position() -> None:
         ]
     )
     all_token_ids = torch.tensor([[0, 1, 2, 3, 0]], dtype=torch.int32)
+    prompt_lens = np.array([4], dtype=np.int32)
+    computed = 0
+    if chunked:
+        first = worker.compute_prompt_logprobs(
+            lambda _: pytest.fail("Projected a fully unscored prompt chunk"),
+            logits[:2],
+            _input_batch("request", 0, 2, 4),
+            all_token_ids,
+            torch.tensor([0], dtype=torch.int32),
+            prompt_lens,
+        )
+        assert first == {}
+        computed = 2
 
     result = worker.compute_prompt_logprobs(
         lambda hidden_states: hidden_states,
-        logits,
-        _input_batch("request", 0, 4, 4),
+        logits[computed:],
+        _input_batch("request", computed, 4 - computed, 4),
         all_token_ids,
-        torch.tensor([0], dtype=torch.int32),
-        np.array([4], dtype=np.int32),
+        torch.tensor([computed], dtype=torch.int32),
+        prompt_lens,
     )["request"]
 
     assert result.logprob_token_ids[:, 0].tolist() == [3]

@@ -331,7 +331,9 @@ class CPUPromptLogprobsWorker:
         # logprobs must have been computed before preemption. Skip.
         resumed_after_prompt = prompt_lens < input_batch.prefill_len_np
         needs_prompt_logprobs &= includes_prompt & ~resumed_after_prompt
-        if not np.any(needs_prompt_logprobs):
+        pos_after_step = computed_prefill + input_batch.num_scheduled_tokens
+        # Skip the LM head when the whole chunk precedes the requested scores.
+        if not np.any(needs_prompt_logprobs & (pos_after_step > prompt_logprob_start)):
             return {}
 
         # get the maximum number in this batch
@@ -360,7 +362,6 @@ class CPUPromptLogprobsWorker:
             )
         )
 
-        pos_after_step = computed_prefill + input_batch.num_scheduled_tokens
         is_prompt_chunked = pos_after_step < prompt_lens
 
         query_start_loc_np = input_batch.query_start_loc_np
