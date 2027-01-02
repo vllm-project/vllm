@@ -199,6 +199,22 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._kv_ready_events.clear()
         super().shutdown()
 
+    def _release_inflight_transfers(self) -> None:
+        super()._release_inflight_transfers()
+        # Writer stays up so restore can push again; drop in-flight WRITEs.
+        with self._sending_transfers_lock:
+            for handles in self._sending_transfers.values():
+                for handle in handles:
+                    try:
+                        self.nixl_wrapper.release_xfer_handle(handle)
+                    except Exception:
+                        logger.exception(
+                            "NIXL push transfer-handle release failed at unregister."
+                        )
+            self._sending_transfers.clear()
+            self._send_failures.clear()
+            self._inflight_pushes.clear()
+
     # --- Engine-main-thread entry point -------------------------------- #
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
@@ -635,6 +651,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             event.synchronize()
             if self._push_writer_stop.is_set():
                 return
+        if getattr(self, "_kv_unregistered", False):
+            return
 
         t0 = time.perf_counter()
         self._xfer_blocks_for_req(req_id=request_id, meta=push_meta)
