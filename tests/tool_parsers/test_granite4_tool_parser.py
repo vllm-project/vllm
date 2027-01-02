@@ -11,6 +11,7 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser import ParserManager
 from vllm.tool_parsers.granite4_tool_parser import Granite4ToolParser
 
 MODEL = "ibm-granite/granite-4.0-h-tiny"
@@ -145,3 +146,32 @@ def test_tool_call_parser_complex(min_chunk: int, max_chunk: int, tokenizer):
 
     assert content == "".join(text_messages)
     assert tool_calls == create_complex_input(False)
+
+
+@pytest.mark.parametrize(
+    "first, last, expected",
+    [
+        ("", "<", "<"),
+        ("", "while i <", "while i <"),
+        ("<to", "ol_cal", "<tool_cal"),
+        ("<tool_cal", "", "<tool_cal"),
+        ("<tool_call>", "", None),
+        ("<tool_call>", '{"name": "get_weather"', None),
+    ],
+)
+def test_stream_ends_with_partial_tag(tokenizer, first, last, expected):
+    request = ChatCompletionRequest(
+        messages=[], tools=[{"type": "function", "function": {"name": "get_weather"}}]
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="granite4", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(tokenizer, request.tools)
+    initial = parser.parse_delta(
+        first, [], request, prompt_token_ids=[], finished=False
+    )
+    assert initial is None
+    delta = parser.parse_delta(last, [], request, finished=True)
+    assert (delta.content if delta else None) == expected
+    assert not delta or not delta.tool_calls
