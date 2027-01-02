@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterExperts,
     AiterQuantType,
+    resolve_aiter_router_weight_on_input,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -130,6 +131,12 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         apply_router_weight_on_input: bool,
     ):
         from aiter.ops.flydsl.moe_common import GateMode
+
+        topk_weights, apply_router_weight_on_input = (
+            resolve_aiter_router_weight_on_input(
+                self, topk_weights, apply_router_weight_on_input
+            )
+        )
 
         activation_method = rocm_aiter_ops.get_aiter_activation_type("situ")
         if activation_method is None:

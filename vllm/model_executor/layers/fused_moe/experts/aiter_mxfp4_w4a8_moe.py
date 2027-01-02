@@ -432,6 +432,11 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ) -> None:
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "AiterTritonMxfp4Mxfp8Experts does not support "
+                "apply_router_weight_on_input"
+            )
         from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
         from aiter.ops.triton.quant import dynamic_mxfp8_quant
 
@@ -443,7 +448,6 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
             weight_mx_scale,
         )
 
-        assert not apply_router_weight_on_input
         num_tokens, top_k = topk_ids.shape
         if num_tokens == 0:
             return

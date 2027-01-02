@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
 )
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from aiter import ActivationType
@@ -334,12 +335,30 @@ def _resolve_aiter_activation(
 
 
 def _assert_topk1_for_router_weight_on_input(topk_weights: torch.Tensor) -> None:
-    assert topk_weights.dim() == 2, (
-        "`topk_weights` should be in shape (num_tokens, topk)"
-    )
-    assert topk_weights.shape[-1] == 1, (
-        "Only support topk=1 when `apply_router_weight_on_input` is True"
-    )
+    if topk_weights.dim() != 2:
+        raise ValueError("`topk_weights` should be in shape (num_tokens, topk)")
+    if topk_weights.shape[-1] != 1:
+        raise ValueError(
+            "Only support topk=1 when `apply_router_weight_on_input` is True"
+        )
+
+
+def resolve_aiter_router_weight_on_input(
+    experts: mk.FusedMoEExpertsModular,
+    topk_weights: torch.Tensor,
+    apply_router_weight_on_input: bool,
+) -> tuple[torch.Tensor, bool]:
+    """Resolve stage-1 router-weight arguments for modular AITER experts.
+
+    When `PREPARE` already scaled `a1`, AITER `fused_moe` requires unit FP32
+    weights with `doweight_stage1=False` so stage-2 does not re-apply weights.
+    """
+    if not apply_router_weight_on_input:
+        return topk_weights, False
+    _assert_topk1_for_router_weight_on_input(topk_weights)
+    if experts.router_weight_application() == mk.RouterWeightApplication.PREPARE:
+        return torch.ones_like(topk_weights, dtype=torch.float32), False
+    return topk_weights, True
 
 
 def _write_moe_output(output: torch.Tensor, result: torch.Tensor) -> None:
@@ -679,9 +698,15 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         # TODO(rob): rocm_aiter_fused_experts uses self.quant_config's
         # a_scales for static quantization. Update this to fit better
         # with the interface once all quant integrations are complete.
-        assert self._SUPPORTS_ROUTER_WEIGHT_ON_INPUT or not (
-            apply_router_weight_on_input
-        ), f"{type(self).__name__} does not support apply_router_weight_on_input"
+        if apply_router_weight_on_input and not self._SUPPORTS_ROUTER_WEIGHT_ON_INPUT:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support apply_router_weight_on_input"
+            )
+        topk_weights, apply_router_weight_on_input = (
+            resolve_aiter_router_weight_on_input(
+                self, topk_weights, apply_router_weight_on_input
+            )
+        )
 
         if expert_tokens_meta is not None:
             num_local_tokens = expert_tokens_meta.expert_num_tokens
@@ -784,6 +809,39 @@ class AiterFp8ChannelExperts(AiterExperts):
 
     _AITER_QUANT_TYPE = AiterQuantType.PER_TOKEN
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._use_tkw1 = self._compute_use_tkw1()
+
+    def _compute_use_tkw1(self) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        from vllm.platforms.rocm import get_cdna_version
+
+        cfg = self.moe_config
+        par = cfg.moe_parallel_config
+        count_free_unquant_dispatch = (
+            not par.use_all2all_kernels or par.use_ag_rs_all2all_kernels
+        )
+        return (
+            get_cdna_version() in (3, 4)
+            and cfg.in_dtype == torch.bfloat16
+            and cfg.hidden_dim == cfg.hidden_dim_unpadded
+            and (
+                cfg.intermediate_size_per_partition
+                == cfg.intermediate_size_per_partition_unpadded
+            )
+            and not cfg.intermediate_pad
+            and cfg.activation in (MoEActivation.SILU, MoEActivation.GELU)
+            and cfg.swiglu_limit is None
+            and count_free_unquant_dispatch
+        )
+
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        if self._use_tkw1:
+            return mk.RouterWeightApplication.GEMM1
+        return mk.RouterWeightApplication.PREPARE
+
     @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
@@ -810,7 +868,12 @@ class AiterFp8ChannelExperts(AiterExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        if not apply_router_weight_on_input:
+        if apply_router_weight_on_input and activation != self.moe_config.activation:
+            raise ValueError(
+                f"Runtime activation {activation} does not match "
+                f"moe_config.activation {self.moe_config.activation}"
+            )
+        if not apply_router_weight_on_input or not self._use_tkw1:
             return super().apply(
                 output=output,
                 hidden_states=hidden_states,
