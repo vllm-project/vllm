@@ -16,15 +16,19 @@ use serde::Serialize;
 use serde_json::Number;
 use serde_json::ser::{Formatter, Serializer};
 
+const DEFAULT_SEPARATORS: Separators = Separators {
+    item: ", ",
+    key: ": ",
+};
+
+/// `json.dump(value, writer, ensure_ascii=False)`.
+pub(super) fn dump<T: Serialize>(value: &T, writer: impl Write) -> serde_json::Result<()> {
+    value.serialize(&mut Serializer::with_formatter(writer, DEFAULT_SEPARATORS))
+}
+
 /// `json.dumps(value, ensure_ascii=False)`.
 pub(super) fn dumps<T: Serialize>(value: &T) -> String {
-    format(
-        value,
-        Separators {
-            item: ", ",
-            key: ": ",
-        },
-    )
+    format(value, DEFAULT_SEPARATORS)
 }
 
 /// `json.dumps(value, ensure_ascii=False, separators=(",", ":"))`.
