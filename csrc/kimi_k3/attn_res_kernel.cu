@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
   if (wid == 0) {
     if (elect_one_sync()) {
       long long gci = 0;
-      bool pdl_waited = false;
+      cudaGridDependencySynchronize();
       for (int tb = blockIdx.x; tb < TB; tb += num_ctas) {
         const int t = tb / B;
         for (int ci = 0; ci < num_chunks; ci++, gci++) {
@@ -389,20 +389,12 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             const bf16_t* src =
                 residual_addr(block_res, layer_res, ns + n, N, t,
                               block_stride_m, block_stride_r, H);
-            if (!has_delta && ns + n == N - 1 && !pdl_waited) {
-              cudaGridDependencySynchronize();
-              pdl_waited = true;
-            }
             cp_async_bulk(buf_ptr(slot), src, H * sizeof(bf16_t),
                           plan.bar_ready[chunk_slot]);
           }
           if (has_delta) {
             int prefix_n = N - 1 - ns;
             if (prefix_n >= 0 && prefix_n < an) {
-              if (!pdl_waited) {
-                cudaGridDependencySynchronize();
-                pdl_waited = true;
-              }
               cp_async_bulk(delta_buf_ptr(chunk_slot),
                             delta + (long long)tb * H, H * sizeof(bf16_t),
                             plan.bar_ready[chunk_slot]);
