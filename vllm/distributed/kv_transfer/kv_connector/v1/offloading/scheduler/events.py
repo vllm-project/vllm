@@ -122,6 +122,7 @@ class _OffloadEventMetadata(
     parent_block_hash: BlockHash | None
     token_ids: tuple[int, ...]
     block_size: int
+    chunk_size: int
     lora_id: int | None
     lora_name: str | None
     extra_keys: _BlockExtraKeys
@@ -232,6 +233,7 @@ def _continues_run(last: _OffloadEventMetadata, meta: _OffloadEventMetadata) -> 
     """
     return (
         meta.parent_block_hash == last.block_hashes[-1]
+        and meta.chunk_size == last.chunk_size
         and meta.kv_cache_spec.kv_cache_spec_kind != KVCacheSpecKind.MAMBA
         and len(meta.token_ids) * len(last.block_hashes)
         == len(last.token_ids) * len(meta.block_hashes)
@@ -560,6 +562,7 @@ class OffloadingEventsTracker:
                 req.all_token_ids, chunk_start, boundary_tokens, tokens_per_hash
             ),
             block_size=tokens_per_hash,
+            chunk_size=boundary_tokens - chunk_start,
             lora_id=lora_id,
             lora_name=lora_name,
             extra_keys=self._capture_extra_keys(
@@ -701,6 +704,7 @@ class OffloadingEventsTracker:
             token_ids=token_ids,
             lookahead_token_ids=lookahead_token_ids,
             block_size=group_config.tokens_per_block,
+            chunk_size=group_config.tokens_per_chunk,
             lora_id=lora_id,
             lora_name=lora_name,
             extra_keys=extra_keys,
@@ -835,6 +839,7 @@ class OffloadingEventsTracker:
             token_ids=[token for meta in run for token in meta.token_ids],
             lookahead_token_ids=lookahead_token_ids,
             block_size=first.block_size,
+            chunk_size=first.chunk_size,
             lora_id=first.lora_id,
             medium=_MEDIUM_TO_EVENT_STR[event.medium],
             lora_name=first.lora_name,

@@ -282,6 +282,23 @@ parent hash, or namespace metadata.
 For salted namespaces, enable `self_describing_kv_events` in the vLLM deployment.
 Event consumers must ignore placeholder stores when matching salted prefixes.
 
+## KV event chunk size
+
+`chunk_size` is the token span of one retrievable unit. Native GPU events set
+it to `block_size` (or the valid span of a partial block). A self-describing
+offload `BlockStored` can batch consecutive chunks of the same size.
+A complete chunk occupies `chunk_size / block_size` entries in `block_hashes`.
+The last hash of each chunk is its key.
+
+Windowed attention chunks list only the blocks after their last null page
+and carry no tokens. Only the first chunk in a batch can omit leading
+hashes. Split the list from the end into groups of `chunk_size / block_size`
+hashes to find the chunk keys. `chunk_size` still covers the full span of
+each chunk.
+
+Recurrent state events report one checkpoint hash per event. Partial tails
+report their valid token span. Placeholder events leave `chunk_size` unset.
+
 ## Canonical Layout
 
 By default, each worker copies its own GPU page to the CPU tier unchanged, so an offloaded block is stored in whatever form that worker happens to hold it.

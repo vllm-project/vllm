@@ -168,6 +168,7 @@ def build_block_stored_event(
         parent_block_hash=parent,
         token_ids=request.all_token_ids[start:end],
         block_size=block_size,
+        chunk_size=block_size,
         lora_id=lora.adapter_id if lora else None,
         medium=medium,
         lora_name=lora.name if lora else None,

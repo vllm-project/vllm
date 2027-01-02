@@ -276,6 +276,8 @@ def test_take_events_forwards_locality_to_placeholder_store():
     assert len(events) == 1
     assert isinstance(events[0], BlockStored)
     assert events[0].block_size == 0
+    assert events[0].chunk_size is None
+    assert "chunk_size" not in msgspec.msgpack.decode(msgspec.msgpack.encode(events[0]))
     assert events[0].locality == "REMOTE"
 
 
@@ -323,6 +325,7 @@ def test_partial_tail_event_describes_hash_aligned_physical_block_prefix():
     assert event.parent_block_hash == _wire_hash(_hash(3))
     assert event.token_ids == list(range(17, 29))
     assert event.block_size == 4
+    assert event.chunk_size == 12
 
 
 def test_partial_tail_lookup_does_not_overwrite_store_metadata():
@@ -415,6 +418,7 @@ def test_store_uses_snapshot_or_request_context_for_removal(record_snapshot):
     assert stored.block_hashes == [_wire_hash(h) for h in block_hashes[:2]]
     assert stored.token_ids == ([] if record_snapshot else list(range(1, 9)))
     assert stored.block_size == 4
+    assert stored.chunk_size == 8
     assert stored.lookahead_token_ids == [
         list(range(5, 10)),
         list(range(9, 14)),
@@ -1087,8 +1091,12 @@ def test_stored_event_ends_where_the_adapter_id_changes():
     ]
 
 
-@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
-def test_stored_event_covers_windowed_chunks_that_follow_each_other(blocks_per_chunk):
+@pytest.mark.parametrize(
+    ("blocks_per_chunk", "first_live_suffix_start"), [(1, 0), (2, 0), (2, 1)]
+)
+def test_stored_event_covers_windowed_chunks_that_follow_each_other(
+    blocks_per_chunk, first_live_suffix_start
+):
     """Windowed chunks carry no tokens, so only their hashes show the order."""
     tracker = _tracker()
     group_config = _group_config(
@@ -1097,15 +1105,32 @@ def test_stored_event_covers_windowed_chunks_that_follow_each_other(blocks_per_c
     hashes = [_hash(i) for i in range(4 * blocks_per_chunk)]
     req = _request(block_hashes=hashes, token_count=4 * len(hashes))
     tracker.on_new_request(req, (group_config,))
-    keys = _record_chunks(tracker, req, group_config, num_chunks=4)
+    keys = [
+        make_offload_key(hashes[i], group_config.group_idx)
+        for i in range(blocks_per_chunk - 1, len(hashes), blocks_per_chunk)
+    ]
+    for chunk_idx, key in enumerate(keys):
+        tracker.record_store(
+            req,
+            group_config,
+            chunk_idx,
+            key,
+            live_suffix_start=first_live_suffix_start if chunk_idx == 0 else 0,
+        )
 
     stored = _stored_event([keys[i] for i in (0, 1, 3)], req_id="req")
     events = tracker.take_events([stored])
 
     wire_hashes = [_wire_hash(block_hash) for block_hash in hashes]
-    assert [(event.block_hashes, event.token_ids) for event in events] == [
-        (wire_hashes[: 2 * blocks_per_chunk], []),
-        (wire_hashes[3 * blocks_per_chunk :], []),
+    assert [
+        (event.block_hashes, event.token_ids, event.chunk_size) for event in events
+    ] == [
+        (
+            wire_hashes[first_live_suffix_start : 2 * blocks_per_chunk],
+            [],
+            4 * blocks_per_chunk,
+        ),
+        (wire_hashes[3 * blocks_per_chunk :], [], 4 * blocks_per_chunk),
     ]
 
 
@@ -1178,6 +1203,11 @@ def test_event_hashes_use_group_block_size(
     assert isinstance(event, BlockStored)
     assert event.block_hashes == [_wire_hash(_hash(i)) for i in expected_hash_indices]
     assert event.block_size == block_size
+    assert event.chunk_size == block_size * blocks_per_chunk
+    assert (
+        msgspec.msgpack.decode(msgspec.msgpack.encode(event))["chunk_size"]
+        == event.chunk_size
+    )
     assert len(event.token_ids) == block_size * blocks_per_chunk
 
 
@@ -1308,6 +1338,7 @@ def test_mamba_multi_hash_chunk_announces_only_last_hash():
     assert event.parent_block_hash == _wire_hash(_hash(6))
     assert event.token_ids == []
     assert event.block_size == 4
+    assert event.chunk_size == 16
 
     [removed] = tracker.take_events([_removed_event(keys[1:])])
     assert isinstance(removed, BlockRemoved)
@@ -1333,6 +1364,7 @@ def test_mamba_partial_tail_event_is_state_checkpoint(record_method):
     assert event.parent_block_hash == _wire_hash(_hash(5))
     assert event.token_ids == []
     assert event.block_size == 4
+    assert event.chunk_size == 12
     assert event.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
 
 
@@ -2000,6 +2032,20 @@ def test_windowed_store_keeps_salt_only_on_the_first_block(live_suffix_start):
     assert isinstance(event, BlockStored)
     assert event.block_hashes == hashes[live_suffix_start:]
     assert event.extra_keys == [("salt",), None, None, None][live_suffix_start:]
+
+
+def test_windowed_store_reports_chunk_span_with_null_pages():
+    tracker, record_store, stored, _, hashes = _windowed_chunk()
+    record_store(live_suffix_start=2)
+
+    [event] = tracker.take_events([stored])
+
+    assert isinstance(event, BlockStored)
+    assert event.block_hashes == hashes[2:]
+    assert event.parent_block_hash == hashes[1]
+    assert event.token_ids == []
+    assert event.block_size == 4
+    assert event.chunk_size == 16
 
 
 def test_windowed_restore_keeps_hashes_another_tier_announces():
