@@ -272,6 +272,7 @@ Known issues:
    For `tool_choice="required"` and named tool choice, this grammar allows content, including reasoning, before the tool calls, and the model is not told that a call is required.
    A call is therefore not guaranteed: the model can keep answering in text until `max_tokens` (`finish_reason="length"`).
    Tool names are enforced only for a named tool choice or when at least one tool sets `strict: true`, and argument schemas only for tools with `strict: true`.
+   If the model emits an empty or whitespace-only tool name, the v11+ parser drops that call and its arguments, preserving preceding text and other tool calls.
 
 Recommended flags:
 

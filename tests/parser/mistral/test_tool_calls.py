@@ -4,6 +4,7 @@
 import json
 import warnings
 from collections.abc import Generator
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -843,20 +844,16 @@ def test_extract_tool_calls_v11_without_args_skipped(mistral_tool_parser):
     assert result.content is None
 
 
-def test_extract_tool_calls_malformed_name_before_marker_emits_empty_name(
-    mistral_tool_parser,
-):
-    model_output = 'bash[TOOL_CALLS]{"command": "cat file.py"}'
+@pytest.mark.parametrize(
+    "args", ['{"command": "cat file.py"}', "{not valid json at all"]
+)
+def test_extract_tool_calls_drops_blank_name(mistral_tool_parser, args):
     result = mistral_tool_parser.extract_tool_calls(
-        model_output, request=_DUMMY_REQUEST
+        f"bash[TOOL_CALLS]{args}", request=_DUMMY_REQUEST
     )
-    assert result.tools_called
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].function.name == ""
-    assert result.tool_calls[0].function.arguments == json.dumps(
-        {"command": "cat file.py"}
+    assert result == ExtractedToolCallInformation(
+        tools_called=False, tool_calls=[], content="bash"
     )
-    assert result.content == "bash"
 
 
 def test_extract_tool_calls_well_formed_name_unaffected(mistral_tool_parser):
@@ -871,28 +868,9 @@ def test_extract_tool_calls_well_formed_name_unaffected(mistral_tool_parser):
     assert result.content is None
 
 
-def test_extract_tool_calls_empty_name_unparsable_args_no_crash(
-    mistral_tool_parser,
-):
-    # Empty name AND args that never form valid JSON: still emitted (raw
-    # text as arguments) instead of raising.
-    model_output = "bash[TOOL_CALLS]{not valid json at all"
-    result = mistral_tool_parser.extract_tool_calls(
-        model_output, request=_DUMMY_REQUEST
-    )
-    assert result.tools_called
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].function.name == ""
-    assert result.tool_calls[0].function.arguments == "{not valid json at all"
-    assert result.content == "bash"
-
-
 def test_extract_tool_calls_streaming_malformed_name_before_marker(
     mistral_tool_parser,
 ):
-    # Streaming counterpart: once the args start the slot can never go back to
-    # naming, so the (empty) name is already final and streams immediately
-    # alongside the args.
     model_output = 'bash[TOOL_CALLS]{"command": "cat file.py"}'
     mid_delta = mistral_tool_parser.extract_tool_calls_streaming(
         previous_text="",
@@ -905,23 +883,13 @@ def test_extract_tool_calls_streaming_malformed_name_before_marker(
     )
     assert mid_delta is not None
     assert mid_delta.content == "bash"
-    assert len(mid_delta.tool_calls) == 1
-    assert mid_delta.tool_calls[0].function.name == ""
-    assert mid_delta.tool_calls[0].function.arguments == '{"command": "cat file.py"'
-
-    final_delta = mistral_tool_parser.finish_streaming()
-    assert final_delta is not None
-    assert len(final_delta.tool_calls) == 1
-    assert final_delta.tool_calls[0].function.name is None
-    assert final_delta.tool_calls[0].function.arguments == "}"
+    assert not mid_delta.tool_calls
+    assert mistral_tool_parser.finish_streaming() is None
 
 
 def test_extract_tool_calls_parallel_malformed_then_well_formed(
     mistral_tool_parser,
 ):
-    # A malformed empty-name call followed by a well-formed one must not
-    # regress into brace-splitting: nested braces in the second call's
-    # arguments must stay intact, and both calls must be correctly separated.
     model_output = (
         'bash[TOOL_CALLS]{"command": "ls"}'
         '[TOOL_CALLS]submit[ARGS]{"answer": {"nested": 1}}'
@@ -930,11 +898,9 @@ def test_extract_tool_calls_parallel_malformed_then_well_formed(
         model_output, request=_DUMMY_REQUEST
     )
     assert result.tools_called
-    assert len(result.tool_calls) == 2
-    assert result.tool_calls[0].function.name == ""
-    assert result.tool_calls[0].function.arguments == json.dumps({"command": "ls"})
-    assert result.tool_calls[1].function.name == "submit"
-    assert result.tool_calls[1].function.arguments == json.dumps(
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "submit"
+    assert result.tool_calls[0].function.arguments == json.dumps(
         {"answer": {"nested": 1}}
     )
     assert result.content == "bash"
@@ -2832,6 +2798,7 @@ def _stream_via_parse_delta(
             content += delta_message.content
         for tool_call in delta_message.tool_calls or []:
             if tool_call.index != tool_call_idx:
+                assert tool_call.index == len(names)
                 tool_call_idx = tool_call.index
                 names.append(None)
                 args.append("")
@@ -2845,6 +2812,16 @@ def _stream_via_parse_delta(
 
 
 _MALFORMED_MATRIX_CASES = [
+    pytest.param("[TOOL_CALLS]{}", [], [], None, id="empty_name"),
+    pytest.param(
+        'Ready[TOOL_CALLS]bash[ARGS]{"command": "ls"}'
+        '[TOOL_CALLS]   [ARGS]{"name": "bash"}'
+        '[TOOL_CALLS]submit[ARGS]{"answer": {}}',
+        ["bash", "submit"],
+        [json.dumps({"command": "ls"}), json.dumps({"answer": {}})],
+        "Ready",
+        id="blank_between_valid_calls",
+    ),
     pytest.param(
         # 2x2 corner: name present, `[ARGS]` token present.
         '[TOOL_CALLS]bash[ARGS]{"command": "ls -la"}',
@@ -2866,16 +2843,16 @@ _MALFORMED_MATRIX_CASES = [
         # content before the marker, then generation jumps straight to
         # args (no NAME slot, no [ARGS]).
         'bash[TOOL_CALLS]{"command": "cat file.py"}',
-        [""],
-        [json.dumps({"command": "cat file.py"})],
+        [],
+        [],
         "bash",
         id="malformed_single",
     ),
     pytest.param(
         # 2x2 corner: name skipped, `[ARGS]` token present.
         'bash[TOOL_CALLS][ARGS]{"command": "cat file.py"}',
-        [""],
-        [json.dumps({"command": "cat file.py"})],
+        [],
+        [],
         "bash",
         id="malformed_single_args_token",
     ),
@@ -2890,12 +2867,9 @@ _MALFORMED_MATRIX_CASES = [
         id="parallel_wellformed",
     ),
     pytest.param(
-        # parallel malformed x2: both calls skip the NAME slot entirely
-        # (marker immediately followed by `{`), each ending with an empty
-        # name and correctly separated (nested-brace) arguments.
         'bash[TOOL_CALLS]{"command": "ls"}[TOOL_CALLS]{"answer": {"nested": 1}}',
-        ["", ""],
-        [json.dumps({"command": "ls"}), json.dumps({"answer": {"nested": 1}})],
+        [],
+        [],
         "bash",
         id="parallel_malformed",
     ),
@@ -2904,8 +2878,8 @@ _MALFORMED_MATRIX_CASES = [
         # the NAME slot but enter TOOL_ARGS via `[ARGS]` instead of `{`.
         'bash[TOOL_CALLS][ARGS]{"command": "ls"}'
         '[TOOL_CALLS][ARGS]{"answer": {"nested": 1}}',
-        ["", ""],
-        [json.dumps({"command": "ls"}), json.dumps({"answer": {"nested": 1}})],
+        [],
+        [],
         "bash",
         id="parallel_malformed_args_token",
     ),
@@ -2916,8 +2890,8 @@ _MALFORMED_MATRIX_CASES = [
         # second call's nested-brace args must not bleed into each other.
         'bash[TOOL_CALLS]{"command": "ls"}'
         '[TOOL_CALLS]submit[ARGS]{"answer": {"nested": 1}}',
-        ["", "submit"],
-        [json.dumps({"command": "ls"}), json.dumps({"answer": {"nested": 1}})],
+        ["submit"],
+        [json.dumps({"answer": {"nested": 1}})],
         "bash",
         id="mixed_malformed_then_wellformed",
     ),
@@ -2926,8 +2900,8 @@ _MALFORMED_MATRIX_CASES = [
         # TOOL_ARGS via `[ARGS]` instead of `{`, second call well-formed.
         'bash[TOOL_CALLS][ARGS]{"command": "ls"}'
         '[TOOL_CALLS]submit[ARGS]{"answer": {"nested": 1}}',
-        ["", "submit"],
-        [json.dumps({"command": "ls"}), json.dumps({"answer": {"nested": 1}})],
+        ["submit"],
+        [json.dumps({"answer": {"nested": 1}})],
         "bash",
         id="mixed_malformed_args_token_then_wellformed",
     ),
@@ -2935,8 +2909,8 @@ _MALFORMED_MATRIX_CASES = [
         # mixed: well-formed first call, malformed second call (NAME slot
         # skipped entirely for the second call).
         '[TOOL_CALLS]bash[ARGS]{"command": "ls"}[TOOL_CALLS]{"answer": {"nested": 1}}',
-        ["bash", ""],
-        [json.dumps({"command": "ls"}), json.dumps({"answer": {"nested": 1}})],
+        ["bash"],
+        [json.dumps({"command": "ls"})],
         None,
         id="mixed_wellformed_then_malformed",
     ),
@@ -2959,7 +2933,7 @@ def test_malformed_tool_call_matrix_non_streaming(
 
     result = parser.extract_tool_calls_from_content(model_output, request)
 
-    assert result.tools_called
+    assert result.tools_called == bool(expected_names)
     assert [tc.function.name for tc in result.tool_calls] == expected_names
     assert [tc.function.arguments for tc in result.tool_calls] == expected_args
     assert result.content == expected_content
@@ -2988,6 +2962,49 @@ def test_malformed_tool_call_matrix_streaming(
     assert args == expected_args
 
 
+@pytest.mark.parametrize("validate_tool_names", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="spaces"),
+        "submit",
+        "unknown",
+    ],
+)
+def test_tool_name_validation(mistral_tokenizer, validate_tool_names, name):
+    config = replace(
+        mistral_config(reasoning_encoding="text"),
+        validate_tool_names=validate_tool_names,
+    )
+    parser = MistralParser(mistral_tokenizer, parser_engine_config=config)
+    request = _malformed_matrix_request()
+    chunks = [f"[TOOL_CALLS]{name}", "{", "}"]
+    accepted = name == "submit" or (name == "unknown" and not validate_tool_names)
+
+    result = parser.extract_tool_calls_from_content("".join(chunks), request)
+
+    parser.initialize_streaming()
+    calls = []
+    for i, chunk in enumerate(chunks):
+        delta = parser.parse_delta(
+            chunk,
+            encode_mistral_output(mistral_tokenizer, chunk),
+            request,
+            finished=i == len(chunks) - 1,
+        )
+        if delta is not None:
+            calls.extend(delta.tool_calls)
+
+    assert result.tools_called == accepted
+    assert [(tc.function.name, tc.function.arguments) for tc in result.tool_calls] == (
+        [(name, "{}")] if accepted else []
+    )
+    assert [(tc.index, tc.function.name, tc.function.arguments) for tc in calls] == (
+        [(0, name, "{"), (0, None, "}")] if accepted else []
+    )
+
+
 # Real payload captured from a production SWE-bench-agent.
 _REAL_LEAK_CONTENT = 'bash[TOOL_CALLS]{"command": "cd /testbed && git diff xarray/core/weighted.py"}ometracediff --git a/xarray/core/weighted.py b/xarray/core/weighted.py\\nindex 5f2d138e..9c38b0b7 100644\\n--- a/xarray/core/weighted.py\\n+++ b/xarray/core/weighted.py\\n@@ -1,4 +1,6 @@\\n from typing import TYPE_CHECKING, Hashable, Iterable, Optional, Union, overload\\n+\\n+import numpy as np\\n \\n from .computation import dot\\n from .options import _get_keep_attrs\\n@@ -105,6 +107,10 @@ class Weighted:\\n         )\\n \\n         self.obj = obj\\n-        self.weights = weights\\n+        # Ensure weights are numeric (float64) to avoid boolean arithmetic issues\\n+        # in dot products and weighted operations\\n+        if not np.issubdtype(weights.dtype, np.number):\\n+            weights = weights.astype(np.float64)\\n+        self.weights = weights\\n "}现在 hareview the changes we made:bash[ARGS]{"command": "cat /testbed/xarray/core/weighted.py | head -120 | tail -20"}'  # noqa: E501
 
@@ -2998,10 +3015,6 @@ def test_extract_tool_calls_real_captured_malformed_output(mistral_tokenizer):
 
     result = parser.extract_tool_calls_from_content(_REAL_LEAK_CONTENT, request)
 
-    assert result.tools_called
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].function.name == ""
-    assert result.tool_calls[0].function.arguments == json.dumps(
-        {"command": "cd /testbed && git diff xarray/core/weighted.py"}
-    )
+    assert not result.tools_called
+    assert result.tool_calls == []
     assert result.content == "bash"

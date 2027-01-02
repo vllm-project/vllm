@@ -147,7 +147,7 @@ def _pre_v11_function_calls(parsed: Any) -> list[FunctionCall]:
 
     Mirrors the streaming path: a bare object is a single call, entries that
     are not call objects are skipped, a missing or non-string name becomes
-    `""` (as in the v11+ path) and string arguments are kept as-is.
+    `""` and string arguments are kept as-is.
     """
     if isinstance(parsed, dict):
         parsed = [parsed]
@@ -346,6 +346,8 @@ class MistralParser(ParserEngine):
             raise RuntimeError(
                 "Mistral parser could not locate the tool call token in the tokenizer!"
             )
+
+        self._streamed_tool_indices: dict[int, int] = {}
 
         # Legacy tool-call streaming state.
         self.prev_tool_call_arr: list[dict[str, Any]] = []
@@ -920,10 +922,26 @@ class MistralParser(ParserEngine):
         return super().extract_reasoning(model_output, request)
 
     def _accept_tool_name(self, name: str) -> bool:
-        # Once `[ARGS]` or the opening `{` has moved the slot past its name,
-        # that name is final, empty included. Emitting the call with ""
-        # surfaces the malformed generation instead of dropping it.
+        if not name.strip():
+            logger.warning_once("Dropping a Mistral tool call with a blank name.")
+            return False
         return self._is_valid_tool_name(name)
+
+    def _reset(self, initial_state: ParserState | None = None) -> None:
+        super()._reset(initial_state)
+        self._streamed_tool_indices.clear()
+
+    def _events_to_delta(
+        self, events: list[SemanticEvent], finished: bool = False
+    ) -> DeltaMessage | None:
+        delta = super()._events_to_delta(events, finished)
+        if delta is not None and delta.tool_calls:
+            # With parallel_tool_calls=False the server keeps only index 0,
+            # even if the first valid call follows a rejected slot.
+            indices = self._streamed_tool_indices
+            for call in delta.tool_calls:
+                call.index = indices.setdefault(call.index, len(indices))
+        return delta
 
     def _try_extract_name(self, idx: int) -> str | None:
         # No JSON-embedded "name" key in this format; the slot name is final.

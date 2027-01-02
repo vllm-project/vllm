@@ -15,6 +15,9 @@ import pytest
 import pytest_asyncio
 
 from tests.entrypoints.e2e.scale_out.derender.utils import stream_chat_derender
+from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
+    _make_generate_response,
+)
 from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import (
     MODEL_NAME,
     _generate_logprobs,
@@ -328,6 +331,51 @@ async def parser_client(parser_server):
 @pytest.fixture(scope="module")
 def parser_tokenizer():
     return get_tokenizer(PARSER_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_mistral_blank_tool_name():
+    """Dropping a nameless call must preserve the original finish reason."""
+    model = "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+    args = [
+        "--host",
+        "127.0.0.1",
+        "--tokenizer-mode",
+        "mistral",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "mistral",
+    ]
+    tokenizer = get_tokenizer(model, tokenizer_mode="mistral")
+    ids = [tokenizer.get_vocab()["[TOOL_CALLS]"]]
+    for brace in "{}":
+        ids.extend(tokenizer.encode(brace, add_special_tokens=False))
+    chat = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": _PARSER_TOOLS,
+        "tool_choice": "auto",
+    }
+    prompt_ids = [tokenizer.bos_token_id]
+    with RemoteLaunchRenderServer(model, args) as server:
+        async with httpx.AsyncClient(base_url=server.url_for("")) as client:
+            response = await client.post(
+                "/v1/chat/completions/derender",
+                json={
+                    "model": model,
+                    "generate_response": _make_generate_response(ids),
+                    "prompt_token_ids": prompt_ids,
+                    "chat_request": chat,
+                },
+            )
+            response.raise_for_status()
+            batch = response.json()["choices"][0]
+            streamed = await stream_chat_derender(
+                client, ids, [1] * len(ids), chat, len(prompt_ids), prompt_ids
+            )
+    assert not batch["message"].get("tool_calls")
+    assert not streamed["tool_calls"]
+    assert batch["finish_reason"] == streamed["finish_reason"] == "stop"
 
 
 def _require_parser_markers(tokenizer, text: str, *markers: str) -> list[int]:
