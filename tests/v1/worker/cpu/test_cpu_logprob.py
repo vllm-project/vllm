@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config.model import LogprobsMode
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import HAS_TRITON
@@ -83,6 +84,26 @@ def test_cpu_prompt_logprobs_scores_prompt_targets() -> None:
     expected -= torch.logsumexp(logits.float(), dim=-1, keepdim=True)
     torch.testing.assert_close(logprobs, expected)
     assert token_ranks.tolist() == [2, 3]
+
+
+@pytest.mark.parametrize("logprobs_mode", ["raw_logits", "raw_logprobs"])
+def test_cpu_prompt_logprobs_out_of_vocab(logprobs_mode: LogprobsMode) -> None:
+    logits = torch.tensor([[4.0, 2.0, 1.0, 0.0], [0.0, 2.0, 1.0, 3.0]])
+    # The image placeholder is just outside the output vocabulary.
+    token_ids, scores, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids=torch.tensor([4, 2], dtype=torch.int32),
+        prompt_hidden_states=logits,
+        logits_fn=lambda hidden_states: hidden_states,
+        num_prompt_logprobs=2,
+        logprobs_mode=logprobs_mode,
+    )
+
+    assert token_ids.tolist() == [[4, 0, 1], [2, 3, 1]]
+    expected = torch.tensor([[float("-inf"), 4.0, 2.0], [1.0, 3.0, 2.0]])
+    if logprobs_mode == "raw_logprobs":
+        expected -= torch.logsumexp(logits, dim=-1, keepdim=True)
+    torch.testing.assert_close(scores, expected)
+    assert ranks.tolist() == [5, 3]
 
 
 def _input_batch(
