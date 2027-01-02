@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 import random
+import time
 
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
-from vllm.config import ModelConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
-from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _Cost3D, _RankRow
+from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.executor import Executor
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -20,12 +22,7 @@ T_DEC = 0.025
 RANKS = 8
 # Extra ms of a mixed step: fixed F, slowest-rank a * M, total b * S.
 TRUTH = (15.0, 12.0, 3.0)
-
-
-@pytest.fixture(autouse=True)
-def _moe_model(monkeypatch):
-    """The hold needs DP on a MoE model; the dense test model stands in."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
+ALONE_TRUTH = (20.0, 15.0, 0.0)
 
 
 def _row(
@@ -38,7 +35,8 @@ def _row(
     decodes: float = 0.0,
     queued: float = 0.0,
 ) -> _RankRow:
-    return _RankRow(done, period, done_tokens, work, x, decodes, queued)
+    # Without idle time a step takes as long as the period between rows.
+    return _RankRow(done, period, period, done_tokens, work, x, decodes, queued)
 
 
 def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> float:
@@ -79,6 +77,31 @@ def _policy(max_wait: float = T) -> PrefillHoldPolicy:
     return PrefillHoldPolicy(
         max_wait, ttft_weight=1.0, token_budget=8192, input_budget=8192
     )
+
+
+def _alone_policy() -> PrefillHoldPolicy:
+    """The policy of an engine that steps alone, with `t_dec` learned."""
+    hold = _policy()
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    return hold
+
+
+def _run_alone(
+    hold: PrefillHoldPolicy,
+    steps: int,
+    min_tokens: int = 256,
+    noise: float = 0.0,
+    truth: tuple[float, float, float] = ALONE_TRUTH,
+) -> None:
+    """Feed mixed steps of `min_tokens` to 8192 tokens on one rank (`M == S`)."""
+    rng = random.Random(0)
+    for _ in range(steps):
+        tokens = rng.randint(min_tokens, 8192)
+        extra = _extra_ms([tokens], truth) / 1e3 * rng.gauss(1.0, noise)
+        hold.update(
+            [_row(done=1, period=T_DEC + extra, done_tokens=tokens, decodes=16)]
+        )
 
 
 def _one_rank_queued(
@@ -147,6 +170,18 @@ def test_non_finite_row_fails_open(bad_val: float):
     assert hold.update(bad_rows) == "invalid"
     assert not hold.hold
     assert hold._t_dec == t_dec
+
+
+def test_fit_restarts_after_warmup_spikes():
+    """`_MAX_STALL_REJECTS` steps in a row, no fewer, that cost far less than a
+    fit begun on compile spikes predicts restart it."""
+    hold = _alone_policy()
+    truth = _extra_ms([4000], ALONE_TRUTH)
+    _run_alone(hold, 3, truth=(1000.0, 750.0, 0.0))
+    _run_alone(hold, dph._MAX_STALL_REJECTS - 1)
+    assert hold._cost.predict_ms(4.0, 4.0) > 2.0 * truth
+    _run_alone(hold, 20)
+    assert hold._cost.predict_ms(4.0, 4.0) == pytest.approx(truth, rel=0.1)
 
 
 def test_steady_state_collinearity_and_elastic_ep_reset():
@@ -226,9 +261,9 @@ def test_max_wait_bounds_each_hold():
     assert hold.update(_one_rank_queued(period=5.0)) == "wait"
 
 
-def test_async_released_step_is_not_time_held():
-    """With async scheduling a released prefill step runs after the next hold
-    has started: its period is neither time held nor rent."""
+def test_async_released_step_counts_as_one_decode_step():
+    """With async scheduling a released prefill step finishes after the next
+    hold has started: a long one must not use up the hold."""
     hold = _policy(1.0)
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
@@ -238,11 +273,9 @@ def test_async_released_step_is_not_time_held():
     ]
     assert hold.update(mixed) == "wait"
     assert hold.update(mixed) == "wait"
-    assert hold._rent == 0.0
-    # Decode-only time under the hold counts.
+    # Only the two `T_DEC` counted for them take the decode steps past 1 s.
     assert hold.update(_one_rank_queued(period=0.6)) == "wait"
-    assert hold._rent > 0.0
-    assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
+    assert hold.update(_one_rank_queued(period=0.36)) == "deadline"
 
 
 def test_idle_n_avail_and_no_local_decode_boundaries():
@@ -293,12 +326,12 @@ def _finish_step(scheduler, output, finished_recving: set[str] | None = None) ->
     )
 
 
-def _hold_scheduler(max_wait: float = T, **kwargs):
+def _hold_scheduler(max_wait: float = T, data_parallel_size: int = 2, **kwargs):
     """A scheduler with the hold enabled, and its hold."""
     scheduler = create_scheduler(
         enable_prefill_hold=True,
         prefill_hold_max_wait=max_wait,
-        data_parallel_size=2,
+        data_parallel_size=data_parallel_size,
         **kwargs,
     )
     hold = scheduler.prefill_hold
@@ -306,12 +339,99 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
     return scheduler, hold
 
 
-@pytest.mark.parametrize(("dp_size", "is_moe"), [(1, True), (2, False)])
-def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
-    """Only the DP engine core of a MoE model feeds the hold."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
-    with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
+def test_scheduler_updates_the_hold_without_dp():
+    """Without DP the scheduler updates the hold from its own row before each
+    step and applies the decision in that step."""
+    scheduler, hold = _hold_scheduler(data_parallel_size=1)
+    hold.policy = _alone_policy()
+    _run_alone(hold.policy, 20)
+
+    dec, new = create_requests(num_requests=2, num_tokens=8, req_ids=["d", "n"])
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.add_request(new)
+    # A negligible TTFT weight holds the new prefill behind the decode.
+    hold.policy.ttft_weight = 1e-9
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"d"} and hold.hold
+    _finish_step(scheduler, output)
+    hold.policy.ttft_weight = 1e4
+    output = scheduler.schedule()
+    assert "n" in output.num_scheduled_tokens and not hold.hold
+
+
+def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch):
+    """The time an engine idles after a request stops on EOS, with an async step
+    still in flight, is in neither the last step's duration nor the next one's."""
+    scheduler, hold = _hold_scheduler(data_parallel_size=1, async_scheduling=True)
+    first, second = create_requests(
+        num_requests=2, num_tokens=8, stop_token_ids=[7], req_ids=["a", "b"]
+    )
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def finish(output, req_id: str, token: int, at: float) -> None:
+        now[0] = at
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=[req_id], sampled_token_ids=[[token]])
+        )
+
+    scheduler.add_request(first)
+    prefill, decode = scheduler.schedule(), scheduler.schedule()
+    finish(prefill, "a", 0, at=0.05)
+    in_flight = scheduler.schedule()
+    finish(decode, "a", 7, at=0.07)
+    finish(in_flight, "a", 0, at=0.09)
+    assert not scheduler.has_unfinished_requests()
+
+    now[0] = 100.0
+    scheduler.add_request(second)
+    prefill = scheduler.schedule()
+    assert hold.policy._t_dec == pytest.approx(0.02)
+    finish(prefill, "b", 0, at=100.05)
+    scheduler.schedule()
+    assert hold.policy._cost.f == pytest.approx(30.0)  # 50 ms less t_dec
+
+
+def test_zero_2d_fit_learns_a_cost_from_collinear_batches():
+    """A fit clipped to zero has no ratio to keep, but still learns that
+    identical batches start to cost time."""
+    cost = _Cost3D()
+    for m_ktok in (1.0, 2.0, 3.0, 4.0):
+        cost.update(m_ktok, m_ktok, 0.0)
+    for extra_ms in (0.0, 30.0):
+        for _ in range(2000):
+            cost.update(8.0, 8.0, extra_ms)
+    assert cost.predict_ms(8.0, 8.0) == pytest.approx(30.0, rel=0.1)
+
+
+def test_single_rank_full_batches_keep_2d_fit():
+    """Sustained full batches, whose sizes differ by a few decode tokens, keep
+    the `F + a * M` learned from varied ones."""
+    hold = _alone_policy()
+    _run_alone(hold, 100, noise=0.01)
+    _run_alone(hold, 2500, min_tokens=8128, noise=0.015)
+    assert (hold._cost.f, hold._cost.a) == pytest.approx(ALONE_TRUTH[:2], rel=0.15)
+
+
+def test_single_rank_full_batches_from_start_still_fit():
+    """With no fit from varied batches to keep, full ones still refit `F` and
+    `a`, here after slower first steps."""
+    hold = _alone_policy()
+    _run_alone(hold, 20, min_tokens=8128, truth=(200.0, 0.0, 0.0))
+    _run_alone(hold, 1500, min_tokens=8128)
+    assert (hold._cost.f, hold._cost.a) == pytest.approx(ALONE_TRUTH[:2], rel=0.1)
+
+
+@pytest.mark.timeout(120, method="thread")
+def test_rejects_dp_in_an_in_process_engine():
+    """Nothing syncs the hold across in-process DP ranks. Without the check, init
+    blocks in C++ on the other rank, which only a thread timeout interrupts."""
+    vllm_config = create_scheduler(
+        enable_prefill_hold=True, data_parallel_size=2
+    ).vllm_config
+    with pytest.raises(ValueError, match="VLLM_ENABLE_V1_MULTIPROCESSING=1"):
+        LLMEngine(vllm_config, executor_class=Executor, log_stats=False)
 
 
 def test_rejects_pipeline_parallelism():
