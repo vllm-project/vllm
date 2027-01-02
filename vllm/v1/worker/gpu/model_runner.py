@@ -35,6 +35,7 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
@@ -50,6 +51,7 @@ from vllm.distributed.parallel_state import (
     check_parallel_groups_used,
     get_dcp_group,
     get_pp_group,
+    graph_capture,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -223,6 +225,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    _execution_memory_prepared: bool = False
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -1180,7 +1184,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
+    def prepare_execution_memory(self) -> None:
+        """Let the model state allocate its long-lived working memory, once,
+        before the profiling forward pass and before any KV cache exists."""
+        if self._execution_memory_prepared:
+            return
+        self._execution_memory_prepared = True
+        self.model_state.prepare_execution_memory()
+
+    @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        self.prepare_execution_memory()
         attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
@@ -1249,6 +1263,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.cudagraph_manager is not None:
             self.cudagraph_manager.release_graphs()
         self.model_state.release_inner_cudagraphs()
+        # A runner with its own capture is asked first: the model state of one
+        # that captures nothing has no graphs to release.
+        if (
+            self.needs_cudagraph_capture()
+            and self.model_state_needs_cudagraph_capture()
+        ):
+            self.model_state.clear_cudagraphs()
         if self.model_state.supports_mm_inputs:
             self.model_state.encoder_runner.clear()
         # Live outputs can keep the old pool allocated but unusable for capture.
@@ -1257,12 +1278,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
         return (
-            self.model_state.supports_mm_inputs
-            and self.model_state.encoder_runner.has_cudagraph()
-        ) or (
-            self.cudagraph_manager is not None
-            and self.cudagraph_manager.needs_capture()
+            (
+                self.model_state.supports_mm_inputs
+                and self.model_state.encoder_runner.has_cudagraph()
+            )
+            or (
+                self.cudagraph_manager is not None
+                and self.cudagraph_manager.needs_capture()
+            )
+            or self.model_state_needs_cudagraph_capture()
         )
+
+    def model_state_needs_cudagraph_capture(self) -> bool:
+        """Whether capture_model() captures the model state's own CUDA graphs,
+        whatever `cudagraph_mode` is. The model state is not asked in eager
+        mode."""
+        return (
+            not self.model_config.enforce_eager
+            and self.model_state.needs_cudagraph_capture()
+        )
+
+    def _capture_model_state_cudagraphs(self, profile_only: bool) -> None:
+        with (
+            graph_capture(self.device) as context,
+            capture_pool(
+                current_platform.get_global_graph_pool(), self.vllm_config
+            ) as pool,
+        ):
+            self.model_state.capture_cudagraphs(
+                graph_pool=pool, stream=context.stream, profile_only=profile_only
+            )
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -1272,7 +1317,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.model_state.encoder_runner.has_cudagraph()
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
-        if not capture_encoder and not capture_decoder:
+        capture_model_state = self.model_state_needs_cudagraph_capture()
+        if not capture_encoder and not capture_decoder and not capture_model_state:
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
                 "encoder capture, ensure `cudagraph_mm_encoder` is enabled; "
@@ -1331,6 +1377,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
+
+                if capture_model_state:
+                    self._capture_model_state_cudagraphs(profile_only)
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
@@ -2753,6 +2802,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()
+        try:
+            if hasattr(self, "model_state"):
+                self.model_state.shutdown()
+        except Exception:
+            logger.exception("The model state's shutdown hook failed")
+        finally:
+            # Also when the hook is interrupted.
+            self._release_gpu_tensors()
+
+    def _release_gpu_tensors(self) -> None:
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018

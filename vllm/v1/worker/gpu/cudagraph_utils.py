@@ -1110,8 +1110,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
 
     FULL graphs bake in KV cache pointers, so only the largest few are
     captured (into a throwaway pool) and their total cost is extrapolated.
-    PIECEWISE, encoder and speculator graphs are measured in full. All
-    profiling captures are discarded afterwards: replaying graphs recorded
+    PIECEWISE, encoder, speculator and model-state graphs are measured in
+    full. All profiling captures are discarded afterwards: replaying graphs recorded
     against the throwaway profiling state is unsafe (e.g. inductor graph
     partition reclaims the storages of earlier cudagraph recordings once the
     real capture records new ones, leading to use-after-free crashes).
@@ -1151,11 +1151,11 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             with capture_outside_cumem_pool():
                 measured = int(runner.capture_model(profile_only=True))
 
-            # The measured delta covers PIECEWISE, encoder and speculator graphs
-            # plus the sampled FULL graphs; swap the sampled FULL cost for the
-            # extrapolated total. FULL and PIECEWISE share one pool here just as
-            # they share the global pool at runtime, so the overlap is not
-            # double-counted.
+            # The measured delta covers PIECEWISE, encoder, speculator and
+            # model-state graphs plus the sampled FULL graphs; swap the sampled
+            # FULL cost for the extrapolated total. FULL and PIECEWISE share one
+            # pool here just as they share the global pool at runtime, so the
+            # overlap is not double-counted.
             num_full_graphs = 0
             if manager.plan is not None:
                 num_full_graphs = len(
