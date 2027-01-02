@@ -13,6 +13,9 @@ import torch
 
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.ops.ultraquant.format import (
+    FP4_LEVELS_SORTED,
+    MIDPOINTS_SORTED,
+    get_constant_c,
     k_codes_offset,
     k_scales_offset,
     n_groups,
@@ -20,10 +23,13 @@ from vllm.v1.attention.ops.ultraquant.format import (
     v_codes_offset,
     v_scales_offset,
 )
-from vllm.v1.attention.ops.ultraquant.reference import ultraquant_encode
+from vllm.v1.attention.ops.ultraquant.reference import (
+    ultraquant_dequant,
+    ultraquant_encode,
+)
 from vllm.v1.attention.ops.ultraquant.triton_store import ultraquant_store
 
-pytestmark = pytest.mark.skipif(
+requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA/HIP device"
 )
 
@@ -86,6 +92,86 @@ def _read_codes_and_scales(
     return k_codes, k_scale_bytes, v_codes, v_scale_bytes
 
 
+@pytest.mark.parametrize("heavy_tail", [False, True])
+def test_dual_exponent_minimizes_group_error(heavy_tail):
+    """Use an independent nearest-level search on both candidate grids."""
+    rng = torch.Generator().manual_seed(67176)
+    x = torch.randn(4096, 32, generator=rng)
+    if heavy_tail:
+        x /= torch.randn(4, *x.shape, generator=rng).square().mean(0).sqrt()
+    # OCP and its next exponent miss the optimum for the first group.
+    x[0] = 0.25
+    x[0, 0] = 4
+    x[1] = 3.5  # equal errors, prefer the larger scale
+    x[2] = 0
+    x[3] = 7
+    x[4] = 0.25
+    x[4, 0] = 143 / 32  # the maximum exactly offsets the 31 smaller values
+
+    def encode(c=None):
+        enc = ultraquant_encode(x, rotate=False, constant_c=c)
+        err = (ultraquant_dequant(enc, 32).double() - x).square().sum(-1)
+        return enc.scales_fp32.squeeze(-1), err
+
+    scale, error = encode()
+    fixed_scale, fixed_error = encode(get_constant_c())
+    assert torch.equal(fixed_scale, (x.abs().amax(-1) * 0.156).log2().round().exp2())
+    assert (error <= fixed_error).all()
+    assert error.sum() < 0.75 * fixed_error.sum()
+
+    levels = torch.tensor(FP4_LEVELS_SORTED, dtype=torch.float64)
+    coarse = (x.double().abs().amax(-1) / 7).log2().floor().exp2() * 2
+
+    def sse(s):
+        distances = x.double().unsqueeze(-1) - s[:, None, None] * levels
+        return distances.square().amin(-1).sum(-1)
+
+    fine_error, coarse_error = sse(coarse / 2), sse(coarse)
+    expected = torch.where(fine_error < coarse_error, coarse / 2, coarse)
+    assert torch.equal(scale, expected)
+    assert torch.equal(error, torch.minimum(fine_error, coarse_error))
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("constant_c", [None, 0.156, 1.0])
+def test_store_scale_boundaries(dtype, head_dim, constant_c):
+    info = torch.finfo(dtype)
+    set_random_seed(67176)
+    x = torch.randn(8, 1, head_dim, dtype=dtype, device="cuda")
+    x[:6].zero_()
+    x[1, 0, ::32] = info.max
+    x[2] = info.tiny
+    x[3] = 0.25
+    x[3, :, ::32] = 4
+    x[4] = -3.5
+    x[5, 0, ::32] = 7
+    # At scale 1, both signs must break exact midpoint ties downward.
+    x[6] = 0
+    x[6, 0, :14] = torch.tensor(MIDPOINTS_SORTED, dtype=dtype, device=x.device)
+    slots = torch.arange(len(x), device=x.device)
+    cache = _make_cache(1, 32, 1, head_dim, x.device)
+    key = x.clone()
+    key[1, 0, 32:] = 0
+    ultraquant_store(key, x, cache, slots, constant_c=constant_c)
+    k = ultraquant_encode(key, constant_c=constant_c)
+    v = ultraquant_encode(x, rotate=False, constant_c=constant_c)
+    expected = torch.cat(
+        [k.codes_packed, k.scale_bytes, v.codes_packed, v.scale_bytes], dim=-1
+    )
+    assert torch.equal(cache[0, : len(x)], expected)
+    assert not expected[0].any()
+    zero_groups = (x.unflatten(-1, (-1, 32)) == 0).all(-1)
+    assert torch.equal(v.scale_bytes == 0, zero_groups)
+    assert (v.scale_bytes < 255).all()
+    if dtype == torch.bfloat16:
+        assert (v.scale_bytes[2] == 1).all()
+        if constant_c == 1.0:
+            assert (v.scale_bytes[1] == 254).all()
+
+
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("num_kv_heads", [1, 4])
