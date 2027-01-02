@@ -957,7 +957,9 @@ def init_mxfp8_linear_kernel(
 
     platform = current_platform._enum
     possible: list[type[Mxfp8LinearKernel]]
-    if bmm_batch_size is not None:
+    if bmm_batch_size is not None and current_platform.is_xpu():
+        possible = [XPUMxFp8LinearKernel]
+    elif bmm_batch_size is not None:
         possible = (
             [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
             if current_platform.is_cuda()
