@@ -532,6 +532,74 @@ def test_logits_cache_narrower_than_logits_is_rejected():
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("use_fp64", [False, True], ids=["fp32", "fp64"])
+@pytest.mark.parametrize("sharded_cache", [False, True])
+@pytest.mark.parametrize("per_token_col", [False, True])
+def test_reduced_vocab_matches_dense_sampling_and_cache(
+    dtype: torch.dtype, use_fp64: bool, sharded_cache: bool, per_token_col: bool
+):
+    """Mapping preserves target-keyed noise, ties, and verifier-cache contents."""
+    torch.manual_seed(42)
+    num_tokens, draft_vocab, target_vocab = 8, 1031, 4099
+    # Unordered, excludes target id zero, and crosses sampler block boundaries.
+    mapping = torch.randperm(target_vocab - 1, device=DEVICE)[:draft_vocab] + 1
+    logits = torch.randn(num_tokens, draft_vocab + 1, device=DEVICE, dtype=dtype)[:, 1:]
+    logits[0].zero_()
+    logits[1].fill_(float("-inf"))
+    logits[2, 0] = logits[2, -1] = float("nan")
+    logits[3].zero_()
+    logits[4, 0] = logits[4, -1] = float("inf")
+    idx_mapping = torch.tensor([7, 2, -1, 5, 0, 4, 6, 1], device=DEVICE)
+    temperature = torch.tensor([0.7, 1.0, 0.0, 1.5, 0.5, 0.0, 2.0, 0.0], device=DEVICE)
+    seeds = torch.arange(8, device=DEVICE, dtype=torch.int64) + 2026
+    positions = torch.arange(num_tokens, device=DEVICE, dtype=torch.int64) + 17
+    row_mapping = None
+    num_rows = 8
+    if sharded_cache:
+        row_mapping = torch.tensor([2, -1, 0, 3, -1, 1, -1, 4], device=DEVICE)
+        num_rows = 5
+    cache = torch.full(
+        (num_rows, 3, target_vocab), float("-inf"), device=DEVICE, dtype=dtype
+    )
+    dense_cache = cache.clone()
+    dense_logits = torch.full(
+        (num_tokens, target_vocab), float("-inf"), device=DEVICE, dtype=dtype
+    )
+    dense_logits.index_copy_(1, mapping, logits)
+    cols = torch.tensor(1, dtype=torch.int32, device=DEVICE)
+    if per_token_col:
+        cols = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE) % 3
+    kwargs = dict(
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache_col=cols,
+        logits_cache_row_mapping=row_mapping,
+        use_fp64=use_fp64,
+    )
+    expected = gumbel_sample(
+        dense_logits,
+        idx_mapping,
+        temperature,
+        seeds,
+        positions,
+        logits_cache=dense_cache,
+        **kwargs,
+    )
+    sampled = gumbel_sample(
+        logits,
+        idx_mapping,
+        temperature,
+        seeds,
+        positions,
+        logits_cache=cache,
+        vocab_mapping=mapping,
+        **kwargs,
+    )
+    assert torch.equal(sampled, expected)
+    assert torch.equal(_float_bits(cache), _float_bits(dense_cache))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("vocab", [1000, 4096, 4097, 129280])
 def test_greedy_argmax_matches_torch(dtype, vocab):
     """Random rows, cross-block ties, NaN/inf, masked tails and strided rows."""

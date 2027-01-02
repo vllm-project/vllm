@@ -179,6 +179,7 @@ def gumbel_noised_argmax(
     IS_DRAFTING: tl.constexpr,
     USE_FP64: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr = True,
+    RETURN_KEY: tl.constexpr = False,
 ):
     """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.
 
@@ -209,7 +210,14 @@ def gumbel_noised_argmax(
             gumbel_noise = -tl.log(-_log1p_neg_stable(u))
         logits = tl.where(mask, logits + gumbel_noise, float("-inf"))
 
-    return tl.max(logits, axis=0, return_indices=True)
+    if RETURN_KEY:
+        value = tl.max(logits, axis=0)
+        # Match dense-vocabulary ties and NaNs even for an unordered mapping.
+        winners = (logits == value) | ((logits != logits) & (value != value))
+        key = tl.min(tl.where(mask & winners, keys, 0x7FFFFFFFFFFFFFFF), axis=0)
+        return value, tl.where(value == float("-inf"), 0, key)
+    else:
+        return tl.max(logits, axis=0, return_indices=True)
 
 
 @triton.jit
@@ -235,12 +243,16 @@ def gumbel_block_argmax(
     APPLY_TEMPERATURE: tl.constexpr,
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr = False,
+    vocab_mapping_ptr=None,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
     temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
         tl.float32
     )
+    keys = block
+    if vocab_mapping_ptr is not None:
+        keys = tl.load(vocab_mapping_ptr + block, mask=mask, other=0).to(tl.int64)
     if logits_cache_ptr is not None:
         # Store the logits *before* temperature. Dividing first would produce a
         # value that is generally not representable in the cache's dtype, forcing
@@ -264,7 +276,7 @@ def gumbel_block_argmax(
             logits_cache_ptr
             + row * logits_cache_stride_0
             + col * logits_cache_stride_1
-            + block,
+            + keys,
             cached_logits,
             mask=mask & (row >= 0),
         )
@@ -275,7 +287,7 @@ def gumbel_block_argmax(
         seed = spec_step_seed(seed, col)
     return gumbel_noised_argmax(
         logits,
-        block,
+        keys,
         mask,
         seed,
         pos,
@@ -283,6 +295,7 @@ def gumbel_block_argmax(
         IS_DRAFTING=IS_DRAFTING,
         USE_FP64=USE_FP64,
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+        RETURN_KEY=vocab_mapping_ptr is not None,
     )
 
 
@@ -309,6 +322,7 @@ def _gumbel_sample_kernel(
     seeds_ptr,
     pos_ptr,
     temp_ptr,
+    vocab_mapping_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
@@ -353,8 +367,9 @@ def _gumbel_sample_kernel(
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         USE_FP64=USE_FP64,
         PER_TOKEN_COL=PER_TOKEN_COL,
+        vocab_mapping_ptr=vocab_mapping_ptr,
     )
-    token_id = block_idx * BLOCK_SIZE + idx
+    token_id = idx if vocab_mapping_ptr is not None else block_idx * BLOCK_SIZE + idx
     tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
     tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, value)
 
@@ -368,6 +383,7 @@ def _gumbel_combine_kernel(
     sampled_ptr,
     num_blocks,
     PADDED_NUM_BLOCKS: tl.constexpr,
+    MAPPED_VOCAB: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.arange(0, PADDED_NUM_BLOCKS)
@@ -379,14 +395,26 @@ def _gumbel_combine_kernel(
     )
     # Match torch.argmax: the first NaN wins, otherwise the first maximum.
     nan_block = tl.min(tl.where(values != values, block, PADDED_NUM_BLOCKS), axis=0)
-    if nan_block < PADDED_NUM_BLOCKS:
-        winner = nan_block
-    else:
-        maximum = tl.max(values, axis=0)
-        winner = tl.min(
-            tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
+    if MAPPED_VOCAB:
+        ids = tl.load(
+            local_argmax_ptr + row * local_argmax_stride + block,
+            mask=mask,
+            other=0x7FFFFFFFFFFFFFFF,
         )
-    sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
+        maximum = tl.max(values, axis=0)
+        winners = (
+            values != values if nan_block < PADDED_NUM_BLOCKS else values == maximum
+        )
+        sampled = tl.min(tl.where(mask & winners, ids, 0x7FFFFFFFFFFFFFFF), axis=0)
+    else:
+        if nan_block < PADDED_NUM_BLOCKS:
+            winner = nan_block
+        else:
+            maximum = tl.max(values, axis=0)
+            winner = tl.min(
+                tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
+            )
+        sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
     tl.store(sampled_ptr + row, sampled)
 
 
@@ -404,13 +432,26 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    *,
+    vocab_mapping: torch.Tensor | None = None,  # [vocab_size], target token ids
 ) -> torch.Tensor:
+    """Sample logits, optionally mapping their columns to target token ids.
+
+    With `vocab_mapping`, noise keys, returned ids, and cache columns use target
+    ids. The mapping must contain unique, valid target ids. Cache columns outside
+    the mapping must be initialized to `-inf` by the caller and are left intact.
+    """
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
+    if vocab_mapping is not None:
+        assert vocab_mapping.shape == (vocab_size,)
+        assert vocab_mapping.device == logits.device
+        assert vocab_mapping.dtype == torch.int64
+        vocab_mapping = vocab_mapping.contiguous()
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
     if logits_cache is not None:
@@ -468,6 +509,7 @@ def gumbel_sample(
         seed,
         pos,
         temperature,
+        vocab_mapping,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
@@ -485,5 +527,6 @@ def gumbel_sample(
         sampled,
         num_blocks,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        MAPPED_VOCAB=vocab_mapping is not None,
     )
     return sampled

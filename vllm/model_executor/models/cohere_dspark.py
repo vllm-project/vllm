@@ -318,4 +318,5 @@ class CohereDSparkModel(DFlashQwen3ForCausalLM):
 class CohereDSparkSpeculator(DSparkSpeculator):
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # Match the FP32 draft head and Markov correction.
-        return _DRAFT_LOGITS_DTYPE, 0.0
+        _, fill = super().draft_logits_spec(vllm_config)
+        return _DRAFT_LOGITS_DTYPE, fill
