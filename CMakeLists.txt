@@ -597,6 +597,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/ihc_boundary_kernels.cu"
   )
 
+  # DeepSeek-V4/V4.1 SM12x fused inverse-RoPE + MXFP8 grouped wo_a decode kernel.
+  optional_cuda_sources(dsv41_wo_a_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS "csrc/dsv41_wo_a_sm120_kernels.cu"
+    DEFINES VLLM_ENABLE_DSV41_WO_A_SM120=1
+  )
+
   #
   # CUTLASS scaled_mm kernels: c3x (CUTLASS 3.x) for Hopper and Blackwell, c2x
   # (CUTLASS 2.x) for older archs (8.9 for FP8).
