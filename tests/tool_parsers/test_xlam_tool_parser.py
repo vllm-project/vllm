@@ -562,3 +562,125 @@ def test_extract_tool_calls_non_ascii(xlam_tool_parser, xlam_tokenizer, streamin
 
     assert "北京" in args
     assert "\\u" not in args
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"query": "a}b", "limit": 5},
+        {"path": "C:\\dir\\", "brace": "}"},
+        {"expr": 'foo "a}b" \\ {bar}', "nested": {"deep": {"items": [1, 2]}}},
+    ],
+)
+def test_extract_tool_calls_streaming_braces_in_strings_and_deep_nesting(
+    xlam_tool_parser, xlam_tokenizer, arguments
+):
+    """Streaming must not truncate arguments on '}' inside strings or deep nesting."""
+    model_output = json.dumps([{"name": "lookup", "arguments": arguments}])
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    arg_chunks: list[str] = []
+    for delta in stream_delta_message_generator(
+        xlam_tool_parser, xlam_tokenizer, model_output, request
+    ):
+        if not delta.tool_calls:
+            continue
+        args_delta = get_function_delta(delta.tool_calls[0]).arguments
+        if args_delta:
+            arg_chunks.append(args_delta)
+
+    assert arg_chunks
+    assert json.loads("".join(arg_chunks)) == arguments
+
+
+def test_extract_tool_calls_streaming_parallel_braces_in_strings(
+    xlam_tool_parser, xlam_tokenizer
+):
+    """Parallel tool calls with '}' inside strings must stream valid JSON each."""
+    expected = [
+        {"name": "lookup", "arguments": {"query": "x}y", "n": 1}},
+        {"name": "search", "arguments": {"filter": {"a": {"b": "z}w"}}}},
+    ]
+    model_output = json.dumps(expected)
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    by_index: dict[int, list[str]] = {0: [], 1: []}
+    for delta in stream_delta_message_generator(
+        xlam_tool_parser, xlam_tokenizer, model_output, request
+    ):
+        if not delta.tool_calls:
+            continue
+        tc = delta.tool_calls[0]
+        args_delta = get_function_delta(tc).arguments
+        if args_delta:
+            by_index[tc.index].append(args_delta)
+
+    assert json.loads("".join(by_index[0])) == expected[0]["arguments"]
+    assert json.loads("".join(by_index[1])) == expected[1]["arguments"]
+
+
+def test_extract_tool_arguments_list_edge_cases():
+    """Unit tests for string-aware JSON argument extraction."""
+    # Incomplete JSON object returns empty list
+    assert (
+        xLAMToolParser._extract_tool_arguments_list(
+            '[{"name": "lookup", "arguments": {"query": "a}b"'
+        )
+        == []
+    )
+    # Fake header inside a string literal must not produce a second entry
+    payload = json.dumps(
+        [
+            {
+                "name": "t1",
+                "arguments": {"raw": '{"name": "fake", "arguments": {"x": 1}}'},
+            }
+        ]
+    )
+    extracted = xLAMToolParser._extract_tool_arguments_list(payload)
+    assert len(extracted) == 1
+    assert json.loads(extracted[0]) == {
+        "raw": '{"name": "fake", "arguments": {"x": 1}}'
+    }
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        lambda s: s,
+        lambda s: f"<tool_call>{s}</tool_call>",
+        lambda s: f"```json\n{s}\n```",
+    ],
+)
+def test_extract_tool_calls_streaming_wrappers_and_non_ascii_braces(
+    xlam_tool_parser, xlam_tokenizer, wrapper
+):
+    """Streaming with wrappers, non-ASCII text, and braces matches non-streaming."""
+    expected = [
+        {"name": "weather", "arguments": {"city": "北京}区", "unit": "C"}},
+        {"name": "weather", "arguments": {"city": "上海{市}", "unit": "C"}},
+    ]
+    model_output = wrapper(json.dumps(expected, ensure_ascii=False))
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+
+    by_index: dict[int, list[str]] = {0: [], 1: []}
+    for delta in stream_delta_message_generator(
+        xlam_tool_parser, xlam_tokenizer, model_output, request
+    ):
+        if not delta.tool_calls:
+            continue
+        tc = delta.tool_calls[0]
+        args_delta = get_function_delta(tc).arguments
+        if args_delta:
+            by_index[tc.index].append(args_delta)
+
+    non_streaming = xLAMToolParser(xlam_tokenizer).extract_tool_calls(
+        model_output, request
+    )
+    assert len(non_streaming.tool_calls) == 2
+    for idx, item in enumerate(expected):
+        streamed_obj = json.loads("".join(by_index[idx]))
+        assert streamed_obj == item["arguments"]
+        assert streamed_obj == json.loads(
+            non_streaming.tool_calls[idx].function.arguments
+        )

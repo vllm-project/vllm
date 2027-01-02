@@ -31,6 +31,53 @@ logger = init_logger(__name__)
 
 
 class xLAMToolParser(ToolParser):
+    _TOOL_ARGS_HEADER_RE = re.compile(
+        r'"name"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"arguments"\s*:\s*(?=\{)'
+    )
+
+    @staticmethod
+    def _extract_balanced_json_object(
+        text: str, start_idx: int
+    ) -> tuple[str, int] | None:
+        """Scan a complete JSON object starting at ``start_idx``, respecting strings."""
+        if start_idx >= len(text) or text[start_idx] != "{":
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        for idx in range(start_idx, len(text)):
+            ch = text[idx]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start_idx : idx + 1], idx + 1
+        return None
+
+    @classmethod
+    def _extract_tool_arguments_list(cls, search_text: str) -> list[str]:
+        """Extract complete ``arguments`` JSON objects in order without regex brace-depth limits."""
+        results: list[str] = []
+        pos = 0
+        while match := cls._TOOL_ARGS_HEADER_RE.search(search_text, pos):
+            extracted = cls._extract_balanced_json_object(search_text, match.end())
+            if extracted is None:
+                break
+            args_text, pos = extracted
+            results.append(args_text)
+        return results
+
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
 
@@ -450,12 +497,11 @@ class xLAMToolParser(ToolParser):
 
                                 return delta
 
-                # Extract arguments for current tool using regex for non-empty arguments
-                args_pattern = r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
-                args_matches = list(re.finditer(args_pattern, search_text))
+                # Extract arguments for current tool using a string-aware JSON scanner
+                args_list = self._extract_tool_arguments_list(search_text)
 
-                if current_idx < len(args_matches):
-                    args_text = args_matches[current_idx].group(1)
+                if current_idx < len(args_list):
+                    args_text = args_list[current_idx]
 
                     # Handle transition between tools
                     is_last_tool = current_idx == tool_count - 1
