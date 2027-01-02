@@ -95,6 +95,22 @@ def test_fused_topk_empty_input_rejects_unsupported_scoring():
     not current_platform.is_cuda_alike(),
     reason="This test is skipped on non-CUDA platform.",
 )
+@pytest.mark.parametrize(
+    "op", [ops.topk_softmax, ops.topk_sigmoid, ops.topk_hash_softplus_sqrt]
+)
+def test_topk_op_rejects_zero_experts(op):
+    """num_experts == 0 must raise instead of dividing by zero on the host."""
+    gating_output = torch.empty((8, 0), device="cuda")
+    topk_weights = torch.empty((8, 4), device="cuda")
+    topk_ids = torch.empty((8, 4), dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="num_experts must be positive"):
+        op(topk_weights, topk_ids, topk_ids.clone(), gating_output)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
 @pytest.mark.parametrize("num_tokens", [1, 33, 56])
 @pytest.mark.parametrize("hidden_size", [1024, 2048])
 # 6 and 109 run a larger fused kernel with the extra experts masked (e.g. an

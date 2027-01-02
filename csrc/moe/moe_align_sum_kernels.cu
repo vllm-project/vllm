@@ -796,6 +796,7 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
                   "moe_sum expects a contiguous output");
 
   const int hidden_size = input.size(-1);
+  STD_TORCH_CHECK(hidden_size > 0, "moe_sum: hidden_size must be positive");
   const int64_t num_tokens = output.numel() / hidden_size;
   const int topk = input.size(1);
   const int64_t stride_token = input.stride(0);
