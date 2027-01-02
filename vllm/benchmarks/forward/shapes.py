@@ -57,6 +57,10 @@ class BenchCase:
     name: str
     requests: tuple[BenchRequest, ...]
 
+    def __post_init__(self) -> None:
+        if not self.requests:
+            raise ValueError(f"Case {self.name!r} needs at least one request")
+
     @property
     def num_tokens(self) -> int:
         return sum(r.query_len for r in self.requests)
@@ -87,12 +91,24 @@ def jitter_kv_lens(
 _REQ_RE = re.compile(r"^(?:(\d+)\*)?(\d+)(?:@(\d+))?(c)?(?::(\d+))?$")
 
 
+def _repeat_request(
+    case_name: str, request: BenchRequest, count: object
+) -> list[BenchRequest]:
+    # List repetition silently drops nonpositive counts and accepts booleans.
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(
+            f"Case {case_name!r}: request count must be a positive integer, "
+            f"got {count!r}"
+        )
+    return [request] * count
+
+
 def parse_case(text: str) -> BenchCase:
     """Parse `NAME=REQS`, where REQS is a comma list of `[N*]Q[@K][c][:D]`.
 
     Q is the query length, K the KV length including the query (default Q, a
-    fresh prefill), D the number of draft tokens (verify) and N the number of
-    such requests. A prefill's prefix is a prefix-cache hit unless `c` marks
+    fresh prefill), D the number of draft tokens (verify) and N a positive
+    request count (default 1). A prefill's prefix is a prefix-cache hit unless `c` marks
     it as a chunked prefill. For example, `decode=32*1@8192`,
     `verify=16*4@4096:3`, `prefill=8192`, `hit=8192@40960`,
     `chunk=8192@40960c` or `mix=8192,32*1@8192`.
@@ -109,12 +125,15 @@ def parse_case(text: str) -> BenchCase:
         request = BenchRequest(
             int(query), int(kv or query), int(drafts or 0), chunked=bool(chunked)
         )
-        requests.extend([request] * int(count or 1))
+        requests.extend(_repeat_request(name, request, int(count or 1)))
     return BenchCase(name, tuple(requests))
 
 
 def load_cases(path: str) -> list[BenchCase]:
     """Load cases from a JSON or YAML file.
+
+    Each case needs at least one request. `count` is a positive integer
+    and defaults to 1.
 
     Format: `{"cases": [{"name": ..., "requests": [{"query_len": ...,
     "kv_len": ..., "num_draft_tokens": ..., "chunked": ..., "count": ...}]}]}`.
@@ -128,10 +147,11 @@ def load_cases(path: str) -> list[BenchCase]:
         data = json.loads(text)
     cases = []
     for case in data["cases"]:
+        name = case["name"]
         requests: list[BenchRequest] = []
         for req in case["requests"]:
             req = dict(req)
             count = req.pop("count", 1)
-            requests.extend([BenchRequest(**req)] * count)
-        cases.append(BenchCase(case["name"], tuple(requests)))
+            requests.extend(_repeat_request(name, BenchRequest(**req), count))
+        cases.append(BenchCase(name, tuple(requests)))
     return cases
