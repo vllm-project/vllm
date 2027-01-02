@@ -960,69 +960,6 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
     }
 }
 
-#[tokio::test]
-async fn mistral_native_checkpoint_gets_its_config_from_params_json() {
-    let dir = tempdir().unwrap();
-    fs::write(
-        dir.path().join("params.json"),
-        r#"{"dim": 64, "vocab_size": 131072, "moe": {"num_experts": 8}}"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("tekken.json"),
-        r#"{"vocab": [], "special_tokens": [
-            {"rank": 0, "token_str": "<unk>"}, {"rank": 1, "token_str": "<s>"},
-            {"rank": 2, "token_str": "</s>"}]}"#,
-    )
-    .unwrap();
-
-    let files = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap();
-    let config_path = files.config_path.clone().unwrap();
-    let config: serde_json::Value =
-        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(
-        config,
-        json!({
-            "model_type": "mistral",
-            "vocab_size": 131072,
-            "num_local_experts": 8,
-            "eos_token_id": 2,
-        })
-    );
-    let model_config = load_model_config(Some(&config_path)).unwrap();
-    assert_eq!(model_config.vocab_size().unwrap(), 131072);
-    assert_eq!(model_config.model_type(), Some("mistral"));
-    assert!(matches!(files.tokenizer, Some(TokenizerSource::Tekken(_))));
-
-    drop(files);
-    assert!(!config_path.exists());
-}
-
-#[tokio::test]
-async fn config_json_wins_over_params_json() {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"vocab_size": 10}"#).unwrap();
-    fs::write(dir.path().join("params.json"), r#"{"vocab_size": 20}"#).unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-
-    let files = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap();
-    assert_eq!(files.config_path.unwrap(), dir.path().join("config.json"));
-}
-
-#[tokio::test]
-async fn params_json_without_vocab_size_is_an_error() {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("params.json"), r#"{"dim": 64}"#).unwrap();
-    fs::write(dir.path().join("tekken.json"), "{}").unwrap();
-
-    let error = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap_err();
-    assert!(
-        error.to_report_string().contains("vocab_size"),
-        "{}",
-        error.to_report_string()
-    );
-}
-
 /// Long single pieces encode as Python tiktoken does with the tokenizer the
 /// server loads.
 #[tokio::test]

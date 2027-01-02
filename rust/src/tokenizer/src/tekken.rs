@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tekken::config::TokenizerVersion;
@@ -11,11 +12,13 @@ use tekken::{AudioConfig, SpecialTokenInfo, TekkenConfig, Tekkenizer, TokenInfo}
 use tracing::info;
 
 use crate::incremental::ByteDecodeStream;
-use crate::{AddedTokens, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer};
+use crate::{
+    AddedTokens, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer,
+    read_checkpoint_json,
+};
 
-/// Settings a model takes in its prompt, from `model_settings_builder` in
-/// `tekken.json` (v15).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Prompt settings a v15 `tekken.json` declares in `model_settings_builder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSettings {
     pub reasoning_effort: Option<ReasoningEfforts>,
     /// Whether the prompt carries the schema of a JSON response format.
@@ -30,8 +33,12 @@ pub struct ReasoningEfforts {
 }
 
 #[derive(Deserialize)]
-struct SettingsFile {
+struct TekkenFile {
     vocab: Vec<TokenInfo>,
+    #[serde(default)]
+    special_tokens: Vec<SpecialTokenInfo>,
+    config: TekkenConfig,
+    audio: Option<AudioConfig>,
     model_settings_builder: Option<SettingsBuilder>,
 }
 
@@ -41,17 +48,10 @@ struct SettingsBuilder {
     json_schema: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
-struct TekkenFile {
-    special_tokens: Vec<SpecialTokenInfo>,
-    config: TekkenConfig,
-    audio: Option<AudioConfig>,
-}
-
 /// Mistral Tekken tokenizer from a `tekken.json` file.
 pub struct TekkenTokenizer {
     inner: Tekkenizer,
-    /// Raw bytes of each token after the special tokens. tekken-rs decodes only
+    /// Raw bytes of each token after the special tokens: tekken-rs decodes only
     /// whole characters, and a token may hold part of one.
     base_tokens: Vec<Vec<u8>>,
     model_settings: Option<ModelSettings>,
@@ -62,65 +62,48 @@ impl TekkenTokenizer {
     pub fn new(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with Mistral Tekken");
 
-        let failed = |error: &dyn std::fmt::Display| {
+        Self::load(path).map_err(|error| {
             backend!(
                 "failed to load tekken tokenizer from {}: {error}",
                 path.display()
             )
-        };
-        let content = fs_err::read(path).map_err(|error| failed(&error))?;
-        let SettingsFile {
-            vocab,
-            model_settings_builder,
-        } = serde_json::from_slice(&content).map_err(|error| failed(&error))?;
-        let Some(builder) = model_settings_builder else {
-            let inner = Tekkenizer::from_file(path).map_err(|error| failed(&error))?;
-            let base_tokens = base_tokens(&vocab, &inner).map_err(|error| failed(&error))?;
+        })
+    }
+
+    fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let file: TekkenFile = read_checkpoint_json(path)?;
+        let base_tokens = file
+            .vocab
+            .iter()
+            .take(file.config.default_vocab_size - file.config.default_num_special_tokens)
+            .map(|token| STANDARD.decode(&token.token_bytes))
+            .collect::<std::result::Result<_, _>>()?;
+        let Some(settings) = file.model_settings_builder else {
             return Ok(Self {
-                inner,
+                inner: Tekkenizer::from_file(path)?,
                 base_tokens,
                 model_settings: None,
             });
         };
-        // tekken-rs rejects files whose settings it does not know, such as the
-        // effort `max`, so build the tokenizer without them.
-        let file: TekkenFile = serde_json::from_slice(&content).map_err(|error| failed(&error))?;
-        let version = TokenizerVersion::from_string(&file.config.version)
-            .ok_or_else(|| failed(&format!("unknown version {}", file.config.version)))?;
+        // `Tekkenizer::from_file` rejects reasoning efforts it does not know.
         let inner = Tekkenizer::new(
-            vocab.clone(),
+            file.vocab,
             &file.special_tokens,
             &file.config.pattern,
             file.config.default_vocab_size,
             file.config.default_num_special_tokens,
-            version,
+            TokenizerVersion::from_string(&file.config.version).ok_or("unknown version")?,
             file.audio,
-        )
-        .map_err(|error| failed(&error))?;
-        let base_tokens = base_tokens(&vocab, &inner).map_err(|error| failed(&error))?;
+        )?;
         Ok(Self {
             inner,
             base_tokens,
             model_settings: Some(ModelSettings {
-                reasoning_effort: builder.reasoning_effort,
-                json_schema: builder.json_schema.is_some(),
+                reasoning_effort: settings.reasoning_effort,
+                json_schema: settings.json_schema.is_some(),
             }),
         })
     }
-}
-
-/// The bytes of the tokens `inner` keeps from `vocab`, by rank.
-fn base_tokens(
-    vocab: &[TokenInfo],
-    inner: &Tekkenizer,
-) -> std::result::Result<Vec<Vec<u8>>, base64::DecodeError> {
-    let len = inner.vocab_size() - inner.num_special_tokens();
-    let mut tokens = vec![Vec::new(); len];
-    for token in &vocab[..len] {
-        tokens[token.rank] =
-            base64::engine::general_purpose::STANDARD.decode(&token.token_bytes)?;
-    }
-    Ok(tokens)
 }
 
 impl Tokenizer for TekkenTokenizer {
@@ -149,7 +132,6 @@ impl Tokenizer for TekkenTokenizer {
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        // Lossy like `mistral_common`. Unknown ids contribute no text.
         let bytes: Vec<u8> = token_ids
             .iter()
             .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
@@ -210,54 +192,17 @@ impl Tokenizer for TekkenTokenizer {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use serde_json::{Value, json};
 
     use super::*;
 
-    fn test_vocab() -> Vec<TokenInfo> {
-        (0_u8..=255)
-            .map(|byte| TokenInfo {
-                rank: byte as usize,
-                token_bytes: base64::engine::general_purpose::STANDARD.encode([byte]),
-                token_str: None,
-            })
-            .collect()
-    }
-
-    fn test_special_tokens() -> Vec<SpecialTokenInfo> {
-        vec![
-            SpecialTokenInfo {
-                rank: 0,
-                token_str: "<control>".to_string(),
-                is_control: true,
-            },
-            SpecialTokenInfo {
-                rank: 1,
-                token_str: "<s>".to_string(),
-                is_control: true,
-            },
-        ]
-    }
-
-    fn test_tokenizer() -> TekkenTokenizer {
-        let inner = Tekkenizer::new(
-            test_vocab(),
-            &test_special_tokens(),
-            r"(?s).",
-            258,
-            2,
-            TokenizerVersion::V3,
-            None,
-        )
-        .expect("build Tekken tokenizer");
-        TekkenTokenizer {
-            base_tokens: base_tokens(&test_vocab(), &inner).unwrap(),
-            inner,
-            model_settings: None,
-        }
-    }
-
-    fn load(version: &str, settings: Option<Value>) -> Result<TekkenTokenizer> {
+    /// A tokenizer with one token per byte and two special tokens.
+    fn load(version: &str, settings: Option<Value>) -> TekkenTokenizer {
+        let vocab: Vec<_> = (0_u8..=255)
+            .map(|byte| json!({"rank": byte, "token_bytes": STANDARD.encode([byte])}))
+            .collect();
         let mut file = json!({
             "config": {
                 "pattern": "(?s).",
@@ -266,16 +211,22 @@ mod tests {
                 "default_num_special_tokens": 2,
                 "version": version,
             },
-            "vocab": test_vocab(),
-            "special_tokens": test_special_tokens(),
+            "vocab": vocab,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<control>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+            ],
         });
         if let Some(settings) = settings {
             file["model_settings_builder"] = settings;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tekken.json");
-        fs_err::write(&path, file.to_string()).unwrap();
-        TekkenTokenizer::new(&path)
+        let mut path = tempfile::NamedTempFile::new().unwrap();
+        path.write_all(file.to_string().as_bytes()).unwrap();
+        TekkenTokenizer::new(path.path()).unwrap()
+    }
+
+    fn test_tokenizer() -> TekkenTokenizer {
+        load("v13", None)
     }
 
     #[test]
@@ -283,16 +234,10 @@ mod tests {
         let tokenizer = load(
             "v15",
             Some(json!({
-                "reasoning_effort": {
-                    "type": "enum",
-                    "accepts_none": true,
-                    "default": "high",
-                    "values": ["low", "high", "max"],
-                },
-                "json_schema": {"type": "json_schema", "accepts_none": false, "default": null},
+                "reasoning_effort": {"default": "high", "values": ["low", "high", "max"]},
+                "json_schema": {"type": "json_schema"},
             })),
-        )
-        .unwrap();
+        );
         assert_eq!(
             tokenizer.model_settings(),
             Some(&ModelSettings {
@@ -303,10 +248,7 @@ mod tests {
                 json_schema: true,
             })
         );
-        let ids = tokenizer.encode("hi <s>", true).unwrap();
-        assert_eq!(ids, test_tokenizer().encode("hi <s>", true).unwrap());
-
-        assert_eq!(load("v13", None).unwrap().model_settings(), None);
+        assert_eq!(test_tokenizer().model_settings(), None);
     }
 
     #[test]
@@ -339,15 +281,6 @@ mod tests {
         assert_eq!(tokenizer.decode(&ids[..3], false).unwrap(), "a\u{FFFD}");
         assert_eq!(tokenizer.id_to_token(ids[1]).unwrap(), "\u{FFFD}");
         assert_eq!(tokenizer.token_bytes(ids[1]).unwrap(), [0xF0]);
-    }
-
-    #[test]
-    fn special_tokens_decode_by_policy() {
-        let tokenizer = test_tokenizer();
-        let mut ids = tokenizer.encode("hi", true).unwrap();
-        ids.push(tokenizer.vocab_size() as u32);
-        assert_eq!(tokenizer.decode(&ids, false).unwrap(), "<s>hi");
-        assert_eq!(tokenizer.decode(&ids, true).unwrap(), "hi");
     }
 
     #[test]

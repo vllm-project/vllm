@@ -177,8 +177,7 @@ pub(crate) fn register_builtin(registry: &mut RendererRegistry) {
         .register(names::GLM5_NEXT, Glm5NextChatRenderer::create)
         .auto_by_model_type(super::glm5_next::GLM5_NEXT_MODEL_TYPE, names::GLM5_NEXT)
         .auto_by_model_type(super::glm5_next::GLM_LOOP_MODEL_TYPE, names::GLM5_NEXT)
-        // Explicit only (`--tokenizer-mode mistral`): HF-format Mistral checkpoints share
-        // `model_type` `mistral` and keep their chat template.
+        // Not auto-selected: checkpoints with a chat template share the `model_type`.
         .register(names::MISTRAL, MistralChatRenderer::create)
         .register(names::QWEN4, Qwen4ChatRenderer::create)
         .auto_by_model_type("qwen4_moe", names::QWEN4)

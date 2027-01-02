@@ -21,7 +21,7 @@ pub mod harmony;
 pub mod hf;
 mod inkling;
 mod kimi_k3;
-pub mod mistral;
+mod mistral;
 mod prompt_writer;
 mod python_json;
 mod qwen4;

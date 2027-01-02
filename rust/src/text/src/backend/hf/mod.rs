@@ -69,7 +69,14 @@ impl HfTextBackend {
         generation_config_mode: GenerationConfigMode,
         override_generation_config: &Map<String, Value>,
     ) -> Result<Self> {
-        let tokenizer_config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
+        let mut tokenizer_config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
+        if matches!(files.tokenizer, Some(TokenizerSource::Tekken(_))) {
+            // `tekken.json` names no EOS token.
+            tokenizer_config
+                .special_tokens
+                .eos_token
+                .get_or_insert_with(|| NamedSpecialToken::Text("</s>".to_string()));
+        }
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {

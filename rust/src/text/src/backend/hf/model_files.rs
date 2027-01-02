@@ -14,11 +14,10 @@ use serde::Serialize;
 use thiserror_ext::AsReport as _;
 use tokio::sync::{Notify, OnceCell};
 use tracing::warn;
+use vllm_tokenizer::read_checkpoint_json;
 
 use super::HfOverrides;
-use super::config::{
-    HfTokenizerConfig, load_tokenizer_config, mistral_params_to_config, tekken_eos_token_id,
-};
+use super::config::{HfTokenizerConfig, load_tokenizer_config};
 use crate::error::{Error, Result};
 
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
@@ -180,7 +179,7 @@ impl ResolvedModelFiles {
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get_required("config.json").await?;
+        let mut config_path = config_files.get_required("config.json").await?;
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -194,16 +193,12 @@ impl ResolvedModelFiles {
             )));
         }
 
-        // A Mistral-native checkpoint has `params.json` and no `config.json`: derive the
-        // HF-shaped config from it, like Python's `config_format="mistral"`.
-        let mut config_path = config_path;
         let mut config_temp_path = None;
         if config_path.is_none()
             && hf_config.is_none()
             && let Some(params_path) = model_files.get_required("params.json").await?
         {
-            let tekken_path = model_files.get_required("tekken.json").await?;
-            let temp = materialize_mistral_config(&params_path, tekken_path.as_deref())
+            let temp = materialize_mistral_config(&params_path)
                 .map_err(|error| Error::Tokenizer(error.as_report().to_string()))?;
             config_path = Some(temp.to_path_buf());
             config_temp_path = Some(Arc::new(temp));
@@ -243,32 +238,28 @@ fn materialize_config(
         None => serde_json::json!({}),
     };
     overrides.apply(&mut config);
-    write_temp_config(&config, "patched")
+    write_temp_config(&config)
 }
 
-/// Build an HF-shaped config from a Mistral-native `params.json` (and the EOS id in
-/// the `tekken.json` beside it) and write it to a temp file.
-fn materialize_mistral_config(
-    params_path: &Path,
-    tekken_path: Option<&Path>,
-) -> anyhow::Result<tempfile::TempPath> {
-    let params: serde_json::Value = serde_json::from_slice(&fs::read(params_path)?)
-        .with_context(|| format!("failed to parse {}", params_path.display()))?;
-    let eos_token_id = tekken_path.map(tekken_eos_token_id).transpose()?.flatten();
-    let config = mistral_params_to_config(&params, eos_token_id)
-        .with_context(|| format!("invalid {}", params_path.display()))?;
-    write_temp_config(&config, "Mistral")
+/// Write the `config.json` fields this frontend reads, from a Mistral `params.json`.
+fn materialize_mistral_config(params_path: &Path) -> anyhow::Result<tempfile::TempPath> {
+    let params: serde_json::Value = read_checkpoint_json(params_path)?;
+    write_temp_config(&serde_json::json!({
+        "model_type": "mistral",
+        "vocab_size": params["vocab_size"],
+        "num_local_experts": params["moe"]["num_experts"],
+    }))
 }
 
-fn write_temp_config(config: &serde_json::Value, kind: &str) -> anyhow::Result<tempfile::TempPath> {
+fn write_temp_config(config: &serde_json::Value) -> anyhow::Result<tempfile::TempPath> {
     let file = tempfile::Builder::new()
         .prefix("vllm-rs-hf-config-")
         .suffix(".json")
         .tempfile()
-        .with_context(|| format!("failed to create the {kind} HF model config"))?;
+        .context("failed to create the HF model config")?;
     serde_json::to_writer(file.as_file(), config).with_context(|| {
         format!(
-            "failed to write the {kind} HF model config {}",
+            "failed to write the HF model config {}",
             file.path().display()
         )
     })?;
