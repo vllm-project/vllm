@@ -118,9 +118,21 @@ def _resolve_batch_memcpy() -> tuple[Any, int]:
     from cuda.bindings import driver as drv
 
     err, ptr, _ = drv.cuGetProcAddress(b"cuMemcpyBatchAsync", 12080, 0)
-    if err != drv.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"cuGetProcAddress(cuMemcpyBatchAsync) failed: {err}")
+    # A driver without the symbol may report success with a null pointer.
+    if err != drv.CUresult.CUDA_SUCCESS or not ptr:
+        raise RuntimeError(
+            "cuMemcpyBatchAsync is unavailable in this CUDA driver: "
+            f"cuGetProcAddress returned {err}, ptr={ptr}"
+        )
     return _BATCH_MEMCPY_FUNC_TYPE(ptr), 1
+
+
+def ensure_batch_memcpy() -> tuple[Any, int]:
+    """Resolve the batch-memcpy entry point once; raise if it is unavailable."""
+    global _batch_memcpy
+    if _batch_memcpy is None:
+        _batch_memcpy = _resolve_batch_memcpy()
+    return _batch_memcpy
 
 
 def _load_hip_runtime() -> ctypes.CDLL:
@@ -185,11 +197,7 @@ class BatchMemcpyParams(NamedTuple):
     # 0, which is what ROCm runtimes older than 7.13 require (see
     # _num_attrs_for_hip_version).
     attrs: _CUmemcpyAttributes
-    attrs_idx: ctypes.c_size_t
     num_attrs: int
-    # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx field, but we use
-    # cuMemcpyBatchAsync() with fail_idx for backward compatibility
-    fail_idx: ctypes.c_size_t
     stream_handle: int  # raw cudaStream_t / CUstream
 
 
@@ -199,10 +207,7 @@ def build_params(
     stream: torch.cuda.Stream,
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
-    global _batch_memcpy
-    if _batch_memcpy is None:
-        _batch_memcpy = _resolve_batch_memcpy()
-    _, num_attrs = _batch_memcpy
+    _, num_attrs = ensure_batch_memcpy()
 
     assert list(src_caches.keys()) == list(dst_caches.keys())
     src_tensors = list(src_caches.values())
@@ -226,11 +231,76 @@ def build_params(
         bpb=np.array(bpb, dtype=np.uint64),
         num_layers=len(src_tensors),
         attrs=attrs,
-        attrs_idx=ctypes.c_size_t(0),
         num_attrs=num_attrs,
-        fail_idx=ctypes.c_size_t(0),
         stream_handle=stream.cuda_stream,
     )
+
+
+def batch_memcpy(
+    dsts: np.ndarray,
+    srcs: np.ndarray,
+    sizes: np.ndarray,
+    stream: torch.cuda.Stream,
+    src_access_order: int,
+) -> None:
+    """Copy arbitrary `(dst, src, size)` uint64 ranges with one batch call."""
+    # The driver reads these arrays through raw pointers.
+    assert len(dsts) == len(srcs) == len(sizes)
+    assert all(
+        a.dtype == np.uint64 and a.flags.c_contiguous for a in (dsts, srcs, sizes)
+    )
+    _, num_attrs = ensure_batch_memcpy()
+    attrs = _CUmemcpyAttributes(
+        srcAccessOrder=src_access_order, flags=_batch_copy_flags
+    )
+    _launch_batch(
+        dsts,
+        srcs,
+        sizes,
+        attrs,
+        num_attrs,
+        stream.cuda_stream,
+    )
+
+
+def _launch_batch(
+    dst_all: np.ndarray,
+    src_all: np.ndarray,
+    sz_all: np.ndarray,
+    attrs: _CUmemcpyAttributes,
+    num_attrs: int,
+    stream_handle: int,
+) -> None:
+    assert _batch_memcpy is not None
+    fn, _ = _batch_memcpy
+    attrs_idx = ctypes.c_size_t(0)
+    # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx, but we use
+    # cuMemcpyBatchAsync() with fail_idx for backward compatibility
+    fail_idx = ctypes.c_size_t(0)
+    total = len(sz_all)
+    if total == 0:
+        return
+    # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
+    # CUDA is uncapped (max_desc == 0) and issues a single call.
+    max_desc = _resolve_max_batch_descriptors()
+    step = total if max_desc <= 0 else max_desc
+    for off in range(0, total, step):
+        cnt = min(step, total - off)
+        err = fn(
+            dst_all[off : off + cnt].ctypes.data,
+            src_all[off : off + cnt].ctypes.data,
+            sz_all[off : off + cnt].ctypes.data,
+            cnt,
+            ctypes.addressof(attrs),
+            ctypes.byref(attrs_idx),
+            num_attrs,
+            ctypes.byref(fail_idx),
+            stream_handle,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"batch memcpy failed: err={err} failIdx={fail_idx.value}"
+            )
 
 
 def copy_blocks(
@@ -244,7 +314,6 @@ def copy_blocks(
         return
 
     assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
-    fn, _ = _batch_memcpy
 
     src_ids = np.array(src_block_ids, dtype=np.uint64)
     dst_ids = np.array(dst_block_ids, dtype=np.uint64)
@@ -256,26 +325,11 @@ def copy_blocks(
         params.dst_bases[:, None] + dst_ids[None, :] * params.bpb[:, None]
     ).ravel()
     sz_all = np.repeat(params.bpb, n)
-    total = n * params.num_layers
-
-    # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
-    # CUDA is uncapped (max_desc == 0) and issues a single call.
-    max_desc = _resolve_max_batch_descriptors()
-    step = total if max_desc <= 0 else max_desc
-    for off in range(0, total, step):
-        cnt = min(step, total - off)
-        err = fn(
-            dst_all[off : off + cnt].ctypes.data,
-            src_all[off : off + cnt].ctypes.data,
-            sz_all[off : off + cnt].ctypes.data,
-            cnt,
-            ctypes.addressof(params.attrs),
-            ctypes.byref(params.attrs_idx),
-            params.num_attrs,
-            ctypes.byref(params.fail_idx),
-            params.stream_handle,
-        )
-        if err != 0:
-            raise RuntimeError(
-                f"batch memcpy failed: err={err} failIdx={params.fail_idx.value}"
-            )
+    _launch_batch(
+        dst_all,
+        src_all,
+        sz_all,
+        params.attrs,
+        params.num_attrs,
+        params.stream_handle,
+    )

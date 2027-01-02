@@ -3747,6 +3747,21 @@ def test_rank_local_component_transfer(pp_stage_worker, ratio):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("components", [False, True])
+def test_register_turns_host_staging_off_for_cpu_kv(pp_stage_worker, components):
+    """Staging copies need device addresses, whatever `host_staging_bytes` says."""
+    w = pp_stage_worker(1, 0, num_layers=1)
+    w.host_staging_bytes = 4096
+    w.store.register_buffer.return_value = 0
+    raw = torch.zeros(10, 16, dtype=torch.uint8)
+    cache = (raw[:, :8], raw[:, 8:]) if components else raw
+    _register_with_mocked_threads(
+        w, _store_views({"model.layers.0.self_attn.attn": cache}, (raw,))
+    )
+    assert w.host_staging_bytes == 0
+
+
+@pytest.mark.cpu_test
 def test_sharded_store_rejects_components(pp_stage_worker):
     w = pp_stage_worker(1, 0, {"store_tp_size": 2}, num_layers=1)
     raw = torch.zeros(10, 4)

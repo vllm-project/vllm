@@ -64,6 +64,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     TailKeyBoundary,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.host_staging import (  # noqa: E501
+    MooncakeHostStaging,
+    resolve_host_staging_bytes,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
@@ -640,6 +644,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         group_put_writer_indices: Sequence[int] | None = None,
+        staging: MooncakeHostStaging | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -652,6 +657,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             request_queue=store_service.save_queue,
         )
         self.store_service = store_service
+        self.staging = staging
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
         self.group_put_writer_indices = (
@@ -808,6 +814,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._skip_store_requests.clear()
         return True
 
+    def _put(
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
+    ) -> list[int]:
+        if self.staging is not None:
+            return self.staging.put(keys, addrs, sizes, self.replicate_config)
+        return self.store_service.put(keys, addrs, sizes, self.replicate_config)
+
     def _boundary_puts(
         self, req_meta: ReqMeta
     ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
@@ -943,7 +956,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         batch_bytes = _sum_batch_bytes(sizes)
         put_start = time.perf_counter()
         try:
-            res = self.store_service.put(keys, addrs, sizes, self.replicate_config)
+            res = self._put(keys, addrs, sizes)
         except Exception as e:
             self._record_operation(
                 "save_put",
@@ -1191,12 +1204,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             batch_bytes = _sum_batch_bytes(sizes)
             put_start = time.perf_counter()
             try:
-                res = self.store_service.put(
-                    keys,
-                    addrs,
-                    sizes,
-                    self.replicate_config,
-                )
+                res = self._put(keys, addrs, sizes)
             except Exception as e:
                 self._record_operation(
                     "save_put",
@@ -1346,6 +1354,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        staging: MooncakeHostStaging | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1379,6 +1388,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self.staging = staging
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1553,6 +1563,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         load_get_start = time.perf_counter()
         try:
             remaining_blocks = list(block_id_list_c)
+            load_event = req_meta.load_event
             for (
                 batch_keys,
                 batch_addrs,
@@ -1566,7 +1577,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                if self.staging is not None:
+                    res = self.staging.get(
+                        batch_keys, batch_addrs, batch_sizes, load_event
+                    )
+                    # The first get waited for it; later steps re-record it.
+                    load_event = None
+                else:
+                    res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1656,8 +1674,10 @@ def _component_views(
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    host_staging_bytes: int = 0
+    _load_ready_event: torch.Event | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1767,6 +1787,15 @@ class MooncakeStoreWorker:
         self._mem_pool = self._create_mem_pool(extra_config, model_config)
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
+        )
+        # Pinned host staging per transfer thread (bytes, 0 = off): Mooncake
+        # then copies host-to-host and never calls cudaMemcpy on the KV cache.
+        self.host_staging_bytes = resolve_host_staging_bytes(
+            extra_config.get("host_staging_bytes"),
+            mode=store_config.mode,
+            protocol=store_config.protocol,
+            custom_mem_pool=self._mem_pool is not None,
+            reuse_pd_transfer_engine=self._reuse_pd_transfer_engine,
         )
         self.store = MooncakeDistributedStore()
         self._setup_store(store_config)
@@ -2456,6 +2485,7 @@ class MooncakeStoreWorker:
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
         registered_pools: set[int] = set()
+        kv_on_gpu = True
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             pool = int(group.host_resident)
             num_blocks = self._kv_cache_config.pool_num_blocks(pool)
@@ -2477,6 +2507,7 @@ class MooncakeStoreWorker:
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
+            kv_on_gpu &= all(tensor.is_cuda for tensor in group_tensors)
 
             if not register_kv or not group_tensors or pool in registered_pools:
                 continue
@@ -2499,6 +2530,19 @@ class MooncakeStoreWorker:
             len(regions),
             sum(regions.values()),
         )
+        if self.host_staging_bytes and not kv_on_gpu:
+            logger.warning("Mooncake host staging off: host-resident KV cache groups")
+            self.host_staging_bytes = 0
+        if self.host_staging_bytes:
+            self._load_ready_event = torch.Event()
+
+        def make_staging() -> MooncakeHostStaging | None:
+            if not self.host_staging_bytes:
+                return None
+            device = torch.device("cuda", torch.accelerator.current_device_index())
+            return MooncakeHostStaging(
+                self.store_service, self.host_staging_bytes, device
+            )
 
         # Start transfer threads
         if self.can_put:
@@ -2521,6 +2565,7 @@ class MooncakeStoreWorker:
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
                 group_put_writer_indices=self._compute_group_put_writer_indices(),
+                staging=make_staging(),
             )
             self.kv_send_thread.start()
 
@@ -2541,6 +2586,7 @@ class MooncakeStoreWorker:
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                staging=make_staging(),
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2576,11 +2622,19 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return
 
+        load_event = None
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
 
+            if self._load_ready_event is not None and load_event is None:
+                # Staged copies run on a non-blocking stream, so order them
+                # after queued compute that may still touch the blocks. A later
+                # record of this one event only adds work to wait for.
+                load_event = self._load_ready_event
+                load_event.record()
+            request.load_event = load_event
             load_spec.token_len = load_spec.kvpool_cached_tokens
             self.store_service.load_queue.put(request)
 
@@ -2972,6 +3026,8 @@ class MooncakeStoreWorker:
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+            elif thread.staging is not None:
+                thread.staging.close()
         try:
             store.close()
         except Exception as e:
