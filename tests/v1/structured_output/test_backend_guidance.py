@@ -121,6 +121,18 @@ def test_backend_guidance_eos_in_token_batch(invalid_prefix):
     assert grammar.accept_tokens("", invalid + eos + invalid)
 
 
+def test_matcher_error_text_is_not_in_warning(caplog_vllm):
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    backend = GuidanceBackend(
+        VllmConfig(), tokenizer=tokenizer, vocab_size=len(tokenizer)
+    )
+    grammar = backend.compile_grammar(StructuredOutputOptions.REGEX, "card [0-9]+")
+    assert grammar.accept_tokens("", tokenizer.encode("card 4111"))
+    grammar.rollback(99)
+    assert "LLMatcher error: rollback: 99 > " in caplog_vllm.text
+    assert "card" not in caplog_vllm.text  # In the output and in the grammar.
+
+
 def test_grammar_bitmask_with_specdec():
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
     prompt = tokenizer.encode('{"a": "b"}')

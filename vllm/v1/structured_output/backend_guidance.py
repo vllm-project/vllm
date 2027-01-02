@@ -3,6 +3,7 @@
 
 import copy
 import json
+import logging
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -202,6 +203,10 @@ class GuidanceBackend(StructuredOutputBackend):
             self.ll_tokenizer,
             self.serialized_grammar,
             log_level=int(os.environ.get("LLGUIDANCE_LOG_LEVEL", "1")),
+            # Verbose errors quote the output and the grammar.
+            limits=llguidance.LLParserLimits(
+                verbose_errors=logger.isEnabledFor(logging.DEBUG)
+            ),
         )
 
         if err := ll_matcher.get_error():
