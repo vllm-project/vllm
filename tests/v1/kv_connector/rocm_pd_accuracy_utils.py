@@ -141,7 +141,7 @@ def run_rocm_pd_accuracy(connector, model, prefill_tp, decode_tp, monkeypatch):
         connector_name = "MooncakeConnector"
         extra = {"mooncake_protocol": "hip", "device_name": ""}
     else:
-        from vllm.distributed.nixl_utils import NixlWrapper
+        from vllm.utils.nixl import NixlWrapper
 
         assert NixlWrapper is not None, "NIXL ROCm bindings must import"
         connector_name = "NixlConnector"

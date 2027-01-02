@@ -21,7 +21,7 @@ def test_inference_continues_during_secondary_memory_registration(
 
     from vllm import SamplingParams, TokensPrompt
     from vllm.config import KVTransferConfig
-    from vllm.distributed.nixl_utils import NixlWrapper
+    from vllm.utils.nixl import NixlWrapper
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")

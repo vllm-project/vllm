@@ -16,12 +16,12 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     deserialize_region_layout,
     serialize_region_layout,
 )
-from vllm.distributed.nixl_utils import (
+from vllm.logger import init_logger
+from vllm.utils.nixl import (
     NixlWrapper,
     nixl_agent_config,
     nixlRemoteDisconnectError,
 )
-from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _NIXL_DRAM = "DRAM"

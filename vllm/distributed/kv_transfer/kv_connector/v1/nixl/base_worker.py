@@ -80,13 +80,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
-from vllm.distributed.nixl_utils import (
-    NixlWrapper,
-    check_nixl_version,
-    nixl_agent_config,
-    nixl_thread_sync_t,
-    nixlRemoteDisconnectError,
-)
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tensor_model_parallel_rank,
@@ -98,6 +91,13 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.network_utils import make_zmq_path
+from vllm.utils.nixl import (
+    NixlWrapper,
+    check_nixl_version,
+    nixl_agent_config,
+    nixl_thread_sync_t,
+    nixlRemoteDisconnectError,
+)
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,

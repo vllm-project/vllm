@@ -3746,6 +3746,12 @@ class VllmConfig:
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
                 "cache size, so no measurement would size the cache"
             )
+        elif KVCacheAccess.PINNED in kv_cache_access:
+            unsupported = (
+                "a KV connector (e.g. OffloadingConnector's nixl backend) keeps "
+                "the KV cache registered until shutdown, which a remap would "
+                "leave on freed pages"
+            )
         elif KVCacheAccess.LEGACY_IPC in kv_cache_access:
             unsupported = (
                 "a KV connector (e.g. LMCacheMPConnector) shares the KV cache "

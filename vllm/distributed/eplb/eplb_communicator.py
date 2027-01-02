@@ -18,7 +18,7 @@ from torch.distributed import (
     batch_isend_irecv,
 )
 
-import vllm.distributed.nixl_utils as nixl_utils
+import vllm.utils.nixl as nixl_utils
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import (
     ncclDataTypeEnum,

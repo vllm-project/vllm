@@ -1457,7 +1457,7 @@ class Platform:
             # is incompatible with async EPLB (multi-stream conflicts) and
             # batched isend/irecv hangs under high load.
             # See https://github.com/pytorch/pytorch/issues/174288
-            from vllm.distributed.nixl_utils import is_nixl_available
+            from vllm.utils.nixl import is_nixl_available
 
             if cls._enum == PlatformEnum.XPU:
                 # On XPU, use the device-native XCCL P2P backend.

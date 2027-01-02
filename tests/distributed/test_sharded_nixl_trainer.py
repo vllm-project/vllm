@@ -11,7 +11,6 @@ from functools import cached_property
 import pytest
 import torch
 
-from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
 from vllm.distributed.weight_transfer.sharded_common import WireBucket
 from vllm.distributed.weight_transfer.sharded_engine import _Bucket
@@ -24,6 +23,7 @@ from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     ShardedNIXLTrainerWeightTransferEngine,
 )
 from vllm.platforms import current_platform
+from vllm.utils import nixl as nixl_utils
 
 WAIT_S = 20.0
 

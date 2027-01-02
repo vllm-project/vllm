@@ -1469,7 +1469,7 @@ class ParallelConfig:
             # NIXL is only required by the CUDA async-EPLB path; other
             # platforms route elastic EP to their own communicators.
             if self.eplb_config.use_async and not current_platform.is_out_of_tree():
-                from vllm.distributed.nixl_utils import is_nixl_available
+                from vllm.utils.nixl import is_nixl_available
 
                 if not is_nixl_available():
                     raise ValueError(

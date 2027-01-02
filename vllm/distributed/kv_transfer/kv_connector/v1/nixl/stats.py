@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.v1.metrics.utils import create_metric_per_engine
 
 if TYPE_CHECKING:
-    from vllm.distributed.nixl_utils import nixlXferTelemetry
+    from vllm.utils.nixl import nixlXferTelemetry
 
 
 @dataclass

@@ -664,6 +664,36 @@ def test_extensible_kv_cache_off_for_registering_connector(
 
 
 @pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_off_for_pinned_registration(monkeypatch, requested):
+    """The offloading connector's nixl backend keeps the KV cache registered
+    until shutdown, so a remapped (extensible) KV cache is off by default and an
+    explicit request is an error."""
+    from vllm.config.vllm import VllmConfig
+
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch,
+        rocm=False,
+        requested=requested,
+        imex_channel=True,
+        transfer=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "FSOffloadingSpec",
+                "fs_backend": "nixl",
+                "root_dir": "/tmp/kv",
+            },
+        ),
+    )
+    if requested:
+        with pytest.raises(ValueError, match="keeps the KV cache registered"):
+            VllmConfig._resolve_extensible_kv_cache(config)
+        return
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is False
+
+
+@pytest.mark.parametrize("requested", [None, True])
 def test_extensible_kv_cache_on_for_rocm_fd_exporting_connector(monkeypatch, requested):
     """Exporting the KV cache to another process through POSIX file descriptors
     involves no UCX or RDMA registration, so ROCm keeps the extensible cache."""

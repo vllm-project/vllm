@@ -67,6 +67,10 @@ class KVCacheAccess(Enum):
     REGISTERS = auto()
     """Registers it with an I/O library: one physical allocation per segment."""
 
+    REGISTERS_PINNED = auto()
+    """`REGISTERS`, and keeps it registered until shutdown, which rules out a
+    KV cache that is remapped (the extensible KV cache)."""
+
 
 class Locality(Enum):
     """Locality of a tier's storage relative to the publishing instance."""
@@ -995,6 +999,12 @@ class OffloadingSpec(ABC):
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
+
+    @classmethod
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether the spec's workers can follow the KV cache remap of sleep
+        mode."""
+        return True
 
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:
