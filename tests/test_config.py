@@ -2470,6 +2470,7 @@ def test_unsupported_q_proj_pcp_fails(sizes):
 @pytest.mark.parametrize(
     "sizes, group, expected",
     [
+        ({"model_pcp": 2, "tp": {"shared_expert": 8}}, "shared_expert", (8, 2, 1)),
         ({"model_dcp": 4}, "attention", (1, 1, 4)),
         ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
         ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
@@ -2484,12 +2485,16 @@ def test_unsupported_q_proj_pcp_fails(sizes):
 def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
     config = _group_config(**sizes)
     assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
-    assert config.world_size == 4
+    assert config.world_size == 4 * sizes.get("model_pcp", 1)
 
 
 @pytest.mark.parametrize(
     ("sizes", "error"),
     [
+        ({"tp": {"shared_expert": 2}}, "tp.shared_expert=2"),
+        ({"tp": {"shared_expert": 8}}, "tp.shared_expert=8"),
+        ({"pcp": {"shared_expert": 2}}, "tp.shared_expert"),
+        ({"dcp": {"shared_expert": 2}}, "tp.shared_expert"),
         ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
         ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
         ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
@@ -2502,6 +2507,24 @@ def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
 def test_parallel_group_sizes_validation(sizes, error):
     with pytest.raises(ValueError, match=error):
         _group_config(**sizes)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"lora_config": LoRAConfig()}, "LoRA"),
+        ({"load_config": LoadConfig(load_format="sharded_state")}, "full checkpoint"),
+    ],
+)
+def test_shared_expert_tp_incompatible_config(kwargs, error):
+    with pytest.raises(ValueError, match=error):
+        create_test_vllm_config(
+            DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"]),
+            parallel_config=_parallel_config(
+                data_parallel_size=2, tensor_parallel_group_sizes={"shared_expert": 2}
+            ),
+            **kwargs,
+        )
 
 
 @pytest.fixture

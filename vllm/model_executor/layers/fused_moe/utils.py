@@ -96,14 +96,25 @@ def resolve_layer_fused_shared_expert(
 
     # TODO: should it be disabled for all models?
     skip_reason: str | None = None
-    if fse_requested and disable_under_ep:
-        from vllm.config import get_current_vllm_config_or_none
+    if fse_requested:
+        from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none()
         parallel_config = (
             vllm_config.parallel_config if vllm_config is not None else None
         )
-        if parallel_config is not None and parallel_config.enable_expert_parallel:
+        if (
+            parallel_config is not None
+            and ParallelGroup.SHARED_EXPERT
+            in parallel_config.tensor_parallel_group_sizes
+        ):
+            fse_requested = False
+            skip_reason = "-tp.shared_expert requires a separate shared expert"
+        elif (
+            disable_under_ep
+            and parallel_config is not None
+            and parallel_config.enable_expert_parallel
+        ):
             fse_requested = False
             skip_reason = "expert parallelism is enabled"
 

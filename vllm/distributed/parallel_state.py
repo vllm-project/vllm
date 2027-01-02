@@ -1640,9 +1640,10 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
-# The TP and PCP groups of the parallelism groups sized unlike the model.
+# Explicit per-layer groups, including aliases of existing model groups.
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_TOKEN_BY_GROUP: dict["ParallelGroup", GroupCoordinator] = {}
 # The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
 _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
 
@@ -1672,11 +1673,21 @@ def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordina
 def get_tp_group_override(
     parallel_group: "ParallelGroup | None",
 ) -> GroupCoordinator | None:
-    """Return a layer's TP group only if it differs from the model's."""
+    """Return a layer's explicit TP group, if configured."""
     group = _TP_BY_GROUP.get(parallel_group)
     if group is not None:
         _QUERIED_GROUPS.add(("tp", parallel_group))
     return group
+
+
+def get_token_group(
+    group: "ParallelGroup", *, is_sequence_parallel: bool
+) -> GroupCoordinator | None:
+    """Peers with distinct input rows among the layer's weight shards."""
+    weights = _TP_BY_GROUP.get(group)
+    if weights is None or is_sequence_parallel:
+        return weights
+    return _TOKEN_BY_GROUP.get(group)
 
 
 def check_parallel_groups_used(
@@ -2272,6 +2283,7 @@ def initialize_model_parallel(
 
     from vllm.config import get_current_vllm_config
     from vllm.config.engram import is_ple_engram_model
+    from vllm.config.parallel import ParallelGroup
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2568,6 +2580,33 @@ def initialize_model_parallel(
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
 
+    shared = ParallelGroup.SHARED_EXPERT
+    if shared in parallel_config.tensor_parallel_group_sizes:
+        size = parallel_config.tensor_parallel_group_sizes[shared]
+        # Keep the PP stage fixed, then shard in DP, PCP, TP order.
+        ranks = all_ranks.transpose(1, 2)
+        if size == tp:
+            _TP_BY_GROUP[shared] = _TP
+        elif _EP is not None and size == _EP.world_size:
+            _TP_BY_GROUP[shared] = _EP
+        else:
+            _TP_BY_GROUP[shared] = init_group(f"tp.{shared}", ranks, size)
+
+        # Replicated TP inputs need one exchange per TP column.
+        peers = size // tp
+        if peers > 1:
+            if tp == 1:
+                _TOKEN_BY_GROUP[shared] = _TP_BY_GROUP[shared]
+            elif peers == prefill_context_model_parallel_size:
+                _TOKEN_BY_GROUP[shared] = _PCP
+            elif (
+                prefill_context_model_parallel_size == 1 and peers == data_parallel_size
+            ):
+                _TOKEN_BY_GROUP[shared] = _DP
+            else:
+                columns = ranks.reshape(-1, peers, tp).transpose(1, 2)
+                _TOKEN_BY_GROUP[shared] = init_group(f"token.{shared}", columns, peers)
+
     logger.info_once(
         "rank %s in world size %s is assigned as "
         "DP rank %s, PP rank %s, PCP rank %s, "
@@ -2684,12 +2723,19 @@ def destroy_model_parallel():
         _ETP.destroy()
     _ETP = None
 
-    for groups in (_TP_BY_GROUP, _PCP_BY_GROUP):
-        for group in set(groups.values()):
-            # A PCP group spanning the whole TP group is that TP group.
-            if group is not _TP:
-                group.destroy()
-        groups.clear()
+    global _PCP, _DP, _EP
+    # Layer groups can alias model groups or each other.
+    groups = (
+        *_TP_BY_GROUP.values(),
+        *_PCP_BY_GROUP.values(),
+        *_TOKEN_BY_GROUP.values(),
+    )
+    for group in dict.fromkeys(groups):
+        if group not in (_TP, _PCP, _DP, _EP):
+            group.destroy()
+    _TP_BY_GROUP.clear()
+    _PCP_BY_GROUP.clear()
+    _TOKEN_BY_GROUP.clear()
     _QUERIED_GROUPS.clear()
 
     if _TP:
@@ -2701,7 +2747,6 @@ def destroy_model_parallel():
         _DCP.destroy()
     _DCP = None
 
-    global _PCP
     if _PCP:
         _PCP.destroy()
     _PCP = None
@@ -2717,7 +2762,7 @@ def destroy_model_parallel():
         _PP_BROADCAST.destroy()
     _PP_BROADCAST = None
 
-    global _DP, _ENGRAM_DP
+    global _ENGRAM_DP
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
         _ENGRAM_DP.destroy()
     _ENGRAM_DP = None
@@ -2725,7 +2770,6 @@ def destroy_model_parallel():
         _DP.destroy()
     _DP = None
 
-    global _EP
     if _EP:
         _EP.destroy()
     _EP = None

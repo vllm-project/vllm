@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2480,6 +2480,7 @@ class VllmConfig:
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
+        self._validate_shared_expert_tp()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
@@ -3855,6 +3856,27 @@ class VllmConfig:
         if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
+            )
+
+    def _validate_shared_expert_tp(self) -> None:
+        pc = self.parallel_config
+        size = pc.tensor_parallel_group_sizes.get(ParallelGroup.SHARED_EXPERT)
+        if size is None:
+            return
+        if self.model_config is not None and not self.model_config.is_moe:
+            raise ValueError("-tp.shared_expert requires a model with shared experts.")
+        if self.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS:
+            raise ValueError("-tp.shared_expert requires a separate shared expert.")
+        if self.lora_config is not None:
+            # Gathered rows would also need their owners' adapter mappings.
+            raise ValueError("-tp.shared_expert does not support LoRA.")
+        if size > pc.tensor_parallel_size and self.load_config.load_format in (
+            "sharded_state",
+            "runai_streamer_sharded",
+        ):
+            raise ValueError(
+                "-tp.shared_expert across PCP or DP requires a full checkpoint, "
+                f"got {self.load_config.load_format}."
             )
 
     def _validate_batch_sharded_sampling(self) -> None:

@@ -68,11 +68,13 @@ class ShardedStateLoader(BaseModelLoader):
 
     @staticmethod
     def _render_default_pattern(pattern: str | None = None, *, part: int | str) -> str:
+        from vllm.config import ParallelGroup
         from vllm.distributed import (
             get_pipeline_model_parallel_rank,
             get_pp_group,
             get_tensor_model_parallel_rank,
             get_tp_group,
+            get_tp_group_override,
         )
 
         # _get_default_pattern is called here because _render_default_pattern
@@ -100,6 +102,12 @@ class ShardedStateLoader(BaseModelLoader):
         pp_rank = get_pipeline_model_parallel_rank()
         pp_world_size = get_pp_group().world_size
         tp_world_size = get_tp_group().world_size
+        shared = get_tp_group_override(ParallelGroup.SHARED_EXPERT)
+        if shared is not None and shared.world_size > tp_world_size:
+            raise ValueError(
+                "Sharded state filenames cannot distinguish shared expert "
+                "shards across PCP or DP ranks."
+            )
         # The pattern must carry a rank field for every active
         # parallelism dimension, otherwise shards from different ranks
         # collide on the same filename and silently overwrite each other.

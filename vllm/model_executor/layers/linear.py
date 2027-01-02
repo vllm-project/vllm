@@ -12,6 +12,7 @@ from torch.nn.parameter import Parameter
 import vllm.envs as envs
 from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
+    GroupCoordinator,
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -270,6 +271,7 @@ class LinearBase(PluggableLayer):
     """
 
     requires_unquantized_input = False
+    weight_tp_group: GroupCoordinator | None = None
 
     def __init__(
         self,
@@ -710,6 +712,18 @@ class StackedColumnParallelLinear(ColumnParallelLinear):
         ]
 
 
+def _linear_tp_rank_and_size(
+    tp_group: GroupCoordinator | None, disable_tp: bool
+) -> tuple[int, int]:
+    if tp_group is not None:
+        if disable_tp:
+            raise ValueError("Cannot specify both tp_group and disable_tp.")
+        return tp_group.rank_in_group, tp_group.world_size
+    if disable_tp:
+        return 0, 1
+    return get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
+
+
 class MergedColumnParallelLinear(StackedColumnParallelLinear):
     """Packed linear layers with column parallelism.
 
@@ -736,6 +750,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                     will be treated as a "Replicated" MergedLinear.
         padding_size: Extra output rows on each TP rank, appended after the
             real output_sizes. These rows are zeroed and are not checkpoint shards.
+        tp_group: Weight sharding group for callers that gather inputs themselves.
+            Requires local outputs (gather_output=False).
 
     """
 
@@ -753,10 +769,13 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        tp_group: GroupCoordinator | None = None,
     ):
         self.padding_size = padding_size
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_group is not None and gather_output:
+            raise ValueError("A custom TP group requires local column outputs.")
+        self.weight_tp_group = tp_group
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(tp_group, disable_tp)
         self.output_sizes = output_sizes
         if padding_size:
             self.output_sizes = output_sizes + [padding_size * self.tp_size]
@@ -774,6 +793,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1716,6 +1737,8 @@ class RowParallelLinear(LinearBase):
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        tp_group: Weight sharding group for callers that reduce outputs themselves.
+            Requires reduce_results=False.
 
     """
 
@@ -1735,10 +1758,13 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        if tp_group is not None and reduce_results:
+            raise ValueError("A custom TP group requires local row outputs.")
+        self.weight_tp_group = tp_group
+        self.tp_rank, self.tp_size = _linear_tp_rank_and_size(tp_group, disable_tp)
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1753,6 +1779,8 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
 
         self.input_is_parallel = input_is_parallel

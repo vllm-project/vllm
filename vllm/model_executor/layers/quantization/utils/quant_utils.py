@@ -50,16 +50,17 @@ def weight_amax(
     return torch.maximum(lo.abs(), hi.abs())
 
 
-def amax_for_tp_weight_quant(amax: torch.Tensor, is_sharded: bool) -> torch.Tensor:
+def amax_for_tp_weight_quant(
+    amax: torch.Tensor, is_sharded: bool, *, layer: torch.nn.Module | None = None
+) -> torch.Tensor:
     """Reduce a weight `amax` over the TP group when the weight is sharded
     along a dim the `amax` reduces over, so each shard derives the same scale
     it would as part of the whole weight.
     """
     if is_sharded:
+        group = getattr(layer, "weight_tp_group", None) or get_tp_group()
         torch.distributed.all_reduce(
-            amax,
-            op=torch.distributed.ReduceOp.MAX,
-            group=get_tp_group().device_group,
+            amax, op=torch.distributed.ReduceOp.MAX, group=group.device_group
         )
     return amax
 

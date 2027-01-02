@@ -45,6 +45,9 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    shared_expert_linear_kwargs,
+)
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -95,9 +98,13 @@ class Qwen3MoeMLP(nn.Module):
         is_sequence_parallel: bool = False,
         disable_tp: bool = False,
         prefix: str = "",
+        *,
+        is_shared_expert: bool = False,
     ) -> None:
         super().__init__()
-        disable_tp = disable_tp or is_sequence_parallel
+        tp_kwargs = shared_expert_linear_kwargs(intermediate_size, is_shared_expert)
+        self.shared_expert_tp = bool(tp_kwargs)
+        disable_tp = disable_tp or (is_sequence_parallel and not tp_kwargs)
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
@@ -105,6 +112,7 @@ class Qwen3MoeMLP(nn.Module):
             quant_config=quant_config,
             disable_tp=disable_tp,
             prefix=f"{prefix}.gate_up_proj",
+            **tp_kwargs,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -114,6 +122,7 @@ class Qwen3MoeMLP(nn.Module):
             reduce_results=reduce_results,
             disable_tp=disable_tp,
             prefix=f"{prefix}.down_proj",
+            **tp_kwargs,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -198,6 +207,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
                 reduce_results=False,
                 expert_gate=self.shared_expert_gate,
                 prefix=f"{prefix}.shared_expert",
+                is_shared_expert=True,
             )
         else:
             self.shared_expert_gate = None

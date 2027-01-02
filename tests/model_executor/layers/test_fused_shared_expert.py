@@ -14,9 +14,10 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
-from transformers import MiniMaxM3VLTextConfig, Qwen3_5MoeTextConfig
+from transformers import DeepseekV2Config, MiniMaxM3VLTextConfig, Qwen3_5MoeTextConfig
 
 import vllm.config as vllm_config_module
+from tests.config_utils import create_test_vllm_config
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import (
     KernelConfig,
@@ -509,10 +510,11 @@ def test_resolve_layer_fused_shared_expert_passes_module_prefixes(
 
 
 @pytest.mark.parametrize(
-    ("reason", "enable_ep"),
+    ("reason", "enable_ep", "shared_tp"),
     [
-        ("shared experts are excluded", False),
-        ("expert parallelism is enabled", True),
+        ("shared experts are excluded", False, False),
+        ("expert parallelism is enabled", True, False),
+        ("-tp.shared_expert requires a separate shared expert", False, True),
     ],
 )
 def test_resolve_layer_fused_shared_expert_logs_skip_reason(
@@ -520,6 +522,7 @@ def test_resolve_layer_fused_shared_expert_logs_skip_reason(
     caplog: pytest.LogCaptureFixture,
     reason: str,
     enable_ep: bool,
+    shared_tp: bool,
 ) -> None:
     monkeypatch.setattr(
         fused_moe_utils.rocm_aiter_ops,
@@ -529,19 +532,25 @@ def test_resolve_layer_fused_shared_expert_logs_skip_reason(
     monkeypatch.setattr(
         fused_moe_utils,
         "is_shared_expert_quant_fse_compatible",
-        lambda *_, **__: (False, reason),
+        lambda *_, **__: (False, "shared experts are excluded"),
     )
-    monkeypatch.setattr(
-        "vllm.config.get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(enable_expert_parallel=enable_ep)
+    config = create_test_vllm_config(
+        DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            n_routed_experts=8,
+            n_shared_experts=1,
+        ),
+        parallel_config=ParallelConfig(
+            enable_expert_parallel=enable_ep,
+            tensor_parallel_group_sizes={"shared_expert": 1} if shared_tp else {},
         ),
     )
     _print_warning_once.cache_clear()
 
-    assert not fused_moe_utils.resolve_layer_fused_shared_expert(
-        ExpertsInt8Config(), "model.layers.0.mlp", disable_under_ep=enable_ep
-    )
+    with set_current_vllm_config(config):
+        assert not fused_moe_utils.resolve_layer_fused_shared_expert(
+            ExpertsInt8Config(), "model.layers.0.mlp", disable_under_ep=enable_ep
+        )
     assert reason in caplog.text
 
 

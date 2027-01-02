@@ -46,6 +46,9 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    shared_expert_linear_kwargs,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -87,14 +90,19 @@ class Glm4MoeMLP(nn.Module):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        *,
+        is_shared_expert: bool = False,
     ) -> None:
         super().__init__()
+        tp_kwargs = shared_expert_linear_kwargs(intermediate_size, is_shared_expert)
+        self.shared_expert_tp = bool(tp_kwargs)
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
+            **tp_kwargs,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -103,6 +111,7 @@ class Glm4MoeMLP(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
+            **tp_kwargs,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -179,6 +188,7 @@ class Glm4MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                is_shared_expert=True,
             )
 
         self.experts = FusedMoEFactory(
