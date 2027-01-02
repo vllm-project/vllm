@@ -11,7 +11,9 @@ Imports of `ray` / `requests` are deferred to call time so this module is
 importable without those packages installed.
 """
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable
+from itertools import chain
+from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -60,6 +62,36 @@ def _json_safe_update_payload(
     if isinstance(update_info, list):
         return [_json_safe_update_info(info) for info in update_info]
     return _json_safe_update_info(update_info)
+
+
+def _needs_draft_check(
+    model: "WeightCheckerModel", baseline: dict[str, str] | None
+) -> bool:
+    if model == "target":
+        return False
+
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
+
+    if model not in get_args(WeightCheckerModel):
+        raise ValueError(f"Unknown weight checker model: {model!r}")
+    return baseline is not None
+
+
+def _raise_on_weight_checker_conflict(conflicts: Iterable[str | None]) -> None:
+    if conflict := next(filter(None, conflicts), None):
+        raise RuntimeError(conflict)
+
+
+def _verify_weight_checksums(
+    workers: Iterable[dict[str, str]], baseline: dict[str, str]
+) -> None:
+    from vllm.model_executor.model_loader import weight_checksum
+
+    actual = weight_checksum.merge(workers)
+    if mismatches := weight_checksum.mismatches(actual, baseline):
+        raise RuntimeError(
+            f"{len(mismatches)} weights differ from the baseline: {mismatches[:5]}"
+        )
 
 
 class HTTPVLLMWeightSyncClient:
@@ -231,14 +263,36 @@ class RayVLLMWeightSyncClient:
         request = WeightTransferUpdateRequest(update_info=update_info)
         ray.get([h.update_weights.remote(request) for h in self.handles])
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+        model: "WeightCheckerModel" = "target",
+    ) -> None:
+        """Finish the update and raise if the weights differ from `baseline`."""
         import ray
+
+        if _needs_draft_check(model, baseline):
+            conflicts = ray.get(
+                [
+                    h.collective_rpc.remote(
+                        "weight_checker_conflict", args=(model, False)
+                    )
+                    for h in self.handles
+                ]
+            )
+            _raise_on_weight_checker_conflict(chain.from_iterable(conflicts))
 
         ray.get([h.finish_weight_update.remote() for h in self.handles])
         if weight_version is not None:
             ray.get(
                 [h.update_weight_version.remote(weight_version) for h in self.handles]
             )
+        if baseline is not None:
+            actor_checksums = ray.get(
+                [h.compute_weight_checksums.remote(model) for h in self.handles]
+            )
+            _verify_weight_checksums(chain.from_iterable(actor_checksums), baseline)
 
 
 class LLMWeightSyncClient:
@@ -262,8 +316,22 @@ class LLMWeightSyncClient:
     def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self.llm.stage_weights({"update_info": update_info})
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+        model: "WeightCheckerModel" = "target",
+    ) -> None:
+        """Finish the update and raise if the weights differ from `baseline`."""
+        if _needs_draft_check(model, baseline):
+            conflicts = self.llm.collective_rpc(
+                "weight_checker_conflict", args=(model, False)
+            )
+            _raise_on_weight_checker_conflict(conflicts)
+
         self.llm.finish_weight_update(weight_version)
+        if baseline is not None:
+            _verify_weight_checksums(self.llm.compute_weight_checksums(model), baseline)
 
     # The `LLM` runs in the caller's thread, so it never generates during a sync.
     def pause_generation(

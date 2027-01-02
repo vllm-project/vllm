@@ -19,7 +19,7 @@ from contextlib import ExitStack, nullcontext
 from functools import cached_property
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pybase64 as base64
 import pytest
@@ -34,6 +34,7 @@ from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer import (
     HTTPVLLMWeightSyncClient,
+    LLMWeightSyncClient,
     ModuleSource,
     ParamMeta,
     RayVLLMWeightSyncClient,
@@ -2417,6 +2418,119 @@ class TestTrainerClients:
 
         client.shutdown_weight_transfer_engine()
         handle.shutdown_weight_transfer_engine.remote.assert_called_once_with()
+
+    def test_ray_client_finish_without_baseline(self, monkeypatch):
+        handles = [Mock(), Mock()]
+        wait = Mock()
+        monkeypatch.setattr(ray, "get", wait)
+
+        RayVLLMWeightSyncClient(handles).finish_weight_update(model="draft")
+
+        wait.assert_called_once_with(
+            [h.finish_weight_update.remote.return_value for h in handles]
+        )
+        for handle in handles:
+            handle.collective_rpc.remote.assert_not_called()
+            handle.compute_weight_checksums.remote.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("second_checksums", "outcome"),
+        [
+            ({"dp1:w": "b"}, nullcontext()),
+            ({"dp1:w": "c"}, pytest.raises(RuntimeError, match=r"\['dp1:w'\]")),
+            ({}, pytest.raises(RuntimeError, match=r"\['dp1:w'\]")),
+            (
+                {"dp1:w": "b", "dp1:x": "c"},
+                pytest.raises(RuntimeError, match=r"\['dp1:x'\]"),
+            ),
+            ({"dp0:w": "a"}, pytest.raises(RuntimeError, match="Duplicate.*dp0:w")),
+        ],
+        ids=["match", "mismatch", "missing", "unexpected", "duplicate"],
+    )
+    def test_ray_client_finish_verifies_actor_checksums(
+        self, monkeypatch, second_checksums, outcome
+    ):
+        handles = [Mock(), Mock()]
+        finish_refs = [h.finish_weight_update.remote.return_value for h in handles]
+        checksum_refs = [
+            h.compute_weight_checksums.remote.return_value for h in handles
+        ]
+
+        def get(refs):
+            if refs == finish_refs:
+                for h in handles:
+                    h.compute_weight_checksums.remote.assert_not_called()
+                return [None, None]
+            assert refs == checksum_refs
+            return [[{"dp0:w": "a"}, {"dp0:x": "x"}], [second_checksums]]
+
+        wait = Mock(side_effect=get)
+        monkeypatch.setattr(ray, "get", wait)
+        with outcome:
+            RayVLLMWeightSyncClient(handles).finish_weight_update(
+                baseline={"dp0:w": "a", "dp0:x": "x", "dp1:w": "b"}
+            )
+        assert wait.call_args_list == [call(finish_refs), call(checksum_refs)]
+
+    @pytest.mark.parametrize("conflict", [None, "no draft model"])
+    def test_ray_client_finish_checks_all_actors_first(self, monkeypatch, conflict):
+        handles = [Mock(), Mock()]
+        baseline = {"dp0:w": "a", "draft:dp1:w": "b"}
+        checksums = [[{"dp0:w": "a"}], [{}, {"draft:dp1:w": "b"}]]
+        checks = [h.collective_rpc.remote.return_value for h in handles]
+        wait = Mock(side_effect=[[[None], [None, conflict]], [None, None], checksums])
+        monkeypatch.setattr(ray, "get", wait)
+
+        with pytest.raises(RuntimeError, match=conflict) if conflict else nullcontext():
+            RayVLLMWeightSyncClient(handles).finish_weight_update(
+                baseline=baseline, model="both"
+            )
+        assert wait.call_args_list[0] == call(checks)
+        for h in handles:
+            h.collective_rpc.remote.assert_called_once_with(
+                "weight_checker_conflict", args=("both", False)
+            )
+            if conflict:
+                h.finish_weight_update.remote.assert_not_called()
+                h.compute_weight_checksums.remote.assert_not_called()
+            else:
+                h.compute_weight_checksums.remote.assert_called_once_with("both")
+
+    def test_llm_client_finish(self):
+        from vllm.entrypoints.rl.offline import RLOfflineMixin
+
+        engine = Mock()
+
+        class Rollout(RLOfflineMixin):
+            collective_rpc = engine.collective_rpc
+
+        llm = Rollout()
+        llm.llm_engine = engine
+        client = LLMWeightSyncClient(llm)
+        client.finish_weight_update("step-1", model="draft")
+        assert engine.mock_calls == [call.finish_weight_update("step-1")]
+
+        baseline = {"draft:tp0:w": "a"}
+        engine.collective_rpc.side_effect = [[None], [baseline]]
+        client.finish_weight_update("step-2", baseline=baseline, model="draft")
+        assert engine.mock_calls[1:] == [
+            call.collective_rpc("weight_checker_conflict", args=("draft", False)),
+            call.finish_weight_update("step-2"),
+            call.collective_rpc("compute_weight_checksums", args=("draft",)),
+        ]
+
+        engine.collective_rpc.side_effect = [[{"tp0:w": "a"}]]
+        with pytest.raises(RuntimeError, match=r"\['tp0:w'\]"):
+            client.finish_weight_update("step-3", baseline={})
+
+    @pytest.mark.parametrize(
+        "client_cls", [RayVLLMWeightSyncClient, LLMWeightSyncClient]
+    )
+    def test_client_finish_rejects_unknown_model(self, client_cls):
+        handle = Mock()
+        with pytest.raises(ValueError, match="drfat"):
+            client_cls(handle).finish_weight_update(baseline={}, model="drfat")
+        assert not handle.mock_calls
 
     def test_http_client_pickles_ipc_handles_for_json(self, monkeypatch):
         """HTTP update_weights must encode raw ipc_handles as a base64 pickle."""
