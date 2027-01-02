@@ -14,7 +14,9 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.determinism.batch_invariant_configs import (
+    allow_hopper_moe_tuned_config,
     get_batch_invariant_moe_config,
+    is_batch_invariant_moe_tuned_table,
 )
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
@@ -1550,6 +1552,10 @@ def get_moe_configs(
     block_n: int | None = None,
     block_k: int | None = None,
     down_moe: bool = False,
+    activation_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    hidden_dim: int | None = None,
+    is_quantized: bool = True,
 ) -> dict[int, Any] | None:
     """Return optimized configurations for the fused MoE kernel.
 
@@ -1559,14 +1565,38 @@ def get_moe_configs(
     be picked and the associated configuration chosen to invoke the kernel.
     A down-projection config is optional and uses a separate `_down.json` file.
     """
-    # Avoid optimizing for the batch invariant case. Use default config
-    if envs.VLLM_BATCH_INVARIANT:
+    if envs.VLLM_BATCH_INVARIANT and not allow_hopper_moe_tuned_config(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        down_moe,
+        activation_dtype=activation_dtype,
+        weight_dtype=weight_dtype,
+        hidden_dim=hidden_dim,
+        is_quantized=is_quantized,
+    ):
         return None
 
     # First look up if an optimized configuration is available in the configs
     # directory
     block_shape = [block_n, block_k] if block_n and block_k else None
     json_file_name = get_config_file_name(E, N, dtype, block_shape)
+    if envs.VLLM_BATCH_INVARIANT and not allow_hopper_moe_tuned_config(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        down_moe,
+        json_file_name,
+        activation_dtype=activation_dtype,
+        weight_dtype=weight_dtype,
+        hidden_dim=hidden_dim,
+        is_quantized=is_quantized,
+    ):
+        return None
     if down_moe:
         json_file_name = json_file_name.removesuffix(".json") + "_down.json"
 
@@ -1574,7 +1604,7 @@ def get_moe_configs(
 
     # note that we prioritize user defined config
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
-    if user_defined_config_folder is not None:
+    if user_defined_config_folder is not None and not envs.VLLM_BATCH_INVARIANT:
         user_defined_config_file_path = os.path.join(
             user_defined_config_folder, json_file_name
         )
@@ -1597,6 +1627,10 @@ def get_moe_configs(
                 tuned_config = json.load(f)
                 # Delete triton_version from tuned_config
                 tuned_config.pop("triton_version", None)
+                if envs.VLLM_BATCH_INVARIANT and not is_batch_invariant_moe_tuned_table(
+                    tuned_config
+                ):
+                    return None
                 return {int(key): val for key, val in tuned_config.items()}
 
     # If no optimized configuration is available, we will use the default
@@ -1902,6 +1936,10 @@ def _get_configured_moe_config(
     dtype: str | None,
     M: int,
     block_shape: list[int] | None = None,
+    *,
+    activation_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    is_quantized: bool = True,
 ) -> dict[str, int] | None:
     """Config from an override or a tuned file, or None if neither applies."""
     from vllm.model_executor.layers.fused_moe import get_config
@@ -1911,9 +1949,20 @@ def _get_configured_moe_config(
         return override_config
 
     E, N = _moe_config_shape(w2_shape, dtype)
+    hidden_dim = w2_shape[1] if len(w2_shape) >= 2 else None
     block_n = block_shape[0] if block_shape else 0
     block_k = block_shape[1] if block_shape else 0
-    configs = get_moe_configs(E, N, dtype, block_n, block_k)
+    configs = get_moe_configs(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        activation_dtype=activation_dtype,
+        weight_dtype=weight_dtype,
+        hidden_dim=hidden_dim,
+        is_quantized=is_quantized,
+    )
     if configs:
         # Pick the config tuned for the closest batch size
         return configs[min(configs.keys(), key=lambda x: abs(x - M))]
@@ -1925,13 +1974,28 @@ def has_configured_moe_config(
     dtype: str | None,
     M: int,
     block_shape: list[int] | None = None,
+    *,
+    activation_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    is_quantized: bool = True,
 ) -> bool:
     """Whether try_get_optimal_moe_config resolves to an override or a tuned config.
 
     False means it falls back to get_default_config, so a caller whose layout that
     heuristic does not model may adjust the tiles it returns.
     """
-    return _get_configured_moe_config(w2_shape, dtype, M, block_shape) is not None
+    return (
+        _get_configured_moe_config(
+            w2_shape,
+            dtype,
+            M,
+            block_shape,
+            activation_dtype=activation_dtype,
+            weight_dtype=weight_dtype,
+            is_quantized=is_quantized,
+        )
+        is not None
+    )
 
 
 def try_get_optimal_moe_config(
@@ -1942,8 +2006,20 @@ def try_get_optimal_moe_config(
     M: int,
     block_shape: list[int] | None = None,
     has_zp: bool = False,
+    *,
+    activation_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    is_quantized: bool = True,
 ) -> dict[str, int]:
-    config = _get_configured_moe_config(w2_shape, dtype, M, block_shape)
+    config = _get_configured_moe_config(
+        w2_shape,
+        dtype,
+        M,
+        block_shape,
+        activation_dtype=activation_dtype,
+        weight_dtype=weight_dtype,
+        is_quantized=is_quantized,
+    )
     if config is None:
         E, N = _moe_config_shape(w2_shape, dtype)
         K = w1_shape[2] * 2 if dtype == "int4_w4a16" else w1_shape[2]
@@ -2243,6 +2319,14 @@ def fused_experts_impl(
         use_int8_w8a8=use_int8_w8a8,
     )
 
+    is_quantized = bool(
+        use_fp8_w8a8
+        or use_int8_w8a8
+        or use_int8_w8a16
+        or use_int4_w4a16
+        or ocp_mx_scheme is not None
+    )
+    weight_dtype = w1.dtype if w1.dtype == w2.dtype else None
     get_config_func = functools.partial(
         try_get_optimal_moe_config,
         w1.size(),
@@ -2251,6 +2335,9 @@ def fused_experts_impl(
         config_dtype,
         block_shape=block_shape,
         has_zp=w1_zp is not None,
+        activation_dtype=hidden_states.dtype,
+        weight_dtype=weight_dtype,
+        is_quantized=is_quantized,
     )
 
     config = get_config_func(M)

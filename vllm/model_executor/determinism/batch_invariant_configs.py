@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -1507,6 +1507,87 @@ _BATCH_INVARIANT_MOE_CONFIGS: dict[
     ),
     ("hopper", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(64, 128, 128, 4, 3),
 }
+
+HOPPER_DETERMINISTIC_INDUCTOR_CONFIG = {
+    "deterministic": True,
+    "max_autotune": False,
+    "max_autotune_pointwise": False,
+    "max_autotune_gemm": False,
+    "coordinate_descent_tuning": False,
+    "triton.autotune_pointwise": False,
+}
+
+
+_HOPPER_NATIVE_DISPATCH: bool | None = None
+
+
+def supports_hopper_native_dispatch() -> bool:
+    """Return whether the worker runs on Hopper (SM90)."""
+    global _HOPPER_NATIVE_DISPATCH
+    if _HOPPER_NATIVE_DISPATCH is None:
+        _HOPPER_NATIVE_DISPATCH = (
+            current_platform.is_cuda() and current_platform.is_device_capability((9, 0))
+        )
+    return _HOPPER_NATIVE_DISPATCH
+
+
+def use_hopper_native_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> bool:
+    # Narrow projections can switch to GEMV at M=1 even with split-K disabled.
+    # Broad N >= 128, N % 8 == K % 8 == 0 eligibility requires SM90 raw uint16
+    # parity verification across M, boundary N, K, strided/contiguous, and
+    # eager/compiled paths (see test_hopper_native_dispatch.py).
+    n, k = weight.shape
+    return (
+        supports_hopper_native_dispatch()
+        and bias is None
+        and x.dtype == weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and n >= 128
+        and n % 8 == k % 8 == 0
+    )
+
+
+def allow_hopper_moe_tuned_config(
+    E: int,
+    N: int,
+    dtype: str | None,
+    block_n: int | None,
+    block_k: int | None,
+    down_moe: bool,
+    json_file_name: str | None = None,
+    *,
+    activation_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    hidden_dim: int | None = None,
+    is_quantized: bool = True,
+) -> bool:
+    # Strictly gated to the validated H200 unquantized BF16 Qwen3-30B-A3B shape
+    # (E=128, N=768, K=2048). Note: _get_config_dtype_str() maps FP16 and OCP MX
+    # emulation paths to None, so callers must pass actual activation/weight
+    # dtypes, hidden_dim (K), and is_quantized; missing metadata fails closed.
+    # Validated toolchain caveat: CUDA 13.x / PyTorch 2.14 / Triton on H200
+    # where all entries use SPLIT_K=1 and SM90 WGMMA BF16 tl.dot lowers with
+    # sequential k=16 accumulation across BLOCK_SIZE_K.
+    return (
+        supports_hopper_native_dispatch()
+        and dtype is None
+        and not is_quantized
+        and activation_dtype == torch.bfloat16
+        and weight_dtype == torch.bfloat16
+        and hidden_dim == 2048
+        and not block_n
+        and not block_k
+        and not down_moe
+        and (E, N) == (128, 768)
+        and (json_file_name is None or json_file_name.endswith("NVIDIA_H200.json"))
+    )
+
+
+def is_batch_invariant_moe_tuned_table(tuned_config: dict[str, Any]) -> bool:
+    return all(tile.get("SPLIT_K", 1) == 1 for tile in tuned_config.values())
+
 
 # Shapes without a tuned entry keep this fixed config.
 _BATCH_INVARIANT_MOE_DEFAULT_CONFIG: dict[str, int] = {

@@ -19,7 +19,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
-    linear_batch_invariant,
+    linear_batch_invariant_dispatch,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -84,7 +84,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
-            return linear_batch_invariant(x, layer.weight, bias)
+            return linear_batch_invariant_dispatch(x, layer.weight, bias)
         if current_platform.is_cpu() and getattr(layer, "cpu_linear", None) is None:
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
