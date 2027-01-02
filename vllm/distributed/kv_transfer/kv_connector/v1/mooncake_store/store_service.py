@@ -54,6 +54,71 @@ class MooncakeStoreService:
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
 
+    def put_session_start(
+        self, keys: list[str], sizes: list[int], replicate_config: Any
+    ) -> list[int]:
+        results = self.store.batch_put_session_start(keys, sizes, replicate_config)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def put_ranges(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        dst_offsets: list[list[int]],
+    ) -> list[int]:
+        results = self.store.batch_put_from_multi_buffer_ranges(
+            keys, addrs, sizes, dst_offsets
+        )
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def put_session_end(self, keys: list[str]) -> list[int]:
+        results = self.store.batch_put_session_end(keys)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def put_session_revoke(self, keys: list[str]) -> list[int]:
+        results = self.store.batch_put_session_revoke(keys)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def get_session_start(self, keys: list[str]) -> list[int]:
+        results = self.store.batch_get_session_start(keys)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def get_ranges(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        src_offsets: list[list[int]],
+    ) -> list[int]:
+        get_ranges_fn = getattr(
+            self.store, "batch_get_into_multi_buffer_ranges", None
+        ) or getattr(self.store, "batch_get_from_multi_buffer_ranges", None)
+        if get_ranges_fn is None:
+            raise AttributeError(
+                "MooncakeDistributedStore does not provide multi-buffer range GET"
+            )
+        results = get_ranges_fn(keys, addrs, sizes, src_offsets)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
+    def get_session_end(self, keys: list[str]) -> list[int]:
+        results = self.store.batch_get_session_end(keys)
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
     def lookup_exists(
         self, keys: list[str], exists_fn: Callable[[list[str]], list[int]]
     ) -> list[int]:
