@@ -3,6 +3,8 @@
 """A layer that compute logits from hidden_stats."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 
 import torch
@@ -10,6 +12,7 @@ import torch.nn.functional as F
 
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
+    GroupCoordinator,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_gather,
 )
@@ -20,6 +23,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.layers.vocab_parallel_exchange import return_vocab_columns
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 
@@ -51,6 +55,34 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+_step_lmhead_capacity: ContextVar[int | None] = ContextVar(
+    "step_lmhead_capacity", default=None
+)
+
+
+def get_lmhead_step_capacity() -> int | None:
+    """The agreed projection row count for this step."""
+    return _step_lmhead_capacity.get()
+
+
+@contextmanager
+def lmhead_step_capacity_context(capacity: int | None):
+    """Publish the DP-agreed LM-head row count for the current step."""
+    token = _step_lmhead_capacity.set(capacity)
+    try:
+        yield
+    finally:
+        _step_lmhead_capacity.reset(token)
+
+
+def _all_gather(lm_head: VocabParallelEmbedding, x: torch.Tensor) -> torch.Tensor:
+    """Concatenate `x`'s last dim across the ranks that shard `lm_head`."""
+    parallel_group: GroupCoordinator | None = getattr(lm_head, "parallel_group", None)
+    if parallel_group is not None:
+        return parallel_group.all_gather(x.contiguous(), dim=-1)
+    return tensor_model_parallel_all_gather(x, dim=-1)
 
 
 # --8<-- [start:logits_processor]
@@ -188,6 +220,33 @@ class LogitsProcessor(PluggableLayer):
             embedding_bias.to(self.head_dtype) if embedding_bias is not None else None,
         )
 
+    def _project_vocab_shard(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden: torch.Tensor,
+        embedding_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        dp_group = lm_head.dp_group
+        width = lm_head.org_vocab_size_padded // lm_head.tp_size
+        if dp_group is not None and dp_group.world_size > 1:
+            capacity = get_lmhead_step_capacity()
+            capacity = lm_head.lmhead_max_rows if capacity is None else max(1, capacity)
+            rows = hidden.shape[0]
+            if rows > capacity:
+                raise ValueError(
+                    f"LM head row count ({rows}) exceeds DP exchange capacity "
+                    f"({capacity})."
+                )
+            if rows < capacity:
+                hidden = F.pad(hidden, (0, 0, 0, capacity - rows))
+            hidden = dp_group.all_gather(hidden.contiguous(), dim=0)
+        elif not hidden.shape[0]:
+            # All PCP x TP peers have zero rows. Skip empty GEMM kernels.
+            return hidden.new_empty((0, width), dtype=self.head_dtype or hidden.dtype)
+        logits = self._apply_head(lm_head, hidden, embedding_bias)
+        # Added vocabulary rows, if present, follow the base rows on each shard.
+        return logits[..., :width]
+
     def _get_logits(
         self,
         hidden_states: torch.Tensor,
@@ -195,16 +254,30 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
-        # Get the logits for the next tokens.
+        if getattr(lm_head, "use_vocab_group", False) and not skip_gather:
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            columns = self._project_vocab_shard(lm_head, flat, embedding_bias)
+            assert lm_head.parallel_group is not None
+            logits = return_vocab_columns(
+                columns,
+                flat.shape[0],
+                lm_head.parallel_group,
+                lm_head.dp_group,
+                lm_head.pcp_tp_group,
+            )
+            return logits[..., : self.org_vocab_size].view(
+                *hidden_states.shape[:-1], self.org_vocab_size
+            )
+
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if skip_gather:
             return logits
 
-        # Gather logits for TP
-        if lm_head.tp_size > 1:
+        if getattr(lm_head, "parallel_group", None) is not None:
+            logits = _all_gather(lm_head, logits)
+        elif lm_head.tp_size > 1:
             logits = self._gather_logits(logits)
 
-        # Remove paddings in vocab (if any).
         if logits is not None:
             logits = logits[..., : self.org_vocab_size]
         return logits
@@ -230,7 +303,7 @@ class LogitsProcessor(PluggableLayer):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Vocab-parallel argmax without all-gathering full logits.
+        """Argmax over the full vocabulary, using local reduction for native TP.
 
         Each TP rank computes local argmax, then only the (value, index) pairs
         are gathered and reduced. Communication: O(batch * 2 * tp_size) vs
@@ -242,6 +315,10 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
         tp_size = lm_head.tp_size
+        if getattr(lm_head, "use_vocab_group", False):
+            logits = self.forward(lm_head, hidden_states, embedding_bias)
+            assert logits is not None
+            return logits.argmax(dim=-1)
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         # In place, so that no second logits-sized tensor is live.
@@ -267,7 +344,7 @@ class LogitsProcessor(PluggableLayer):
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
         # [batch, 2] -> [batch, 2 * tp_size]
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        gathered = _all_gather(lm_head, local_pair)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
@@ -283,7 +360,7 @@ class LogitsProcessor(PluggableLayer):
         *,
         return_log_probs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Vocab-parallel top-k without all-gathering full logits.
+        """Top-k over the full vocabulary, using local reduction for native TP.
 
         The `get_top_tokens` reduction widened from one token to k, returning
         the values as well as the global ids. Communication is
@@ -300,6 +377,34 @@ class LogitsProcessor(PluggableLayer):
                 "The local top-k reduction optimization is not supported for "
                 "non-positive logit scaling factors."
             )
+        if getattr(lm_head, "use_vocab_group", False):
+            if not 0 <= k <= self.org_vocab_size:
+                raise ValueError(
+                    f"k={k} exceeds vocabulary size {self.org_vocab_size}."
+                )
+            logits = (
+                self.forward(lm_head, hidden_states, embedding_bias)
+                if return_log_probs
+                else self._get_logits(hidden_states, lm_head, embedding_bias)
+            )
+            assert logits is not None
+            shape = (*hidden_states.shape[:-1], k)
+            flat = logits.reshape(-1, self.org_vocab_size)
+            if not flat.shape[0] or not k:
+                return (
+                    logits.new_empty(shape, dtype=torch.long),
+                    logits.new_empty(shape, dtype=torch.float32),
+                )
+            if return_log_probs:
+                flat = F.log_softmax(flat.float(), dim=-1)
+            values, ids = _topk(flat, k)
+            values = values.float()
+            if not return_log_probs:
+                if self.scale != 1.0:
+                    values *= self.scale
+                if self.soft_cap is not None:
+                    values = torch.tanh(values / self.soft_cap) * self.soft_cap
+            return ids.long().view(shape), values.view(shape)
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:
@@ -314,7 +419,7 @@ class LogitsProcessor(PluggableLayer):
             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
             if lm_head.tp_size > 1:
                 log_partition = torch.logsumexp(
-                    tensor_model_parallel_all_gather(log_partition, dim=-1),
+                    _all_gather(lm_head, log_partition),
                     dim=-1,
                     keepdim=True,
                 )
@@ -324,8 +429,8 @@ class LogitsProcessor(PluggableLayer):
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            values = _all_gather(lm_head, values)
+            ids = _all_gather(lm_head, ids)
             values, selected = _topk(values, k)
             ids = ids.gather(-1, selected)
 

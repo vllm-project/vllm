@@ -11,7 +11,7 @@ from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
-from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+from vllm.v1.worker.dp_utils import dp_group_capacity, should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
@@ -44,6 +44,24 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # PCP can dispatch only a subset of requests. Sampling and draft queries
+    # run on the restored batch, so their bounds must survive that partition.
+    vocab_num_reqs: int | None = None
+    vocab_logits_across_dp: torch.Tensor | None = None
+
+    @property
+    def draft_num_reqs(self) -> int:
+        """Drafters operate on the batch restored after PCP dispatch."""
+        return self.vocab_num_reqs if self.vocab_num_reqs is not None else self.num_reqs
+
+    def max_tokens(self, dp_rank: int, group_size: int) -> int:
+        """Common stride for a contiguous subgroup of DP replicas."""
+        return dp_group_capacity(self.num_tokens_across_dp, dp_rank, group_size)
+
+    def max_logits(self, dp_rank: int, group_size: int) -> int | None:
+        if self.vocab_logits_across_dp is None:
+            return None
+        return dp_group_capacity(self.vocab_logits_across_dp, dp_rank, group_size)
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +78,19 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    vocab_num_reqs: int | None = None,
+    vocab_num_logits: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    # Piggyback the host-side counts on the existing DP collective.
+    sync_vocab = vocab_num_reqs is not None
+    tensor = torch.zeros(
+        9 if sync_vocab else 7, dp_size, dtype=torch.int32, device="cpu"
+    )
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,6 +98,10 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    if sync_vocab:
+        assert vocab_num_reqs is not None and vocab_num_logits is not None
+        tensor[7][dp_rank] = vocab_num_reqs
+        tensor[8][dp_rank] = vocab_num_logits
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -125,6 +153,11 @@ def sync_cudagraph_and_dp_padding(
         return synced_desc, None
 
     synced_num_reqs = int(num_reqs_across_dp.max())
+    vocab_logits_across_dp = None
+    if sync_vocab:
+        vocab_num_reqs = int(tensor[7].max())
+        # Keep the full vector so disjoint LM groups can pad independently.
+        vocab_logits_across_dp = tensor[8]
     if torch.all(allow_ubatching_across_dp == 1):
         # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
@@ -181,6 +214,8 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                vocab_num_reqs=vocab_num_reqs,
+                vocab_logits_across_dp=vocab_logits_across_dp,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -208,6 +243,8 @@ def sync_cudagraph_and_dp_padding(
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                vocab_num_reqs=vocab_num_reqs,
+                vocab_logits_across_dp=vocab_logits_across_dp,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -225,6 +262,8 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            vocab_num_reqs=vocab_num_reqs,
+            vocab_logits_across_dp=vocab_logits_across_dp,
         ),
     )
 
@@ -244,6 +283,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    vocab_num_reqs: int | None = None,
+    vocab_num_logits: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +325,8 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        vocab_num_reqs: Requests before PCP dispatch, when sharing the vocabulary.
+        vocab_num_logits: Target sampling rows, including scheduled draft tokens.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -366,4 +409,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        vocab_num_reqs=vocab_num_reqs,
+        vocab_num_logits=vocab_num_logits,
     )
