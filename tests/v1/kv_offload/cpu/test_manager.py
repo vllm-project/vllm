@@ -46,6 +46,11 @@ def make_req_context(
     )
 
 
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
+
 _EMPTY_REQ_CTX = make_req_context()
 
 
@@ -248,6 +253,38 @@ def test_store_completed_after_finish_keeps_its_positions():
 
     [event] = result.events
     assert event.positions == [16, 32]
+
+
+def test_late_store_of_a_reused_request_id_keeps_its_positions():
+    """A store of a finished request completes with a store of the request that
+    reuses its ID, and each reports its own keys and positions."""
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    trigger = StoreTrigger.ON_COMPUTE
+    old_key, new_key = to_keys([1, 2])
+    old = make_req_context("req")
+    manager.on_new_request(old)
+    manager.on_request_keys([old_key], [16], old)
+    manager.prepare_store([old_key], [16], old, trigger=trigger)
+    manager.on_request_finished(old)
+    new = make_req_context("req")
+    manager.on_new_request(new)
+    manager.on_request_keys([new_key], [32], new)
+    manager.prepare_store([new_key], [32], new, trigger=trigger)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer([new_key], [32], new, trigger=trigger),
+                CompletedTransfer([old_key], [16], old, trigger=trigger),
+            ]
+        )
+    )
+
+    assert [(event.keys, event.positions) for event in result.events] == [
+        ([new_key], [32]),
+        ([old_key], [16]),
+    ]
+    assert list(manager.lookup([old_key, new_key], new)) == [LookupResult.HIT] * 2
 
 
 def test_on_step_end_reports_the_stored_events_and_stats():

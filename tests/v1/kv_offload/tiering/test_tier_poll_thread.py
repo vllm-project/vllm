@@ -47,6 +47,11 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from .test_tiering_offloading import _mock_mmap_region
 
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
+
 _CTX = ReqContext(req_id="test")
 _EMPTY_SCHEDULE_END = ScheduleEndContext(
     new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()

@@ -7,6 +7,7 @@ from collections.abc import Sized
 from types import SimpleNamespace
 from typing import Any
 
+from tests.v1.kv_offload.manager_calls import manager_calls  # noqa: F401
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,

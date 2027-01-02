@@ -53,7 +53,11 @@ from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import RequestStatus
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [
+    pytest.mark.cpu_test,
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
 
 
 class _RecordingCPUManager(CPUOffloadingManager):

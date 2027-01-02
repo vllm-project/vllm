@@ -47,6 +47,8 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+pytestmark = pytest.mark.skip_global_cleanup
+
 _BP_EMA_ALPHA = EMABackpressureDetector.DEFAULT_ALPHA
 _BP_WARMUP = EMABackpressureDetector.DEFAULT_WARMUP_COMPLETIONS
 # Water marks in s/MiB, scaled for the test's tiny 16-byte blocks.
@@ -350,6 +352,7 @@ class TestIdleDecay:
         assert bp.store_latency_ema == 0.0
 
 
+@pytest.mark.usefixtures("manager_calls")
 class TestBackpressure:
     @pytest.fixture
     def setup(self, manager_lock):

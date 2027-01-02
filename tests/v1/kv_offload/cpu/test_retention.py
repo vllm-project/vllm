@@ -27,6 +27,11 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
+
 _TRIGGER = StoreTrigger.ON_COMPUTE
 _STEP = ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
 _IDS = itertools.count()

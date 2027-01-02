@@ -91,6 +91,11 @@ from vllm.v1.kv_offload.tiering.manager import (
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
+
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
 
@@ -2779,9 +2784,9 @@ class TestTieringOffloadingManager:
         jm_a = calls[0].args[0]
         jm_b = calls[1].args[0]
         assert set(jm_a.keys) == {chunks[0], chunks[1]}
-        assert jm_a.req_context is ctx_a
+        assert jm_a.req_context == ctx_a
         assert set(jm_b.keys) == {chunks[2], chunks[3]}
-        assert jm_b.req_context is ctx_b
+        assert jm_b.req_context == ctx_b
 
     def test_commit_shared_chunk_no_duplicate_promotion(
         self, manager_setup, monkeypatch
@@ -2819,7 +2824,7 @@ class TestTieringOffloadingManager:
         tier1_submit_load.assert_called_once()
         job_metadata = tier1_submit_load.call_args.args[0]
         assert list(job_metadata.keys) == [shared_chunk]
-        assert job_metadata.req_context is ctx_a
+        assert job_metadata.req_context == ctx_a
 
     def test_commit_accepts_residents_when_remaining_slots_reset_held(
         self, manager_setup
