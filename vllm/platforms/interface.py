@@ -10,6 +10,7 @@ import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, get_args
 
+import regex as re
 import torch
 
 from vllm.logger import init_logger
@@ -327,6 +328,27 @@ class Platform:
                 f"{cls.device_name}."
             ) from e
 
+    @classmethod
+    def _device_control_id_to_physical_or_visible_id(
+        cls, control_id: str, visible_id: int
+    ) -> int:
+        try:
+            return cls.device_control_id_to_physical_device_id(control_id)
+        except ValueError:
+            # Without NVML, CUDA UUIDs can only be used as visible ordinals.
+            # Never guess when an explicit physical assignment is in effect.
+            if (
+                getattr(cls, "_enum", None) == PlatformEnum.CUDA
+                and _assigned_physical_gpu_ids is None
+                and re.fullmatch(
+                    r"(?:GPU|MIG)-[0-9a-fA-F][0-9a-fA-F-]*"
+                    r"|MIG-GPU-[0-9a-fA-F][0-9a-fA-F-]*/[0-9]+/[0-9]+",
+                    control_id,
+                )
+            ):
+                return visible_id
+            raise
+
     # GPU device IDs can refer to three distinct namespaces:
     # - logical: vLLM-local IDs such as local ranks. These index
     #   assigned_physical_gpu_ids when it is set.
@@ -363,7 +385,9 @@ class Platform:
         ):
             device_ids = os.environ[cls.device_control_env_var].split(",")
             physical_device_id = device_ids[device_id]
-            return cls.device_control_id_to_physical_device_id(physical_device_id)
+            return cls._device_control_id_to_physical_or_visible_id(
+                physical_device_id, device_id
+            )
         else:
             return device_id
 
@@ -424,8 +448,8 @@ class Platform:
                 f"visible device ordinal {device_id} is out of range for "
                 f"{cls.device_control_env_var}={device_control_env}"
             )
-        return cls.device_control_id_to_physical_device_id(
-            visible_device_ids[device_id]
+        return cls._device_control_id_to_physical_or_visible_id(
+            visible_device_ids[device_id], device_id
         )
 
     @classmethod

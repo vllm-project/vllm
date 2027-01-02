@@ -29,8 +29,10 @@ steps:
   - vllm/plugins/
   - vllm/utils/
   - tests/cuda
+  - tests/test_platform_device_id.py
   working_dir: "/vllm-workspace/"
   commands:
+    - pytest -v -s tests/test_platform_device_id.py
     - pytest -v -s tests/cuda/test_cuda_context.py
     - pytest -v -s tests/cuda/test_platform_no_cuda_init.py
     - pytest -v -s tests/cuda/test_cuda_compatibility_path.py
@@ -47,6 +49,7 @@ steps:
       source_file_dependencies:
       - vllm/
       - tests/cuda
+      - tests/test_platform_device_id.py
 
 - label: ":nvidia: (DGX Spark) [Nightly] Smoke"
   key: smoke-dgx-spark
