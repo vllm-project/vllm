@@ -523,7 +523,6 @@ def test_detect_content_format(chat_template, expected_format):
 @pytest.mark.parametrize(
     ("model", "expected_format"),
     [
-        ("microsoft/Phi-3.5-vision-instruct", "string"),
         ("Qwen/Qwen2-VL-2B-Instruct", "openai"),
         ("Qwen/Qwen2.5-VL-3B-Instruct", "openai"),
         ("Qwen/Qwen3.5-4B", "openai"),

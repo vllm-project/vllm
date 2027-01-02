@@ -306,7 +306,6 @@ def run_vlm2vec(client: OpenAI, model: str):
 
     vllm serve TIGER-Lab/VLM2Vec-Full \
         --runner pooling \
-        --trust-remote-code \
         --max-model-len 4096 \
         --chat-template examples/pooling/embed/template/vlm2vec_phi3v.jinja
     """
