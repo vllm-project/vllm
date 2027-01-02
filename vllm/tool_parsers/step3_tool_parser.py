@@ -24,10 +24,8 @@ from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.utils import (
-    coerce_to_schema_type,
-    extract_types_from_schema,
-)
+from vllm.tool_parsers.schema_types import ParameterTypesCache
+from vllm.tool_parsers.utils import coerce_to_schema_type
 from vllm.utils import random_uuid
 
 
@@ -46,6 +44,9 @@ class Step3ToolParser(ToolParser):
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
         super().__init__(tokenizer, tools)
+        # JSON types each tool's parameters admit, resolved through local
+        # `$ref`, `anyOf`/`oneOf` and `allOf`, keyed on the tools list.
+        self._parameter_types_cache = ParameterTypesCache()
         self.position = 0
         # Explicit state flags for robust streaming
         self.tool_block_started = False
@@ -83,20 +84,19 @@ class Step3ToolParser(ToolParser):
         func_name: str,
         params: dict[str, Any],
     ) -> dict[str, Any]:
-        for tool in self.tools or []:
-            if tool.function.name == func_name:
-                schema = tool.function.parameters or {}
-                properties = schema.get("properties", {})
-                for key, value in params.items():
-                    if not isinstance(value, str):
-                        continue
-                    # Resolve `type` lists and anyOf/oneOf/allOf, so nullable
-                    # params such as Optional[int] are coerced like plain ones.
-                    params[key] = coerce_to_schema_type(
-                        value.strip(),
-                        extract_types_from_schema(properties.get(key)),
-                    )
-                break
+        tool_types = self._parameter_types_cache.for_tools(self.tools).get(func_name)
+        if tool_types is None:
+            return params
+        properties = tool_types[0]
+        for key, value in params.items():
+            if not isinstance(value, str):
+                continue
+            # An argument the schema does not list, or one without type
+            # information, keeps its text.
+            types = properties.get(key)
+            params[key] = coerce_to_schema_type(
+                value.strip(), sorted(types) if types else ["string"]
+            )
         return params
 
     def extract_tool_calls_streaming(

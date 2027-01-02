@@ -16,6 +16,57 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionTools
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tool_parsers.step3_tool_parser import Step3ToolParser
 
+_REF_DEFS = {
+    "Address": {"type": "object", "properties": {"city": {"type": "string"}}},
+    "Count": {"type": "integer"},
+    "Home": {"allOf": [{"$ref": "#/$defs/Address"}]},
+    "Label": {"type": "string"},
+}
+
+_REF_PROPERTIES = {
+    # A plain `$ref` to a definition.
+    "address": {"$ref": "#/$defs/Address"},
+    # A `$ref` wrapped in `allOf` so that it can carry a description, which is
+    # how pydantic < 2.9 writes a nested model field with a description.
+    "home": {"allOf": [{"$ref": "#/$defs/Address"}], "description": "Where to"},
+    "urgent": {"allOf": [{"type": "boolean"}]},
+    # A `$ref` as one branch of an `Optional[...]` union.
+    "count": {"anyOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]},
+    # A reference to a definition that is itself an `allOf`.
+    "nested_home": {"$ref": "#/$defs/Home"},
+    # pydantic v1 keeps its definitions under `definitions`.
+    "legacy_count": {"$ref": "#/definitions/Count"},
+    # Resolved string types still keep the raw text.
+    "label": {"$ref": "#/$defs/Label"},
+}
+
+# (argument, raw value the model writes, decoded value the client gets)
+_REF_CASES = [
+    ("address", '{"city": "Tokyo"}', {"city": "Tokyo"}),
+    ("home", '{"city": "Tokyo"}', {"city": "Tokyo"}),
+    ("urgent", "true", True),
+    ("count", "7", 7),
+    ("count", "null", None),
+    ("nested_home", '{"city": "Tokyo"}', {"city": "Tokyo"}),
+    ("legacy_count", "7", 7),
+    ("label", "7", "7"),
+]
+
+
+def _ref_tool() -> ChatCompletionToolsParam:
+    return ChatCompletionToolsParam(
+        type="function",
+        function={
+            "name": "send",
+            "parameters": {
+                "type": "object",
+                "properties": _REF_PROPERTIES,
+                "$defs": _REF_DEFS,
+                "definitions": {"Count": {"type": "integer"}},
+            },
+        },
+    )
+
 
 class TestStep3ToolParser(ToolParserTests):
     @pytest.fixture(scope="class")
@@ -139,6 +190,23 @@ class TestStep3ToolParser(ToolParserTests):
             "html": "<b>hi</b>",
         }
 
+    @pytest.mark.parametrize(("key", "raw", "expected"), _REF_CASES)
+    def test_ref_and_all_of_argument_types(
+        self, tokenizer: TokenizerLike, streaming: bool, key: str, raw: str, expected
+    ):
+        parser = Step3ToolParser(tokenizer, tools=[_ref_tool()])
+        model_output = (
+            "<｜tool_calls_begin｜><｜tool_call_begin｜>function<｜tool_sep｜>"
+            '<steptml:invoke name="send">'
+            f'<steptml:parameter name="{key}">{raw}</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>"
+        )
+        _, tool_calls = run_tool_extraction(parser, model_output, streaming=streaming)
+
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "send"
+        assert json.loads(tool_calls[0].function.arguments) == {key: expected}
+
 
 _SCHEMA_PROPERTIES = {
     "count": {"type": "integer"},
@@ -185,6 +253,12 @@ def _cast(params: dict[str, str]) -> dict[str, Any]:
 )
 def test_cast_arguments_follows_schema_types(key: str, raw: str, expected: Any):
     assert _cast({key: raw})[key] == expected
+
+
+@pytest.mark.parametrize(("key", "raw", "expected"), _REF_CASES)
+def test_cast_arguments_resolves_ref_and_all_of(key: str, raw: str, expected: Any):
+    parser = Step3ToolParser(MagicMock(), tools=[_ref_tool()])
+    assert parser._cast_arguments("send", {key: raw}) == {key: expected}
 
 
 def test_cast_arguments_keeps_uncoercible_values():
