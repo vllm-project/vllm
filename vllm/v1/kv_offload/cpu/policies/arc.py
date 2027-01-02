@@ -70,8 +70,8 @@ class ARCCachePolicy(CachePolicy):
         super().__init__(cache_capacity)
         self.target_t1_size: float = 0.0
         self._t1_slots = 0
-        self.t1: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
-        self.t2: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
+        self.t1: dict[OffloadKey, ChunkStatus] = {}
+        self.t2: dict[OffloadKey, ChunkStatus] = {}
         # Ghost keys retain their slot cost for weighted adaptation.
         self.b1: OrderedDict[OffloadKey, int] = OrderedDict()
         self.b2: OrderedDict[OffloadKey, int] = OrderedDict()
@@ -98,26 +98,6 @@ class ARCCachePolicy(CachePolicy):
         if location is not None:
             in_t2, retained = location
             self._indexes[in_t2][retained].discard(key)
-
-    def _push_evictable(self, key: OffloadKey) -> None:
-        """Index an evictable key using its current partition and lease state."""
-        self._unindex(key)
-        in_t2 = key not in self.t1
-        retained = (self.t2 if in_t2 else self.t1)[key].retained
-        self._evictable[key] = (in_t2, retained)
-        self._indexes[in_t2][retained].add(key, self._ranks[key])
-
-    def _bump_rank(self, key: OffloadKey, in_t2: bool) -> None:
-        self._next_rank += 1
-        rank = self._next_rank
-        self._ranks[key] = rank
-        location = self._evictable.get(key)
-        if location is not None:
-            old_in_t2, retained = location
-            self._indexes[old_in_t2][retained].discard(key)
-            self._evictable[key] = (in_t2, retained)
-            # A fresh rank sorts after every indexed rank.
-            self._indexes[in_t2][retained].tail[key] = rank
 
     def _release_running(self, key: OffloadKey) -> None:
         """Forget that a chunk belongs to any running request."""
@@ -156,7 +136,10 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def get(self, key: OffloadKey) -> ChunkStatus | None:
-        return self.t1.get(key) or self.t2.get(key)
+        chunk = self.t1.get(key)
+        if chunk is not None or not self.t2:
+            return chunk
+        return self.t2.get(key)
 
     @override
     def insert(
@@ -169,11 +152,17 @@ class ARCCachePolicy(CachePolicy):
         self.t1[key] = chunk
         self._t1_slots += chunk.num_slots
         self._next_rank += 1
-        self._ranks[key] = self._next_rank
+        next_rank = self._next_rank
+        self._ranks[key] = next_rank
         if chunk.ref_cnt == 0:
-            self._push_evictable(key)
-        self._b1_slots -= self.b1.pop(key, 0)
-        self._b2_slots -= self.b2.pop(key, 0)
+            retained = chunk.retained
+            self._evictable[key] = (False, retained)
+            # Fresh rank is strictly greater than every existing rank.
+            self._indexes[False][retained].tail[key] = next_rank
+        if self.b1:
+            self._b1_slots -= self.b1.pop(key, 0)
+        if self.b2:
+            self._b2_slots -= self.b2.pop(key, 0)
         self._track_running(key, position, req_context)
 
     @override
@@ -239,38 +228,70 @@ class ARCCachePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         state = self._running_by_request.pop(req_context.req_id, None)
+        running = self._running
         if state is not None:
             if state.ghost_hits:
-                reused_keys = reused_keys | state.ghost_hits
+                reused_keys = (
+                    state.ghost_hits
+                    if not reused_keys
+                    else reused_keys | state.ghost_hits
+                )
+            req_id = req_context.req_id
             for _, key in state.entries:
-                owners = self._running[key]
-                del owners[req_context.req_id]
+                owners = running[key]
+                del owners[req_id]
                 if not owners:
-                    del self._running[key]
+                    del running[key]
 
+        t1 = self.t1
+        t2 = self.t2
+        ranks = self._ranks
+        evictable = self._evictable
+        indexes = self._indexes
+        t1_slots = self._t1_slots
+        next_rank = self._next_rank
+        has_reused = bool(reused_keys)
         for key in reversed(keys):
-            if key not in reused_keys:
-                # A store or a pending offer is not a frequency hit. Preserve
-                # T1 membership while still restoring tail-to-head recency.
-                if key in self.t1:
-                    self.t1.move_to_end(key)
-                    self._bump_rank(key, in_t2=False)
-                elif key in self.t2:
-                    self.t2.move_to_end(key)
-                    self._bump_rank(key, in_t2=True)
+            if key in t1:
+                # Ready chunks reused by this request count as one access, and
+                # so do chunks it stored again after their eviction. A store or
+                # pending offer preserves T1 membership while refreshing order.
+                if has_reused and key in reused_keys:
+                    if running and key in running:
+                        self._release_running(key)
+                    chunk = t1.pop(key)
+                    t1_slots -= chunk.num_slots
+                    t2[key] = chunk
+                    target_in_t2 = True
+                else:
+                    t1[key] = t1.pop(key)
+                    target_in_t2 = False
+            elif key in t2:
+                t2[key] = t2.pop(key)
+                target_in_t2 = True
+            else:
                 continue
-
-            # Ready chunks reused by this request count as one access, and so
-            # do chunks it stored again after their eviction.
-            if key in self.t1:
-                self._release_running(key)
-                chunk = self.t1.pop(key)
-                self._t1_slots -= chunk.num_slots
-                self.t2[key] = chunk
-                self._bump_rank(key, in_t2=True)
-            elif key in self.t2:
-                self.t2.move_to_end(key)
-                self._bump_rank(key, in_t2=True)
+            next_rank += 1
+            ranks[key] = next_rank
+            location = evictable.get(key)
+            if location is not None:
+                old_in_t2, retained = location
+                if old_in_t2 == target_in_t2:
+                    index = indexes[target_in_t2][retained]
+                    tail = index.tail
+                    if key in tail:
+                        tail.move_to_end(key)
+                        tail[key] = next_rank
+                        continue
+                    index.discard(key)
+                    # A fresh rank sorts after every indexed rank.
+                    tail[key] = next_rank
+                else:
+                    indexes[old_in_t2][retained].discard(key)
+                    evictable[key] = (target_in_t2, retained)
+                    indexes[target_in_t2][retained].tail[key] = next_rank
+        self._next_rank = next_rank
+        self._t1_slots = t1_slots
 
     @override
     def clear(self) -> None:
@@ -303,13 +324,59 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
+        t1 = self.t1
+        t2 = self.t2
+        evictable = self._evictable
+        ranks = self._ranks
+        indexes = self._indexes
+        t1_unret: list[tuple[int, OffloadKey]] = []
+        t1_ret: list[tuple[int, OffloadKey]] = []
+        t2_unret: list[tuple[int, OffloadKey]] = []
+        t2_ret: list[tuple[int, OffloadKey]] = []
         for key in keys:
-            self._push_evictable(key)
+            chunk = t1.get(key)
+            if chunk is not None:
+                retained = chunk.lease_cnt > 0
+                evictable[key] = (False, retained)
+                (t1_ret if retained else t1_unret).append((ranks[key], key))
+            else:
+                chunk = t2[key]
+                retained = chunk.lease_cnt > 0
+                evictable[key] = (True, retained)
+                (t2_ret if retained else t2_unret).append((ranks[key], key))
+        for in_t2, retained, pairs in (
+            (False, False, t1_unret),
+            (False, True, t1_ret),
+            (True, False, t2_unret),
+            (True, True, t2_ret),
+        ):
+            if not pairs:
+                continue
+            pairs.sort()
+            indexes[in_t2][retained].add_sorted(pairs)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
         in_t2, retained = self._evictable.pop(key)
         self._indexes[in_t2][retained].discard(key)
+
+    def _trim_ghosts(self) -> None:
+        # Bound ghost history in the same physical-slot units as capacity.
+        cap = self.cache_capacity
+        if self._b1_slots > cap:
+            b1 = self.b1
+            slot_count = self._b1_slots
+            while slot_count > cap:
+                _, removed_slots = b1.popitem(last=False)
+                slot_count -= removed_slots
+            self._b1_slots = slot_count
+        if self._b2_slots > cap:
+            b2 = self.b2
+            slot_count = self._b2_slots
+            while slot_count > cap:
+                _, removed_slots = b2.popitem(last=False)
+                slot_count -= removed_slots
+            self._b2_slots = slot_count
 
     @override
     def evict(
@@ -318,6 +385,45 @@ class ARCCachePolicy(CachePolicy):
         if n <= 0:
             return []
 
+        t1_unret = self._indexes[False][False]
+        t2_unret = self._indexes[True][False]
+        target_t1_size = int(self.target_t1_size)
+        if (
+            not protected
+            and not self._running
+            and not t1_unret.sorted_ranks
+            and not t2_unret.sorted_ranks
+            and len(t1_unret.tail) + len(t2_unret.tail) >= n
+        ):
+            t1_tail = t1_unret.tail
+            t2_tail = t2_unret.tail
+            result: list[tuple[OffloadKey, ChunkStatus]] = []
+            num_slots = 0
+            while num_slots < n:
+                if (self._t1_slots >= target_t1_size and t1_tail) or not t2_tail:
+                    key, _ = t1_tail.popitem(last=False)
+                    chunk = self.t1.pop(key)
+                    assert chunk.ref_cnt == 0
+                    del self._evictable[key]
+                    del self._ranks[key]
+                    slots = chunk.num_slots
+                    self.b1[key] = slots
+                    self._t1_slots -= slots
+                    self._b1_slots += slots
+                else:
+                    key, _ = t2_tail.popitem(last=False)
+                    chunk = self.t2.pop(key)
+                    assert chunk.ref_cnt == 0
+                    del self._evictable[key]
+                    del self._ranks[key]
+                    slots = chunk.num_slots
+                    self.b2[key] = slots
+                    self._b2_slots += slots
+                num_slots += slots
+                result.append((key, chunk))
+            self._trim_ghosts()
+            return result
+
         # Collect candidates atomically: simulate T1 size changes as we select,
         # but do not modify actual data structures until enough slots are found.
         candidates: list[
@@ -325,10 +431,9 @@ class ARCCachePolicy(CachePolicy):
         ] = []  # (key, chunk, from_t1)
         num_slots = 0
         virtual_t1_size = self._t1_slots
-        target_t1_size = int(self.target_t1_size)
         # Scan each list monotonically within an eviction class.
-        t1_iter = ((k, self.t1[k]) for _, k in self._indexes[False][False])
-        t2_iter = ((k, self.t2[k]) for _, k in self._indexes[True][False])
+        t1_iter = ((k, self.t1[k]) for _, k in t1_unret)
+        t2_iter = ((k, self.t2[k]) for _, k in t2_unret)
         selected: set[OffloadKey] = set()
         # Stack of (request state, stop_pos) being drained tail-first, active
         # state ids to guard against synthetic cross-request position cycles,
@@ -492,17 +597,6 @@ class ARCCachePolicy(CachePolicy):
                 self._b2_slots += chunk.num_slots
             result.append((key, chunk))
 
-        # Bound ghost history in the same physical-slot units as capacity.
-        for ghost, slot_count in (
-            (self.b1, self._b1_slots),
-            (self.b2, self._b2_slots),
-        ):
-            while slot_count > self.cache_capacity:
-                _, removed_slots = ghost.popitem(last=False)
-                slot_count -= removed_slots
-                if ghost is self.b1:
-                    self._b1_slots = slot_count
-                else:
-                    self._b2_slots = slot_count
+        self._trim_ghosts()
 
         return result

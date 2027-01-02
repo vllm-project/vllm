@@ -20,12 +20,50 @@ from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
+class _CountingTail:
+    """Wrapper counting tail entries popped during fast-path eviction."""
+
+    def __init__(self, parent: "_CountingIndex", wrapped) -> None:
+        self._parent = parent
+        self._wrapped = wrapped
+
+    def popitem(self, last: bool = True):
+        self._parent.yielded += 1
+        return self._wrapped.popitem(last=last)
+
+    def __len__(self) -> int:
+        return len(self._wrapped)
+
+    def __bool__(self) -> bool:
+        return bool(self._wrapped)
+
+    def __iter__(self):
+        return iter(self._wrapped)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._wrapped
+
+    def __getitem__(self, key):
+        return self._wrapped[key]
+
+    def __setitem__(self, key, value) -> None:
+        self._wrapped[key] = value
+
+    def __getattr__(self, name: str):
+        return getattr(self._wrapped, name)
+
+
 class _CountingIndex:
     """Wrapper counting entries yielded during an eviction scan."""
 
     def __init__(self, wrapped: EvictionIndex[int]) -> None:
         self._wrapped = wrapped
+        self._tail = _CountingTail(self, wrapped.tail)
         self.yielded = 0
+
+    @property
+    def tail(self) -> _CountingTail:
+        return self._tail
 
     def __iter__(self) -> Iterator[tuple[int, OffloadKey]]:
         for item in self._wrapped:
@@ -401,3 +439,141 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     assert wrapped[0][1].yielded == 0
     assert wrapped[1][1].yielded == 0
     assert wrapped[0][0].yielded + wrapped[1][0].yielded == 8
+
+
+def test_arc_mark_evictable_batches_across_partitions_and_retention():
+    policy = ARCCachePolicy(32)
+    ctx = ReqContext(req_id="init")
+    keys = [_key(i) for i in range(8)]
+    chunks = [ChunkStatus(i) for i in range(8)]
+    for i, (key, chunk) in enumerate(zip(keys, chunks)):
+        if i % 2 == 1:
+            chunk.lease_cnt = 1
+        policy.insert(key, chunk, None, ctx)
+    # Promote keys[4..7] to T2 while still pinned.
+    policy.on_request_finished(keys[4:], set(keys[4:]), ctx)
+    for chunk in chunks:
+        chunk.ref_cnt = 0
+    # Pass out of rank order across all four (in_t2, retained) buckets.
+    policy.mark_evictable(
+        [keys[7], keys[2], keys[5], keys[0], keys[6], keys[3], keys[4], keys[1]]
+    )
+    _assert_index_invariant(policy)
+    evicted = policy.evict(8, set())
+    assert evicted is not None
+    assert {k for k, _ in evicted} == set(keys)
+    _assert_index_invariant(policy)
+
+
+def test_arc_evict_fast_path_and_running_fallback():
+    policy = ARCCachePolicy(4)
+    ctx = ReqContext(req_id="init")
+    t1_keys = [_key(i) for i in range(3)]
+    t2_keys = [_key(10 + i) for i in range(2)]
+    t1_chunks = [ChunkStatus(i, num_slots=2 if i == 0 else 1) for i in range(3)]
+    t2_chunks = [ChunkStatus(10 + i, num_slots=2 if i == 0 else 1) for i in range(2)]
+    for key, chunk in zip(t1_keys + t2_keys, t1_chunks + t2_chunks):
+        chunk.ref_cnt = 0
+        policy.insert(key, chunk, None, ctx)
+    policy.on_request_finished(t2_keys, set(t2_keys), ctx)
+    policy.target_t1_size = 2.7  # int(2.7) == 2; exercises truncation parity.
+
+    # t1_slots=4 >= 2 -> pops t1_keys[0] (2 slots), then t1_slots=2 >= 2
+    # -> pops t1_keys[1] (1 slot), total=3.
+    evicted = policy.evict(3, set())
+    assert evicted is not None
+    assert [k for k, _ in evicted] == [t1_keys[0], t1_keys[1]]
+    assert policy._t1_slots == 1
+    assert policy._b1_slots == 3
+    _assert_index_invariant(policy)
+
+    # Next eviction falls back to T2, bringing B1 to 4 and B2 to 3 (capacity=4).
+    evicted2 = policy.evict(4, set())
+    assert evicted2 is not None
+    assert [k for k, _ in evicted2] == [t2_keys[1], t2_keys[0], t1_keys[2]]
+    assert policy._b1_slots == 4
+    assert policy._b2_slots == 3
+    _assert_index_invariant(policy)
+
+    # Push B1 past capacity=4 through the fast path so _trim_ghosts() evicts t1_keys[0].
+    t1_extra = _key(100)
+    policy.insert(t1_extra, _ready_chunk(100), None, ctx)
+    evicted_b1 = policy.evict(1, set())
+    assert evicted_b1 is not None
+    assert [k for k, _ in evicted_b1] == [t1_extra]
+    assert policy._b1_slots == 3
+    assert t1_keys[0] not in policy.b1
+    assert t1_extra in policy.b1
+    _assert_index_invariant(policy)
+
+    # Push B2 past capacity=4 through the fast path so _trim_ghosts() evicts t2_keys[1].
+    t2_extra = _key(101)
+    t2_extra_chunk = ChunkStatus(101, num_slots=2)
+    t2_extra_chunk.ref_cnt = 0
+    policy.insert(t2_extra, t2_extra_chunk, None, ctx)
+    policy.on_request_finished([t2_extra], {t2_extra}, ctx)
+    evicted_b2 = policy.evict(1, set())
+    assert evicted_b2 is not None
+    assert [k for k, _ in evicted_b2] == [t2_extra]
+    assert policy._b2_slots == 4
+    assert t2_keys[1] not in policy.b2
+    assert t2_extra in policy.b2
+    _assert_index_invariant(policy)
+
+    # Running fallback: tail-first eviction and atomic failure.
+    policy_r = ARCCachePolicy(8)
+    done_keys = [_key(20 + i) for i in range(2)]
+    run_keys = [_key(30 + i) for i in range(3)]
+    for i, key in enumerate(done_keys):
+        policy_r.insert(key, _ready_chunk(20 + i), None, ReqContext(req_id="done"))
+    policy_r.on_request_finished(done_keys, set(), ReqContext(req_id="done"))
+    for i, key in enumerate(run_keys):
+        policy_r.insert(
+            key, _ready_chunk(30 + i), (i + 1) * 16, ReqContext(req_id="active")
+        )
+    policy_r.target_t1_size = 0.0
+
+    evicted_fb = policy_r.evict(3, set())
+    assert evicted_fb is not None
+    assert [k for k, _ in evicted_fb] == [done_keys[1], done_keys[0], run_keys[2]]
+    _assert_index_invariant(policy_r)
+
+    before_t1 = list(policy_r.t1)
+    before_b1 = list(policy_r.b1)
+    assert policy_r.evict(10, set()) is None
+    assert list(policy_r.t1) == before_t1
+    assert list(policy_r.b1) == before_b1
+    _assert_index_invariant(policy_r)
+
+
+def test_arc_on_request_finished_updates_tail_order_and_promotes_to_t2():
+    policy = ARCCachePolicy(16)
+    keys = [_key(i) for i in range(4)]
+    chunks = [_ready_chunk(i) for i in range(4)]
+    r1 = ReqContext(req_id="r1")
+    r2 = ReqContext(req_id="r2")
+
+    for i, (key, chunk) in enumerate(zip(keys, chunks)):
+        policy.insert(key, chunk, (i + 1) * 16, r1)
+    policy.on_request_access(keys[:2], {keys[0]: 16, keys[1]: 32}, r2)
+    policy.mark_non_evictable(keys[0])
+    chunks[0].ref_cnt = 1
+
+    policy.on_request_finished(keys, set(), r1)
+    assert list(policy.t1) == list(reversed(keys))
+    assert not policy.t2
+    _assert_index_invariant(policy)
+
+    # r2 reuses keys[0] (pinned) and keys[1] (evictable) -> both promote to T2.
+    policy.on_request_finished(keys[:2], {keys[0], keys[1]}, r2)
+    assert list(policy.t1) == [keys[3], keys[2]]
+    assert list(policy.t2) == [keys[1], keys[0]]
+    assert not policy._running
+    _assert_index_invariant(policy)
+
+    # Refresh keys[1] inside T2 while already in T2's tail.
+    policy.on_request_finished([keys[1]], set(), ReqContext(req_id="r3"))
+    assert list(policy.t2) == [keys[0], keys[1]]
+    chunks[0].ref_cnt = 0
+    policy.mark_evictable([keys[0]])
+    _assert_index_invariant(policy)
