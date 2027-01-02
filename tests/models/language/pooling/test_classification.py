@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
+
 import pytest
 import torch
-from transformers import AutoModelForSequenceClassification
+from safetensors.torch import save_file
+from transformers import AutoModelForSequenceClassification, ModernBertConfig
+from transformers import ModernBertForSequenceClassification as HFModernBertSeqCls
 
+from vllm.config import LoadConfig, ModelConfig, PoolerConfig, VllmConfig
+from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.models.modernbert import ModernBertForSequenceClassification
 from vllm.platforms import current_platform
 
 
@@ -182,3 +190,74 @@ def test_cross_encoder_token_type_ids_cudagraph(
     assert eager[0] != pytest.approx(eager[1], abs=1e-3)
     assert eager[0] != pytest.approx(eager[3], abs=1e-3)
     assert run_scores(False) == pytest.approx(eager, abs=1e-3)
+
+
+def _make_modernbert_seq_cls(
+    ckpt_dir: Path, *, with_bias: bool = False, drop_key: str | None = None
+) -> tuple[ModernBertForSequenceClassification, VllmConfig, dict[str, torch.Tensor]]:
+    cfg = ModernBertConfig(
+        architectures=["ModernBertForSequenceClassification"],
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_labels=3,
+        classifier_bias=with_bias,
+        norm_bias=with_bias,
+    )
+    cfg.save_pretrained(ckpt_dir)
+    state_dict = HFModernBertSeqCls(cfg).state_dict()
+    if drop_key is not None:
+        del state_dict[drop_key]
+    save_file(state_dict, ckpt_dir / "model.safetensors")
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(ckpt_dir),
+            runner="pooling",
+            convert="none",
+            dtype=torch.float32,
+            skip_tokenizer_init=True,
+            pooler_config=PoolerConfig(),
+        )
+    )
+    with set_current_vllm_config(vllm_config):
+        model = ModernBertForSequenceClassification(vllm_config=vllm_config)
+    return model, vllm_config, state_dict
+
+
+@pytest.mark.core_model
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_modernbert_seq_cls_load_weights_tracks_all_params(
+    tmp_path: Path, with_bias: bool
+) -> None:
+    model, vllm_config, state_dict = _make_modernbert_seq_cls(
+        tmp_path, with_bias=with_bias
+    )
+    DefaultModelLoader(LoadConfig()).load_weights(model, vllm_config.model_config)
+    assert model.load_weights(state_dict.items()) == {
+        name for name, _ in model.named_parameters()
+    }
+    torch.testing.assert_close(
+        model.pooling.dense.weight, state_dict["head.dense.weight"]
+    )
+    torch.testing.assert_close(model.classifier.weight, state_dict["classifier.weight"])
+
+
+@pytest.mark.core_model
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize(
+    ("dropped_key", "expected_missing"),
+    [
+        ("classifier.weight", "classifier.weight"),
+        ("head.dense.weight", "pooling.dense.weight"),
+        ("model.final_norm.weight", "model.final_norm.weight"),
+    ],
+)
+def test_modernbert_seq_cls_load_weights_rejects_missing_weight(
+    tmp_path: Path, dropped_key: str, expected_missing: str
+) -> None:
+    model, vllm_config, _ = _make_modernbert_seq_cls(tmp_path, drop_key=dropped_key)
+    with pytest.raises(ValueError, match="not initialized from checkpoint") as exc:
+        DefaultModelLoader(LoadConfig()).load_weights(model, vllm_config.model_config)
+    assert f"'{expected_missing}'" in str(exc.value)
