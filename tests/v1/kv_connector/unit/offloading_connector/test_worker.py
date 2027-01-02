@@ -113,6 +113,7 @@ def _make_worker(
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    blocks_per_chunk: int = 1,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -124,6 +125,7 @@ def _make_worker(
     spec.async_init = False
     spec.store_triggers = store_triggers
     spec.config = MagicMock()
+    spec.config.cache.blocks_per_chunk = blocks_per_chunk
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
@@ -1831,3 +1833,167 @@ def test_register_packed_canonical_layout_boundaries():
     assert (
         _validate_tiering_canonical(register(KVCacheLayout.LBNHC, mla, 1, [2])) is True
     )
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2])
+def test_register_hisparse_direct_joins_contiguous_group(blocks_per_chunk: int):
+    """HiSparse multi-segment direct layouts join contiguous unpadded groups
+    in exact layer order when blocks_per_chunk == 1, and stay per-layer above."""
+    from types import SimpleNamespace
+
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+    from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    spec = MLAAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
+    )
+    page, num_layers, num_blocks, host_blocks = spec.page_size_bytes, 4, 4, 6
+    dev_layers = [f"idx.{i}" for i in range(num_layers)]
+    host_layers = [f"mla.{i}" for i in range(num_layers)]
+    slot = num_layers * page
+    cfg = KVCacheConfig(
+        num_blocks=num_blocks,
+        hisparse_host_num_blocks=host_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                num_layers * host_blocks * page,
+                host_layers,
+                host_blocks * page,
+                page,
+                host_resident=True,
+            ),
+            KVCacheTensor(num_blocks * slot, dev_layers, page, slot),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                host_layers, spec, HiSparseHostManager, host_resident=True
+            ),
+            replace(
+                make_kv_cache_group(dev_layers, spec),
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
+        ],
+    )
+    host_buf = torch.zeros(num_layers * host_blocks * page, dtype=torch.int8)
+    kv_caches = allocate_hisparse_kv_caches(
+        cfg,
+        torch.device("cpu"),
+        KVCacheLayout.BLHNC,
+        [4, 4],
+        SimpleNamespace(registered=host_buf, allocate=lambda _: host_buf),
+    )
+    assert len(kv_caches.memory.segments) == 1 + num_layers
+
+    worker, offload_spec = _make_worker(cfg, blocks_per_chunk=blocks_per_chunk)
+    worker.register_kv_caches(kv_caches)
+    canonical = offload_spec.get_worker.call_args[0][0]
+    if blocks_per_chunk == 2:
+        assert len(canonical.tensors) == len(canonical.group_data_refs[0]) == num_layers
+        return
+
+    assert len(canonical.tensors) == 1
+    assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, slot)]]
+    gen = torch.Generator().manual_seed(11)
+    for name in dev_layers:
+        kv_caches[name].copy_(
+            torch.randint(
+                -128, 128, kv_caches[name].shape, dtype=torch.int8, generator=gen
+            )
+        )
+    expected = torch.cat(
+        [kv_caches[n].reshape(num_blocks, page) for n in dev_layers], dim=1
+    )
+    assert torch.equal(canonical.tensors[0].tensor, expected)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reversed_order",
+        "last_layer_padded",
+        "aliased_group",
+        "repartitioned_overlay",
+        "mixed_group_order",
+        "lbnhc_single_block",
+    ],
+)
+def test_register_direct_join_guards(case: str):
+    """Direct per-group joining enforces layer order, exact unpadded sizes,
+    unshared spans, group tensor ordering, and block_stride bounds."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    spec = MLAAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
+    )
+    page = spec.page_size_bytes
+    spec2, padded = (
+        replace(spec, head_size=128),
+        replace(spec, page_size_padded=2 * page),
+    )
+    nb, stride = 2, 6 * page
+    sz, g = nb * (stride + page), make_kv_cache_group
+
+    def mk(names: list[str], ls: int = page, off: int = 0) -> KVCacheTensor:
+        return KVCacheTensor(sz, names, ls, stride, off)
+
+    if case == "lbnhc_single_block":
+        cfg = KVCacheConfig(
+            1,
+            [KVCacheTensor(2 * page, ["l0", "l1"], page, page)],
+            [g(["l0", "l1"], spec)],
+        )
+        layout, exp_sizes, exp_refs = (
+            KVCacheLayout.LBNHC,
+            [page, page],
+            [[(0, page), (1, page)]],
+        )
+    else:
+        cases = {
+            "reversed_order": (
+                [mk(["l1", "l0"])],
+                [g(["l0", "l1"], spec)],
+                [page, page, page],
+                [[(0, page), (1, page)], [(2, page)]],
+            ),
+            "last_layer_padded": (
+                [mk(["l0"]), mk(["l1"], 2 * page, page)],
+                [make_kv_cache_group_from_specs({"l0": spec, "l1": padded})],
+                [page, 2 * page, page],
+                [[(0, page), (1, page)], [(2, page)]],
+            ),
+            "aliased_group": (
+                [mk(["g0_0", "g0_1"]), mk(["g1_0"])],
+                [g(["g0_0", "g0_1"], spec), g(["g1_0"], spec)],
+                [page, page, page],
+                [[(0, page), (1, page)], [(0, page)], [(2, page)]],
+            ),
+            "repartitioned_overlay": (
+                [mk(["g0_0", "g0_1"], 2 * page), mk(["g1_0", "g1_1", "g1_2", "g1_3"])],
+                [g(["g0_0", "g0_1"], spec2), g(["g1_0", "g1_1", "g1_2", "g1_3"], spec)],
+                [4 * page, 4 * page, page],
+                [[(0, 4 * page)], [(1, 4 * page)], [(2, page)]],
+            ),
+            "mixed_group_order": (
+                [mk(["g0_0", "g0_1"], 2 * page), mk(["g1_0", "g1_1"], page, 4 * page)],
+                [g(["g0_0", "g0_1"], padded), g(["g1_0", "g1_1"], spec)],
+                [2 * page, 2 * page, 2 * page, page],
+                [[(0, page), (1, page)], [(2, 2 * page)], [(3, page)]],
+            ),
+        }
+        tensors, groups, exp_sizes, exp_refs = cases[case]
+        sep = KVCacheTensor(sz, ["sep"], nb * page, page, offset=nb * stride)
+        cfg = KVCacheConfig(nb, [*tensors, sep], [*groups, g(["sep"], spec)])
+        layout = KVCacheLayout.BLHNC
+
+    kv_caches = allocate_kv_cache(
+        cfg, torch.device("cpu"), layout, [4] * len(cfg.kv_cache_groups)
+    )
+    worker, offload_spec = _make_worker(cfg)
+    worker.register_kv_caches(kv_caches)
+    canonical = offload_spec.get_worker.call_args[0][0]
+    assert [t.page_size_bytes for t in canonical.tensors] == exp_sizes
+    assert [
+        [(r.tensor_idx, r.page_size_bytes) for r in grp]
+        for grp in canonical.group_data_refs
+    ] == exp_refs
