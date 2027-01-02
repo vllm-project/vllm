@@ -130,6 +130,115 @@ from .utils import (
 pytestmark = pytest.mark.cpu_test
 
 
+def test_pruned_encoder_budget_with_duplicate_inputs():
+    """Charge the unpruned cost once per unique encoder input in a step."""
+    scheduler = create_scheduler(model="Qwen/Qwen3-VL-2B-Instruct")
+    compute_tokens = scheduler.max_num_encoder_input_tokens // 2 + 1
+    positions = [
+        [PlaceholderRange(offset=0, length=4, num_encoder_tokens=compute_tokens)]
+        for _ in range(3)
+    ]
+    requests = create_requests(
+        num_requests=3,
+        num_tokens=4,
+        mm_positions=positions,
+        mm_hashes_list=[["shared"], ["shared"], ["other"]],
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    free_slots = scheduler.encoder_cache_manager.num_free_slots
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {requests[0].request_id: [0]}
+    assert set(output.num_scheduled_tokens) == {
+        requests[0].request_id,
+        requests[1].request_id,
+    }
+    assert scheduler.encoder_cache_manager.num_free_slots == free_slots - 4
+
+
+def test_oversized_encoder_item_runs_alone():
+    """An item larger than the step budget must not wait forever."""
+    scheduler = create_scheduler(model="Qwen/Qwen3-VL-2B-Instruct")
+    scheduler.observability_config.enable_logging_iteration_details = True
+    budget = scheduler.max_num_encoder_input_tokens
+    requests = create_requests(
+        num_requests=2,
+        num_tokens=4,
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=4, num_encoder_tokens=budget + 1)]
+            for _ in range(2)
+        ],
+        mm_hashes_list=[["oversized-a"], ["oversized-b"]],
+    )
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {requests[0].request_id: [0]}
+    assert set(output.num_scheduled_tokens) == {requests[0].request_id}
+    assert output.iteration_details is not None
+    assert output.iteration_details.num_encoder_output_tokens == 4
+
+
+@pytest.mark.parametrize("encoder_compute_overage", [0, 7])
+def test_preemption_restores_unpruned_encoder_budget(
+    encoder_compute_overage: int,
+):
+    scheduler = create_scheduler_with_priority(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        max_num_batched_tokens=200,
+        max_model_len=1024,
+        num_blocks=7,
+        block_size=16,
+    )
+    compute_tokens = scheduler.max_num_encoder_input_tokens + encoder_compute_overage
+    low = create_requests_with_priority(
+        1,
+        priorities=[5],
+        req_ids=["low"],
+        num_tokens=48,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=i, length=1, num_encoder_tokens=compute_tokens)
+                for i in (0, 32, 34)
+            ]
+        ],
+    )[0]
+    scheduler.add_request(low)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"low": 32}
+    _model_output(scheduler, output, [[]])
+
+    high = create_requests_with_priority(
+        1, priorities=[0], req_ids=["high"], num_tokens=32
+    )[0]
+    scheduler.add_request(high)
+    later = create_requests_with_priority(
+        1,
+        priorities=[1],
+        req_ids=["later"],
+        num_tokens=5,
+        mm_hashes_list=[["new", "refund-probe"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=1, length=1, num_encoder_tokens=compute_tokens),
+                # A raw-cost refund would incorrectly fund this extra input.
+                PlaceholderRange(offset=3, length=1, num_encoder_tokens=7),
+            ]
+        ],
+    )[0]
+    scheduler.add_request(later)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"low": 2, "high": 32, "later": 1}
+    _model_output(scheduler, output, [[], [100], []])
+
+    output = scheduler.schedule()
+    # High needs another KV block after low's encoder input was scheduled.
+    assert low.status == RequestStatus.PREEMPTED
+    assert output.scheduled_encoder_inputs == {"later": [0]}
+    assert set(output.num_scheduled_tokens) == {"high", "later"}
+
+
 @pytest.mark.parametrize(
     ("async_scheduling", "outcome", "num_speculative_tokens"),
     [
@@ -7192,7 +7301,8 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
 
 
 @pytest.mark.parametrize("image_offset", [0, 4], ids=["waiting", "running"])
-def test_ec_cpu_load_survives_local_save(image_offset):
+@pytest.mark.parametrize("num_encoder_tokens", [None, 4])
+def test_ec_cpu_load_survives_local_save(image_offset, num_encoder_tokens):
     # The LLaVA CPU cache holds exactly one FP16 image embedding.
     ec_config = ECTransferConfig(
         ec_connector="ECCPUConnector",
@@ -7215,7 +7325,11 @@ def test_ec_cpu_load_survives_local_save(image_offset):
         mm_positions=[
             [
                 PlaceholderRange(offset=image_offset, length=1),
-                PlaceholderRange(offset=image_offset + 1, length=1),
+                PlaceholderRange(
+                    offset=image_offset + 1,
+                    length=1,
+                    num_encoder_tokens=num_encoder_tokens,
+                ),
             ]
         ],
     )
@@ -8855,18 +8969,27 @@ def test_waiting_encoder_stall_does_not_starve_later_requests():
     assert "ready" in output.num_scheduled_tokens
 
 
-def test_waiting_encoder_stall_is_counted_as_deferred():
+@pytest.mark.parametrize(
+    ("budget", "num_encoder_tokens"), [(0, None), (0, 100), (25, None)]
+)
+def test_waiting_encoder_stall_is_counted_as_deferred(budget, num_encoder_tokens):
     """The requeue must go through skip_request's deferred_waiting accounting.
 
     A hand-rolled pop-and-prepend left the request out of `deferred_waiting`,
     skewing the DP prefill-capacity signal.
     """
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
-    scheduler.max_num_encoder_input_tokens = 0
+    scheduler.max_num_encoder_input_tokens = budget
     stalled = create_requests(
         num_requests=1,
         num_tokens=100,
-        mm_positions=[[PlaceholderRange(offset=0, length=50)]],
+        mm_positions=[
+            [
+                PlaceholderRange(
+                    offset=0, length=50, num_encoder_tokens=num_encoder_tokens
+                )
+            ]
+        ],
         req_ids=["stalled"],
     )[0]
     scheduler.add_request(stalled)

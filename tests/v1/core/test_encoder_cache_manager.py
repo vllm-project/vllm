@@ -12,13 +12,62 @@ from vllm.distributed.ec_transfer.ec_events import (
     ECStored,
 )
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
     compute_mm_encoder_budget,
 )
+from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    "manager_cls", [EncoderCacheManager, EncoderDecoderCacheManager]
+)
+@pytest.mark.parametrize("num_encoder_tokens", [None, 12])
+def test_pruned_encoder_compute_and_cache_budgets(manager_cls, num_encoder_tokens):
+    """Pruning reduces cache occupancy but not the encoder's compute cost."""
+    manager = manager_cls(cache_size=4)
+    request = Request(
+        request_id="pruned",
+        prompt_token_ids=[0] * 4,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="video",
+                identifier="video",
+                mm_position=PlaceholderRange(
+                    offset=0, length=4, num_encoder_tokens=num_encoder_tokens
+                ),
+            )
+        ],
+    )
+    compute_tokens = num_encoder_tokens or 4
+    assert not manager.can_allocate(request, 0, compute_tokens - 1, 0)
+    assert manager.can_allocate(request, 0, compute_tokens, 0)
+    manager.allocate(request, 0)
+    assert manager.num_free_slots == 0
+
+
+def test_pruned_encoder_load_only_reserves_retained_embeddings():
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        mm_hashes_list=[["pruned"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=4, num_encoder_tokens=12)]],
+    )
+    manager = EncoderCacheManager(cache_size=4)
+    loads = manager.reserve_loads(request, [0])
+    assert loads is not None
+    assert manager.num_free_slots == 0
+    loads["pruned"](True)
+    assert manager.get_cached_num_encoder_embeds(request, 0) == 4
 
 
 # ------------------ Mock Classes ------------------ #
@@ -911,7 +960,7 @@ def test_default_load_selection_defers_existence_checks_to_worker():
             return (load, values[load].to(device)) if load in values else False
 
     worker = MemoryWorker()
-    cache = {}
+    cache: dict[str, torch.Tensor] = {}
     try:
         assert not coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
         assert not coordinator.prepare(
@@ -926,7 +975,7 @@ def test_default_load_selection_defers_existence_checks_to_worker():
         assert entered.wait(5)
         assert worker.progress(cache) == ({}, set())
         finish.set()
-        results = {}
+        results: dict[str, bool] = {}
         deadline = time.monotonic() + 5
         while len(results) < len(jobs):
             assert time.monotonic() < deadline

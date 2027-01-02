@@ -277,8 +277,8 @@ class EncoderCacheManager:
         this method returns True.
         Older entries are evicted first.
 
-        Returns False only if the requested number of tokens exceeds both
-        the free and reclaimable capacities combined.
+        The compute budget uses the pre-pruning encoder cost, while cache
+        capacity is measured in retained embeddings.
 
         Args:
             request: The request containing the multimodal input.
@@ -304,7 +304,10 @@ class EncoderCacheManager:
         num_embeds = request.get_num_encoder_embeds(input_id)
 
         # Not enough compute budget
-        if num_embeds > encoder_compute_budget:
+        if (
+            request.mm_features[input_id].mm_position.get_num_encoder_tokens()
+            > encoder_compute_budget
+        ):
             return False
 
         num_embeds += num_embeds_to_schedule
@@ -424,7 +427,9 @@ class EncoderCacheManager:
             self._load_holds[key] = self._load_holds.get(key, 0) + 1
         for key, i in inputs.items():
             if key not in self.cached:
-                available = self.can_allocate(request, i, sizes[key], 0)
+                # Loading existing outputs requires cache space but no compute.
+                cost = request.mm_features[i].mm_position.get_num_encoder_tokens()
+                available = self.can_allocate(request, i, cost, 0)
                 assert available
                 self.cached[key] = set()
                 self.num_embeds_by_hash[key] = sizes[key]
@@ -701,7 +706,10 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
     ) -> bool:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         # Not enough compute budget
-        if num_encoder_embeds > encoder_compute_budget:
+        if (
+            request.mm_features[input_id].mm_position.get_num_encoder_tokens()
+            > encoder_compute_budget
+        ):
             return False
 
         num_encoder_embeds += num_embeds_to_schedule
