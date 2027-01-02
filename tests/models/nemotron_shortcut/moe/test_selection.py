@@ -95,11 +95,13 @@ def _supported(monkeypatch, cls, supported: bool = True) -> None:
         {"sp_size": 2},
         {"enable_eplb": True},
         {"all2all_backend": "deepep_low_latency"},
+        {"all2all_backend": "flashinfer_nvlink_one_sided"},
         {"placement": "round_robin"},
     ],
 )
 def test_expert_parallel_rejects_dispatching_tokens(override):
-    """The experts run every token, so EP must not redistribute tokens."""
+    """The experts run every token, so EP must not redistribute tokens. Only
+    the NVFP4 experts take the one-sided all-to-all, not these BF16 ones."""
     options = dict(
         use_ep=True,
         dp_size=1,
@@ -251,6 +253,39 @@ def test_nvfp4_expert_parallel_requires_even_partitions(
     experts = moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
     assert experts.local_expert_offset == offset
     assert experts.clamp == 4.0
+
+
+@pytest.mark.parametrize(
+    "backend,accepted",
+    [
+        ("allgather_reducescatter", True),
+        ("flashinfer_nvlink_one_sided", True),
+        ("deepep_high_throughput", False),
+    ],
+)
+def test_nvfp4_experts_take_tokens_with_global_routes(monkeypatch, backend, accepted):
+    """The NVFP4 experts compute each received token's routes into the local
+    expert interval, so they accept the dispatchers that deliver tokens with
+    their global routes and refuse the others."""
+    monkeypatch.setattr(moe_flashinfer, "has_cute_dsl_options", lambda *_: True)
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(),
+        use_ep=True,
+        ep_size=2,
+        ep_rank=1,
+        dp_size=2,
+        dp_rank=1,
+        all2all_backend=backend,
+    )
+    config = _moe_config(
+        experts_per_token=2, num_local_experts=32, moe_parallel_config=parallel
+    )
+    quant = FusedMoEQuantConfig.make(quant_dtype="nvfp4")
+    if accepted:
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
+        return
+    with pytest.raises(NotImplementedError, match="flashinfer_nvlink_one_sided"):
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
 
 
 def test_experts_claim_only_the_non_gated_relu2():

@@ -776,7 +776,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         handle = None
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
+            handle = self._make_prepped_xfer(
                 "WRITE",
                 stage.local_descs.handle,
                 local_block_descs_ids,
