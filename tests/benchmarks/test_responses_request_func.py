@@ -382,6 +382,17 @@ def test_incomplete_response_is_a_successful_request(event_type: str):
     assert output.output_tokens == 16
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_cr_only_terminal_event_at_eof(chunk_size: int | None):
+    stream = (text_delta("ok") + usage_event(7, 2)).replace(b"\n", b"\r")
+    output = run([stream], chunk_size=chunk_size)
+
+    assert output.success, output.error
+    assert output.generated_text == "ok"
+    assert output.prompt_len == 7
+    assert output.output_tokens == 2
+
+
 @pytest.mark.parametrize("chunk_size", [1, 3, 7, 64])
 def test_output_survives_transport_chunk_boundaries(chunk_size: int):
     """Splits inside the event line, the JSON, or a multibyte character."""
