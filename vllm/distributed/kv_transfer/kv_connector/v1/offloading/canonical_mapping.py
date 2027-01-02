@@ -19,6 +19,7 @@ import torch
 from vllm.config.cache import _layout_from_name
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     FullAttentionManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -39,6 +40,12 @@ if TYPE_CHECKING:
 
 # Version of the canonical byte format; bump on any layout change
 CANONICAL_FORMAT_VERSION = 3
+
+_CERTIFIABLE_ATTENTION_MANAGERS = (
+    FullAttentionManager,
+    SlidingWindowManager,
+    ChunkedLocalAttentionManager,
+)
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -344,7 +351,10 @@ def certify_canonical_layer(
     if isinstance(spec, MLAAttentionSpec):
         return None
 
-    if not issubclass(manager_cls, (FullAttentionManager, SlidingWindowManager)):
+    if not issubclass(manager_cls, _CERTIFIABLE_ATTENTION_MANAGERS):
+        return None
+    # Chunked-local cache hits require an unsharded attention window.
+    if cp_size > 1 and issubclass(manager_cls, ChunkedLocalAttentionManager):
         return None
     if (
         spec.num_head_slots is not None

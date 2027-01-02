@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -26,6 +27,8 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.config import (
     AuxOutputConfig,
+    CacheConfig,
+    DeviceConfig,
     KVTransferConfig,
     ParallelConfig,
     ParallelGroup,
@@ -53,6 +56,7 @@ from vllm.v1.core.kv_cache_planning import (
     kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     HiSparseDeviceManager,
     MambaManager,
@@ -1309,6 +1313,9 @@ _SWA_SPEC = SlidingWindowManager.layer_config(
 _SWA_MLA_SPEC = SlidingWindowManager.layer_config(
     _mla_spec(head_size=576), sliding_window=128
 )
+_CHUNKED_LOCAL_SPEC = ChunkedLocalAttentionManager.layer_config(
+    _full_attention_spec(), attention_chunk_size=128
+)
 
 
 def _groups(*specs: KVCacheSpec | KVCacheLayerConfig) -> list[KVCacheGroup]:
@@ -1340,6 +1347,18 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
         pytest.param(_groups(_mla_spec(head_size=576)), True, id="mla-latent"),
         pytest.param(
             _groups(_full_attention_spec(), _SWA_SPEC), True, id="attention-hybrid"
+        ),
+        pytest.param(
+            _groups(_CHUNKED_LOCAL_SPEC),
+            True,
+            marks=pytest.mark.cpu_test,
+            id="chunked-local",
+        ),
+        pytest.param(
+            _groups(_CHUNKED_LOCAL_SPEC, _full_attention_spec()),
+            True,
+            marks=pytest.mark.cpu_test,
+            id="chunked-local-hybrid",
         ),
         pytest.param(_groups(_SWA_MLA_SPEC), False, id="swa-mla"),
         pytest.param(
@@ -1713,6 +1732,40 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
         )
 
 
+@pytest.mark.cpu_test
+def test_canonical_chunked_local_stores_one_copy_of_replicated_kv():
+    # Keep one page larger than the platform alignment so duplicates are visible.
+    spec = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.float16
+    )
+    config = create_test_vllm_config(
+        model_config_kwargs={"hf_overrides": {"num_key_value_heads": 1}},
+        cache_config=CacheConfig(block_size=spec.block_size),
+        device_config=DeviceConfig("cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "canonical_layout": True,
+                "cpu_bytes_to_use": 1 << 20,
+            },
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layer = ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=128)
+    kv_config = KVCacheConfig(
+        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=_groups(layer)
+    )
+    off_config = build_offloading_config(config, as_single_stage(kv_config))
+    off = TieringOffloadingSpec(off_config)
+    assert off_config.canonical_kv_replicas == 2
+    expected_bytes = round_up(spec.page_size_bytes, off.BLOCK_SIZE_ALIGNMENT)
+    assert off.kv_bytes_per_chunk == expected_bytes
+
+
 def test_canonical_dcp_certification_gates():
     """Static certification fails closed on unsharded DCP layers, bad interleave,
     PCP, mixed layer replica counts, unsupported page layouts, or
@@ -1754,6 +1807,10 @@ def test_canonical_dcp_certification_gates():
         block_size=8, num_kv_heads=1, head_size=128, dtype=torch.float16
     )
     assert _certifies([attn_1h], tp=2, dcp=2, interleave=2)
+    chunked = ChunkedLocalAttentionManager.layer_config(
+        attn_1h, attention_chunk_size=128
+    )
+    assert not _certifies([chunked], tp=2, dcp=2)
     assert not _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=2)
     assert _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=1)
     assert not _certifies([attn_1h], tp=2, dcp=2, interleave=3)
