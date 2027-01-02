@@ -506,17 +506,23 @@ def _oot_experts(weight_key) -> type[TritonExperts]:
 
     class OOTExperts(TritonExperts):
         @staticmethod
-        def is_supported_config(cls, moe_config, key, act_key, act_format):
-            return key == weight_key, f"supports only {weight_key}"
+        def is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        ):
+            return (
+                weight_key == supported_weight_key,
+                f"supports only {supported_weight_key}",
+            )
 
         @staticmethod
-        def _supports_quant_scheme(key, act_key):
-            return key == weight_key
+        def _supports_quant_scheme(weight_key, activation_key):
+            return weight_key == supported_weight_key
 
         @staticmethod
         def prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
             return w13, w2.transpose(1, 2), w13_scale, w2_scale * 2
 
+    supported_weight_key = weight_key
     return OOTExperts
 
 

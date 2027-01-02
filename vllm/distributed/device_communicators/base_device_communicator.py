@@ -442,8 +442,12 @@ class DeviceCommunicatorBase:
         torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
 
-    def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
-        """Broadcast a tensor from source rank to all ranks."""
+    def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor | None:
+        """Broadcast a tensor in place.
+
+        The default uses a group-local source rank and returns the input.
+        XPU uses a world rank and returns None.
+        """
         if self.world_size == 1:
             return tensor
         torch.distributed.broadcast(tensor, self.ranks[src], self.device_group)

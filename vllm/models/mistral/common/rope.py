@@ -47,12 +47,12 @@ class MistralRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         # `apply_scale: false` checkpoints must not rescale cos/sin.
         assert not is_yarn or self.mscale == 1.0
 
-    def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
+    def _compute_inv_freq(self, base: float) -> torch.Tensor:
+        pos_freqs = base ** (
             torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+        inv_freq_interpolation = 1.0 / (self.scaling_factor * pos_freqs)
         if self.lerope_alpha is not None:
             lerope_scale = torch.exp(self.lerope_alpha.to(pos_freqs))
             inv_freq_extrapolation = inv_freq_extrapolation * lerope_scale
@@ -62,7 +62,7 @@ class MistralRotaryEmbedding(DeepseekScalingRotaryEmbedding):
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
-            self.base,
+            base,
             self.max_position_embeddings,
         )
         extrapolation_mask = 1 - yarn_linear_ramp_mask(

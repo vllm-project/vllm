@@ -1,11 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from vllm.utils.import_utils import PlaceholderModule, _has_module, import_plugin
+from vllm.utils.import_utils import (
+    LazyLoader,
+    PlaceholderModule,
+    _has_module,
+    import_plugin,
+)
+
+
+def test_lazy_loader_accepts_module_attribute_name(monkeypatch):
+    local_name = "_vllm_test_lazy_math"
+    parent_globals = {}
+    monkeypatch.setitem(sys.modules, local_name, None)
+    loader = LazyLoader(local_name, parent_globals, "math")
+
+    assert loader.__getattr__(name="sqrt") is math.sqrt
+    assert loader.sqrt is math.sqrt
+    assert parent_globals[local_name] is math
 
 
 def _raises_module_not_found():

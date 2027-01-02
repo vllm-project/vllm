@@ -245,8 +245,8 @@ class HcUpGateMixSmallMKernel(VllmCuTeDSLJitKernel[CompileKey]):
             for row_groups_per_cta in range(1, (max_m + 15) // 16 + 1)
         ]
 
-    def warmup_inputs(self, key: CompileKey) -> tuple[Any, ...]:
-        hidden, rank, _, dtype, _ = key
+    def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
+        hidden, rank, _, dtype, _ = compile_key
         dtype = _DTYPES[dtype]
         rows = cute.sym_int()
         width = STREAMS * hidden
@@ -258,9 +258,9 @@ class HcUpGateMixSmallMKernel(VllmCuTeDSLJitKernel[CompileKey]):
             make_fake_tensor(dtype, (rows, hidden), (hidden, 1), assumed_align=16),
         )
 
-    def compile(self, key: CompileKey) -> None:
-        with torch.accelerator.device_index(key[-1]):
-            super().compile(key)
+    def compile(self, compile_key: CompileKey) -> None:
+        with torch.accelerator.device_index(compile_key[-1]):
+            super().compile(compile_key)
 
     @kernel_launcher
     def __call__(

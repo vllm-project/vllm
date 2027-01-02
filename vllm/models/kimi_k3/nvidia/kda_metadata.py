@@ -13,7 +13,7 @@ RecoverSSM path implemented here instead of the Mamba2 ReplaySSM kernel.
 
 from dataclasses import dataclass, field
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    _call_gdn_build,
     build_flashinfer_kda_checkpoint_plan,
 )
 from vllm.v1.attention.backends.recoverssm_metadata import (
@@ -273,7 +274,39 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         self.recoverssm_context = context
         return context
 
-    def build(  # type: ignore[override]
+    @overload
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+        fast_build: bool = False,
+    ) -> KimiK3KDAMetadata: ...
+
+    @overload
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        *,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+    ) -> KimiK3KDAMetadata: ...
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        *args: Any,
+        **kwargs: Any,
+    ) -> KimiK3KDAMetadata:
+        return _call_gdn_build(
+            self._build_metadata, common_prefix_len, common_attn_metadata, args, kwargs
+        )
+
+    def _build_metadata(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,

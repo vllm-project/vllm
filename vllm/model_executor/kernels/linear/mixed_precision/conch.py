@@ -49,21 +49,21 @@ class ConchLinearKernel(MPLinearKernel):
         return 80
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
-        if c.act_type not in (torch.float16, torch.bfloat16):
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        if config.act_type not in (torch.float16, torch.bfloat16):
             return False, "ConchLinearKernel only supports 16-bit activations"
 
-        if c.weight_type not in _CONCH_SUPPORTED_WEIGHT_TYPES:
+        if config.weight_type not in _CONCH_SUPPORTED_WEIGHT_TYPES:
             error_msg = (
-                f"Weight type ({c.weight_type}) not supported by "
+                f"Weight type ({config.weight_type}) not supported by "
                 "ConchLinearKernel, supported types are: "
                 f"{_CONCH_SUPPORTED_WEIGHT_TYPES}"
             )
             return False, error_msg
 
-        if c.group_size not in _CONCH_SUPPORTED_GROUP_SIZES:
+        if config.group_size not in _CONCH_SUPPORTED_GROUP_SIZES:
             error_msg = (
-                f"Group size ({c.group_size}) not supported by "
+                f"Group size ({config.group_size}) not supported by "
                 "ConchLinearKernel, supported group sizes are: "
                 f"{_CONCH_SUPPORTED_GROUP_SIZES}"
             )
@@ -79,8 +79,8 @@ class ConchLinearKernel(MPLinearKernel):
 
         # conch's B and scale loads are unmasked, so an unaddressable K cannot be
         # padded away (N can) and is a hard reject.
-        K = c.partition_weight_shape[0]
-        gs = K if c.group_size == -1 else c.group_size
+        K = config.partition_weight_shape[0]
+        gs = K if config.group_size == -1 else config.group_size
         block_n, block_k = _conch_tile_sizes()
         if K % block_k != 0:
             error_msg = f"K ({K}) must be divisible by conch's block_k ({block_k})"
@@ -96,8 +96,8 @@ class ConchLinearKernel(MPLinearKernel):
 
         # The pad is copied from the unpacked launch-layout weight, which is
         # ceil-packed along N, so a partial packing group cannot be padded.
-        N = c.partition_weight_shape[1]
-        pack_factor = 32 // c.weight_type.size_bits
+        N = config.partition_weight_shape[1]
+        pack_factor = 32 // config.weight_type.size_bits
         if N % pack_factor != 0:
             error_msg = (
                 f"N ({N}) must be divisible by the {pack_factor}-column packing "

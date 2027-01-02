@@ -29,9 +29,9 @@ class TritonFp8LinearKernel(Fp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        act_group = c.activation_quant_key.scale.group_shape
-        weight_group = c.weight_quant_key.scale.group_shape
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        act_group = config.activation_quant_key.scale.group_shape
+        weight_group = config.weight_quant_key.scale.group_shape
         if not (act_group.is_per_tensor() or act_group.is_per_token()):
             return False, "requires per-tensor or per-token activation scales."
         if not (

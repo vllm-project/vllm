@@ -35,7 +35,6 @@ class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
     """
 
     @property
-    # ty: ignore[incompatible-property-override]
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         kernel = getattr(self, "kernel", None)
         return kernel is not None and getattr(

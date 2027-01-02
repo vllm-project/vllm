@@ -20,8 +20,13 @@ from einops import rearrange
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
-from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
+from vllm.models.kimi_k3.nvidia.kda_metadata import (
+    KimiK3KDAMetadata,
+    KimiK3KDAMetadataBuilder,
+)
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import _call_gdn_build
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
@@ -176,13 +181,13 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
         builder.recoverssm_context = context
         return context
 
-    def build(
-        common_prefix_len,
-        common_attn_metadata,
-        num_accepted_tokens=None,
-        num_decode_draft_tokens_cpu=None,
-        fast_build=False,
-    ):
+    def build_recover(
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+        fast_build: bool = False,
+    ) -> KimiK3KDAMetadata:
         metadata = base_build(
             common_prefix_len,
             common_attn_metadata,
@@ -210,6 +215,16 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
                 metadata.recoverssm_context = step  # type: ignore[assignment]
         metadata.recoverssm_deferred = deferred  # type: ignore[attr-defined]
         return metadata
+
+    def build(
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        *args: Any,
+        **kwargs: Any,
+    ) -> KimiK3KDAMetadata:
+        return _call_gdn_build(
+            build_recover, common_prefix_len, common_attn_metadata, args, kwargs
+        )
 
     builder._get_recoverssm_context = get_context  # type: ignore[method-assign]
     builder.build = build  # type: ignore[method-assign]

@@ -3,16 +3,24 @@
 """Base class for attention-like layers."""
 
 from abc import ABC, abstractmethod
+from typing import Generic
 
 import torch
+from typing_extensions import TypeVar
 
 from vllm.config import VllmConfig
 from vllm.config.parallel import ParallelGroup
-from vllm.v1.attention.backend import AttentionBackend, AttentionImpl
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionImplBase,
+)
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+_ImplT = TypeVar("_ImplT", bound=AttentionImplBase, default=AttentionImpl)
 
-class AttentionLayerBase(ABC):
+
+class AttentionLayerBase(ABC, Generic[_ImplT]):
     """Base class for attention-like layers (Attention, Mamba, etc.)
     that support the v1 engine.
 
@@ -20,7 +28,7 @@ class AttentionLayerBase(ABC):
     from different layer types.
     """
 
-    impl: "AttentionImpl"
+    impl: _ImplT
     supports_dcp: bool = True
     # The parallelism group whose sizes this layer runs at, if not the model's.
     parallel_group: ParallelGroup | None = None

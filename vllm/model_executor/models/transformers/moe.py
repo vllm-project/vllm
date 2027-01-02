@@ -19,7 +19,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 import torch.nn as nn
@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import PrecomputedMoERouting
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -54,7 +55,7 @@ from vllm.model_executor.models.utils import (
 from vllm.transformers_utils.config import CONFIG_FIELD_ALIASES
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 
-from .base import Base
+from .base import _ModelBase
 from .utils import log_replacement, maybe_per_layer
 
 if TYPE_CHECKING:
@@ -71,16 +72,20 @@ class TransformersMoEState:
 
 # --8<-- [start:transformers_fused_moe]
 @PluggableLayer.register("transformers_fused_moe")
-class TransformersMoERunner(MoERunner):
+class TransformersMoERunner(MoERunner[PrecomputedMoERouting]):
     """Custom MoERunner for the Transformers modeling backend."""
 
     # --8<-- [end:transformers_fused_moe]
+    if TYPE_CHECKING:
+
+        def __new__(cls, *args: Any, **kwargs: Any) -> Self: ...
+
     def __init__(self, *args, moe_state: TransformersMoEState, **kwargs):
         super().__init__(*args, **kwargs)
         self._moe_state = moe_state
         self._moe_state.is_sequence_parallel = self.moe_config.is_sequence_parallel
 
-    def forward(  # type: ignore[override]
+    def _forward_precomputed(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
@@ -100,12 +105,14 @@ class TransformersMoERunner(MoERunner):
             self.layer_name,
         )
 
+    _forward_dispatch = _forward_precomputed
+
     def _forward_super(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
-        return super().forward(hidden_states, topk_weights)
+        return self._forward_native(hidden_states, topk_weights)
 
 
 def _transformers_moe_forward(
@@ -239,7 +246,7 @@ class TransformersRoutedExperts(RoutedExperts):
             yield name, weight
 
 
-class MoEMixin(MixtureOfExperts, Base):
+class MoEMixin(MixtureOfExperts, _ModelBase):
     mlp_layers: list[nn.Module]
     """MoE blocks whose experts were replaced, for the `MixtureOfExperts` methods."""
 

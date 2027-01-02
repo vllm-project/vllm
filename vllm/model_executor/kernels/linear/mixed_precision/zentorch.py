@@ -52,17 +52,17 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
     `zentorch_woq_linear` (W4A16)."""
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_zen_cpu():
             return False, "ZentorchWNA16 requires an AMD Zen CPU."
 
         # Not super(): its N/K multiple-of-32 rule is a oneDNN packing
         # constraint the zentorch repack does not share.
-        if c.weight_type not in _CPUWNA16_SUPPORTED_QUANT_TYPES:
+        if config.weight_type not in _CPUWNA16_SUPPORTED_QUANT_TYPES:
             return (
                 False,
                 (
-                    f"Quant type ({c.weight_type}) not supported by "
+                    f"Quant type ({config.weight_type}) not supported by "
                     "CPUWNA16, supported types are: "
                     f"{_CPUWNA16_SUPPORTED_QUANT_TYPES}"
                 ),
@@ -70,13 +70,13 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
 
         # -1 is per-channel, one group spanning K. Anything else has to divide
         # K, which is stricter than the parent's multiple-of-2 rule.
-        if c.group_size != -1:
-            in_features = c.partition_weight_shape[0]
-            if c.group_size <= 0 or in_features % c.group_size != 0:
+        if config.group_size != -1:
+            in_features = config.partition_weight_shape[0]
+            if config.group_size <= 0 or in_features % config.group_size != 0:
                 return (
                     False,
                     (
-                        f"Group size ({c.group_size}) must divide input size "
+                        f"Group size ({config.group_size}) must divide input size "
                         f"({in_features})"
                     ),
                 )

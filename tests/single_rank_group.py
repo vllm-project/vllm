@@ -92,15 +92,15 @@ class _ParallelGroupOverride(ContextDecorator):
     def _recreate_cm(self) -> "_ParallelGroupOverride":
         return _ParallelGroupOverride(self.group)
 
-    def __call__(self, function):
-        if isgeneratorfunction(function):
+    def __call__(self, func):
+        if isgeneratorfunction(func):
 
-            @wraps(function)
+            @wraps(func)
             def wrapped(*args: Any, **kwargs: Any):
                 with self._recreate_cm():
-                    return (yield from function(*args, **kwargs))
+                    return (yield from func(*args, **kwargs))
         else:
-            wrapped = super().__call__(function)
+            wrapped = super().__call__(func)
 
         decorated: Any = wrapped
         decorated._uses_single_rank_groups = True

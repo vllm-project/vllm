@@ -96,10 +96,10 @@ class FlashInferWarmupCache(WarmupCache):
             return
         self._publish_autotune_table(self._key)
 
-    def request_params(self, model: "torch.nn.Module") -> dict[str, Any]:
+    def request_params(self, ctx: "torch.nn.Module") -> dict[str, Any]:
         assert self._vllm_config is not None
         return {
-            "config_hash": flashinfer_autotune_config_hash(self._vllm_config, model),
+            "config_hash": flashinfer_autotune_config_hash(self._vllm_config, ctx),
             "dp_rank": self._vllm_config.parallel_config.data_parallel_rank,
             "rank": get_world_group().rank_in_group,
         }
@@ -192,8 +192,8 @@ class FlashInferWarmupCache(WarmupCache):
             raise ValueError(f"autotune table environment mismatch: {details}")
         return payload
 
-    def install(self, model: "torch.nn.Module", payload: dict[str, Any]) -> None:
+    def install(self, ctx: "torch.nn.Module", payload: dict[str, Any]) -> None:
         (data,) = payload.values()
-        key, _ = self._table_key(model)
+        key, _ = self._table_key(ctx)
         self.store_sources[0].put(key, json.dumps(data).encode())
         logger.info("Installed remote FlashInfer autotune table: %s", key)

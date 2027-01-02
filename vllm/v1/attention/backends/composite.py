@@ -428,9 +428,9 @@ def create_composite_attention_backend(
             )
 
         @classmethod
-        def supports_kv_cache_dtype(cls, dtype):
+        def supports_kv_cache_dtype(cls, kv_cache_dtype):
             return all(
-                backend.supports_kv_cache_dtype(dtype)
+                backend.supports_kv_cache_dtype(kv_cache_dtype)
                 for backend in (general_backend, causal_backend)
             )
 

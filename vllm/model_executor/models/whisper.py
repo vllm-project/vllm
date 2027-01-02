@@ -154,7 +154,7 @@ class WhisperPositionalEmbedding(nn.Embedding):
         return self.weight[position_ids]
 
 
-class WhisperAttention(nn.Module):
+class _WhisperAttentionBase(nn.Module):
     def __init__(
         self,
         embed_dim: int,
@@ -249,6 +249,8 @@ class WhisperAttention(nn.Module):
             prefix=f"{prefix}.qkv_proj",
         )
 
+
+class WhisperAttention(_WhisperAttentionBase):
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -281,7 +283,7 @@ class WhisperAttention(nn.Module):
         return output
 
 
-class WhisperCrossAttention(WhisperAttention):
+class WhisperCrossAttention(_WhisperAttentionBase):
     def __init__(
         self,
         embed_dim: int,
@@ -326,7 +328,7 @@ class WhisperCrossAttention(WhisperAttention):
             prefix=f"{prefix}.kv_proj",
         )
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor | None,
@@ -494,7 +496,9 @@ class WhisperDecoderLayer(nn.Module):
         return hidden_states
 
 
-class WhisperEncoder(nn.Module):
+class WhisperEncoderBase(nn.Module):
+    """Shared initialization for Whisper-based audio encoders."""
+
     def __init__(
         self,
         *,
@@ -563,6 +567,8 @@ class WhisperEncoder(nn.Module):
                 sinusoids(*self.embed_positions.weight.shape)
             )
 
+
+class WhisperEncoder(WhisperEncoderBase):
     def forward(
         self, input_features: torch.Tensor | list[torch.Tensor]
     ) -> torch.Tensor:

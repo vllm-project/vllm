@@ -429,7 +429,8 @@ class TritonW4A16LinearKernel(MPLinearKernel):
         return 0
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
             return False, "TritonW4A16LinearKernel requires CUDA, ROCm or XPU"
 

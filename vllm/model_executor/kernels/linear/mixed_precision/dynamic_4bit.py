@@ -32,14 +32,14 @@ class Dynamic4bitLinearKernel(MPLinearKernel):
         return 1
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_cpu():
             return False, "Only CPU is supported"
-        if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
-            return False, f"Unsupported quant type {c.weight_type}"
+        if config.weight_type not in cls.SUPPORTED_QUANT_TYPES:
+            return False, f"Unsupported quant type {config.weight_type}"
         if (
             current_platform.get_cpu_architecture() == CpuArchEnum.ARM
-            and c.act_type
+            and config.act_type
             not in [
                 torch.float32,
                 torch.bfloat16,
@@ -53,13 +53,13 @@ class Dynamic4bitLinearKernel(MPLinearKernel):
                     " BFloat16 or Float16 activations"
                 ),
             )
-        if c.full_weight_shape[0] % c.group_size != 0:
+        if config.full_weight_shape[0] % config.group_size != 0:
             return (
                 False,
                 (
-                    f"Group size ({c.group_size}) does not evenly divide"
+                    f"Group size ({config.group_size}) does not evenly divide"
                     " the number of input features "
-                    f"({c.full_weight_shape[0]})"
+                    f"({config.full_weight_shape[0]})"
                 ),
             )
         if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:

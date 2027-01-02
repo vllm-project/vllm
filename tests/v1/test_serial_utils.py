@@ -149,7 +149,7 @@ def test_multimodal_kwargs():
 
     # check all modalities were recovered and do some basic sanity checks
     assert len(decoded) == 3
-    images = decoded["image"]
+    images = decoded.__getitem__(key="image")
     assert len(images) == 1
     assert len(images[0].items()) == 2
     assert list(images[0].keys()) == ["i0", "i1"]

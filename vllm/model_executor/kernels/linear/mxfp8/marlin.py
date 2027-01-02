@@ -46,7 +46,8 @@ class MarlinMxfp8LinearKernel(Mxfp8LinearKernel):
         return None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         N, K = c.weight_shape
         if N <= 0 or K <= 0:
             return False, f"Marlin MXFP8 requires positive N and K, got N={N}, K={K}."

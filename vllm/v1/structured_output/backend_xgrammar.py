@@ -302,8 +302,8 @@ class XgrammarGrammar(StructuredOutputGrammar):
         self.num_processed_tokens -= num_tokens
         self._is_terminated = self.matcher.is_terminated()
 
-    def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
-        self.matcher.fill_next_token_bitmask(bitmask, idx)
+    def fill_bitmask(self, bitmask: torch.Tensor, batch_index: int) -> None:
+        self.matcher.fill_next_token_bitmask(bitmask, batch_index)
 
     def is_terminated(self) -> bool:
         return self._is_terminated

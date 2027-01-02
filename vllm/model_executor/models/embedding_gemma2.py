@@ -20,6 +20,7 @@ from transformers.models.embedding_gemma2.processing_embedding_gemma2 import (
 from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 import (
     EmbeddingGemma2VideoProcessor,
 )
+from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
 from transformers.video_utils import VideoMetadata
 
 from vllm import envs
@@ -52,6 +53,7 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4MultimodalEmbedder,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
+    _get_do_resize,
     _get_max_soft_tokens,
     _video_patch_bytes,
 )
@@ -545,13 +547,14 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             ),
         )
 
-    def get_image_repl(  # type: ignore[override]
+    def get_image_repl(
         self,
         *,
         image_width: int,
         image_height: int,
-        processor: EmbeddingGemma2Processor | None,
+        processor: Gemma4Processor | EmbeddingGemma2Processor | None,
         max_soft_tokens: int | None = None,
+        do_resize: bool = True,
     ) -> PromptUpdateDetails:
         if processor is None:
             processor = self.get_hf_processor()
@@ -560,6 +563,7 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             image_width,
             image_height,
             max_soft_tokens=max_soft_tokens,
+            do_resize=do_resize,
         )
         config = self.get_hf_config()
         assert config.boi_token_id is not None
@@ -1016,6 +1020,9 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                     image_height=image_size.height,
                     processor=hf_processor,
                     max_soft_tokens=max_soft_tokens,
+                    do_resize=_get_do_resize(
+                        merged_kwargs, hf_processor.image_processor.do_resize
+                    ),
                 )
 
             prompt_updates.append(

@@ -17,7 +17,7 @@ keep these names and stay in this module.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, TypeAlias
 
 import torch
 
@@ -78,6 +78,21 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.minimax_m3.amd.sparse_attention_msa import (
+        MiniMaxM3SparseAiterPAImpl,
+    )
+    from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+        MiniMaxM3SparseRocmNvfp4Impl,
+    )
+    from vllm.models.minimax_m3.nvidia.sparse_attention_flashinfer import (
+        MiniMaxM3SparseFlashInferImpl,
+    )
+    from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
+        MiniMaxM3SparseMSAImpl,
+        MiniMaxM3SparseMSANvfp4Impl,
+    )
 
 logger = init_logger(__name__)
 
@@ -613,6 +628,20 @@ def minimax_m3_use_flashinfer_msa(
     )
 
 
+if TYPE_CHECKING:
+    MiniMaxM3SparseSelectedImpl: TypeAlias = (
+        MiniMaxM3SparseTritonImpl
+        | MiniMaxM3SparseAiterPAImpl
+        | MiniMaxM3SparseRocmNvfp4Impl
+        | MiniMaxM3SparseFlashInferImpl
+        | MiniMaxM3SparseMSAImpl
+        | MiniMaxM3SparseMSANvfp4Impl
+    )
+else:
+    # Keep platform-specific backend imports lazy at runtime.
+    MiniMaxM3SparseSelectedImpl = MiniMaxM3SparseImpl
+
+
 def select_main_backend_and_impl_cls(
     *,
     topk_blocks: int,
@@ -620,7 +649,7 @@ def select_main_backend_and_impl_cls(
     num_kv_heads: int,
     emits_sparse_block_table: bool = False,
     use_flashinfer_msa: bool = False,
-) -> tuple[type[MiniMaxM3SparseBackend], type[MiniMaxM3SparseImpl]]:
+) -> tuple[type[MiniMaxM3SparseBackend], type[MiniMaxM3SparseSelectedImpl]]:
     """Pick the main attention backend and implementation.
 
     Blackwell (SM100) uses the MSA attend for supported top-k block counts

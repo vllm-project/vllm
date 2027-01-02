@@ -36,7 +36,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
-from vllm.models.muse_spark.amd.model import MuseSparkDecoderLayer
+from vllm.models.muse_spark.amd.model import _MuseSparkDecoderLayerBase
 from vllm.models.muse_spark.amd.mono.drafter import maybe_attach_drafter
 from vllm.models.muse_spark.amd.ops import fused_markov
 from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
@@ -52,7 +52,7 @@ from vllm.transformers_utils.configs.muse_spark import MuseSparkDSparkConfig
 logger = init_logger(__name__)
 
 
-class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
+class MuseSparkDSparkDecoderLayer(_MuseSparkDecoderLayerBase):
     """Dense Muse layer with the draft's materialized, gated FP32 residual."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -64,7 +64,7 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
                 "Muse Spark DSpark layers must share their positional mode"
             )
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,

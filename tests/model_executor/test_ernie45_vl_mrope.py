@@ -5,6 +5,10 @@ from dataclasses import dataclass
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
+    Ernie4_5_VLRotaryEmbedding,
+)
 from vllm.model_executor.models.ernie45_vl import (
     Ernie4_5_VLMoeForConditionalGeneration,
 )
@@ -143,3 +147,25 @@ def test_get_mrope_input_positions_interleaved_image_and_video():
 
     assert torch.equal(positions, expected)
     assert delta == -2
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "image"])
+def test_ernie45_vl_mrope_cpu_matches_native(multimodal):
+    positions = torch.arange(3)
+    if multimodal:
+        positions = torch.stack((positions, positions + 1, positions + 2))
+    query = torch.arange(3 * 16, dtype=torch.float32).reshape(3, 16)
+    key = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)
+    with set_current_vllm_config(VllmConfig()):
+        embedding = Ernie4_5_VLRotaryEmbedding(
+            head_size=8,
+            rotary_dim=8,
+            max_position_embeddings=16,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[1, 1, 2],
+        )
+        expected = embedding.forward_native(positions, query, key)
+        actual = embedding.forward_cpu(positions, query, key)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

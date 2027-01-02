@@ -305,7 +305,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
         return attn_metadata
 
-    def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
+    def update_draft_decode_metadata(self, metadata: TritonAttentionMetadata) -> None:
         pass
 
 

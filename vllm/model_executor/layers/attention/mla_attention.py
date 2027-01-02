@@ -482,7 +482,7 @@ def split_kv_b_proj(
     return weight.split([qk_nope_head_dim, v_head_dim], dim=-1)
 
 
-class MLAAttention(nn.Module, AttentionLayerBase):
+class MLAAttentionBase(nn.Module, AttentionLayerBase):
     """Multi-Head Latent Attention layer.
 
     NOTE: Please read the comment at the top of the file before trying to
@@ -1093,7 +1093,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if cache is not None and cache.runtime.is_group_leader:
             cache.prepare_group_for_batch(attn_metadata)
 
-    def forward(
+    def _forward_projected(
         self,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,
@@ -1974,6 +1974,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self._apply_lora_projection(lora_input, out, is_query=False)
 
 
+class MLAAttention(MLAAttentionBase):
+    """MLA layer for callers that supply projected Q and compressed KV."""
+
+    forward = MLAAttentionBase._forward_projected
+
+
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,
@@ -2291,7 +2297,7 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
 
 
 M = TypeVar("M", bound=MLACommonMetadata)
-A = TypeVar("A", bound=AttentionMetadata)
+A = TypeVar("A", bound=MLACommonMetadata)
 
 
 @dataclass(slots=True)
@@ -3699,7 +3705,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
 
         return output, output_lse
 
-    def forward_mha(  # type: ignore[override]
+    def forward_mha(
         self,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,

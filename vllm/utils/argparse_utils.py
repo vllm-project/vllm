@@ -17,6 +17,7 @@ from argparse import (
     _ArgumentGroup,
 )
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import Any, NoReturn
 
 import regex as re
@@ -310,13 +311,12 @@ class FlexibleArgumentParser(ArgumentParser):
         # determine help from format above
         return formatter.format_help()
 
-    def parse_args(  # type: ignore[override]
+    def parse_args(
         self,
-        args: list[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: Namespace | None = None,
     ):
-        if args is None:
-            args = sys.argv[1:]
+        args = sys.argv[1:] if args is None else list(args)
         self._show_serve_task_hint = args[:1] == ["serve"] and any(
             re.match(r"^--task(=.+|$)", arg) for arg in args[1:]
         )

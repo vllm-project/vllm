@@ -83,7 +83,7 @@ def test_vocab_size_is_respected(tokenizer, backend: str, vocab_size_delta: int)
     grammar = structured_output_backend.compile_grammar(
         StructuredOutputOptions.REGEX, REGEX
     )
-    grammar.fill_bitmask(bitmask, 0)
+    grammar.fill_bitmask(bitmask, batch_index=0)
 
     first = _single_token(tokenizer, "1")
     invalid = _single_token(tokenizer, "z")

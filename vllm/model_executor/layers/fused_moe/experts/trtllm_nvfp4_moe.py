@@ -526,12 +526,12 @@ class TrtLlmNvFp4ExpertsMonolithic(
 
     @staticmethod
     def _supports_routing_method(
-        routing_method_type: RoutingMethodType,
+        routing_method: RoutingMethodType,
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
         # NOTE(rob): this is a conservative list.
-        return routing_method_type in [
+        return routing_method in [
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,

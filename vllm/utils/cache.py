@@ -3,7 +3,7 @@
 from collections import UserDict
 from collections.abc import Callable, Hashable, Iterator, KeysView, Mapping
 from types import MappingProxyType
-from typing import NamedTuple, TypeVar, cast, overload
+from typing import Any, NamedTuple, TypeVar, cast, overload
 
 import cachetools
 
@@ -131,12 +131,15 @@ class LRUCache(cachetools.LRUCache[_K, _V]):
         return self._Cache__data.get(key, default)
 
     @overload
-    def get(self, key: _K, /) -> _V | None: ...
+    def get(self, key: object, /, default: None = None) -> _V | None: ...
 
     @overload
-    def get(self, key: _K, /, default: _V | _T) -> _V | _T: ...
+    def get(self, key: object, /, default: _V) -> _V: ...
 
-    def get(self, key: _K, /, default: _V | _T | None = None) -> _V | _T | None:
+    @overload
+    def get(self, key: object, /, default: _T) -> _V | _T: ...
+
+    def get(self, key: Any, /, default: _V | _T | None = None) -> _V | _T | None:
         value: _V | _T | None
         if key in self:
             value = self.__getitem__(key, update_info=False)  # type: ignore[call-arg]

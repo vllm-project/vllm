@@ -161,8 +161,8 @@ from vllm.models.minimax_m3.common.mm_preprocess import (
 from vllm.models.minimax_m3.common.sparse_attention import (
     SPARSE_LAYER_TYPES,
     MiniMaxM3SparseBackend,
-    MiniMaxM3SparseImpl,
     MiniMaxM3SparseMetadata,
+    MiniMaxM3SparseSelectedImpl,
     minimax_m3_rebase_slots_to_page16,
     minimax_m3_use_aiter_sparse_pa,
     select_main_backend_and_impl_cls,
@@ -716,7 +716,9 @@ def _kv_insert_operand(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous()
 
 
-class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
+class MiniMaxM3SparseAttention(
+    nn.Module, AttentionLayerBase[MiniMaxM3SparseSelectedImpl]
+):
     """Block-sparse attention layer with the lightning-indexer branch.
 
     This is a merged attention layer: it owns the projections (qkv + index
@@ -868,8 +870,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             num_kv_heads=self.num_kv_heads,
             emits_sparse_block_table=self.indexer_emits_table,
         )
-        # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
-        self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
+        self.impl: MiniMaxM3SparseSelectedImpl = main_impl_cls(
             self.num_heads,
             self.head_dim,
             self.scaling,
@@ -1527,8 +1528,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 output,
                 decode_sparse_table=decode_sparse_table,
             )
-        kw = {} if quant_out is None else {"quant_out": quant_out}  # the NVFP4 impl's
-        return self.impl.forward(self, query, self.kv_cache, output, **kw)
+        if quant_out is not None:
+            from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+                MiniMaxM3SparseRocmNvfp4Impl,
+            )
+
+            assert isinstance(self.impl, MiniMaxM3SparseRocmNvfp4Impl)
+            return self.impl.forward(
+                self, query, self.kv_cache, output, quant_out=quant_out
+            )
+        return self.impl.forward(self, query, self.kv_cache, output)
 
 
 def _mxfp8_linear_kernel(linear: nn.Module):

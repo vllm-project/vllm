@@ -83,7 +83,7 @@ class CandidateRowsKernel(VllmCuTeDSLJitKernel[int]):
     def get_warmup_keys(self, *, compress_ratio: int) -> list[int]:
         return [compress_ratio]
 
-    def warmup_inputs(self, key: int) -> tuple[Any, ...]:
+    def warmup_inputs(self, compile_key: int) -> tuple[Any, ...]:
         return tuple(
             make_fake_tensor(Int32, (cute.sym_int(),), (1,), assumed_align=4)
             for _ in range(4)

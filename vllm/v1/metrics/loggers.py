@@ -78,7 +78,7 @@ class StatLoggerBase(ABC):
     def log(self):  # noqa
         pass
 
-    def record_sleep_state(self, is_awake: int, level: int):  # noqa
+    def record_sleep_state(self, sleep: int, level: int):  # noqa
         pass
 
 

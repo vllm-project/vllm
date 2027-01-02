@@ -2348,8 +2348,8 @@ def test_replicated_lora_preserves_base_forward_for_subclasses(
     assert check_punica_wrapper(punica_wrapper)
 
     class OffsetReplicatedLinear(ReplicatedLinear):
-        def forward(self, input_):
-            output, output_bias = super().forward(input_)
+        def forward(self, x):
+            output, output_bias = super().forward(x)
             return output + 1, output_bias
 
     layer = OffsetReplicatedLinear(32, 16, bias=False, params_dtype=dtype)
@@ -2380,7 +2380,7 @@ def test_replicated_lora_preserves_base_forward_for_subclasses(
 
     expected_results = []
     for input_ in inputs:
-        result = layer(input_)[0]
+        result = layer(x=input_)[0]
         result += input_ @ lora_a.T @ lora_b.T
         expected_results.append(result)
 

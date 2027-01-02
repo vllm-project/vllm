@@ -279,9 +279,9 @@ class Qwen4ExpPLEPoolEmbedding(Qwen4ExpPLEDeviceEmbedding, WeightReloadValidator
         if first < last:
             self._loaded_ranges.append((first, last))
 
-    def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
         assert self.table is not None
-        rows = self.pool.lookup([self.table], ngram_ids.unsqueeze(-2))[0]
+        rows = self.pool.lookup([self.table], input_.unsqueeze(-2))[0]
         return rows[..., : self.embedding_dim].view(self.weight.dtype)
 
 

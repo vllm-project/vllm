@@ -154,7 +154,7 @@ def test_draft_decode_update_matches_fresh_build(builder_cls):
     # The replayed batch arrives through the same persistent input buffers.
     captured.seq_lens.copy_(replayed.seq_lens)
     captured.block_table_tensor.copy_(replayed.block_table_tensor)
-    builder.update_draft_decode_metadata(metadata)
+    builder.update_draft_decode_metadata(metadata=metadata)
 
     expected = _draft_builder(builder_cls, rswa_window=None).build(0, replayed)
     assert torch.equal(metadata.seq_lens, expected.seq_lens)

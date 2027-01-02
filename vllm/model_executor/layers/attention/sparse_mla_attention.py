@@ -19,7 +19,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
-    MLAAttention,
+    MLAAttentionBase,
     MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonMetadata,
@@ -420,8 +420,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 make_dcp_shardq_planner,
             )
 
-            # Only MLAAttention layers set use_shardq.
-            assert isinstance(attention_layer, MLAAttention)
+            # Only MLAAttentionBase layers set use_shardq.
+            assert isinstance(attention_layer, MLAAttentionBase)
             self.dcp_shardq = make_dcp_shardq_planner(
                 kv_cache_spec, attention_layer, self.device
             )
@@ -1472,20 +1472,23 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         assert output is not None and output_lse is not None
         return output, output_lse
 
-    def forward_mha(  # type: ignore[override]
+    def forward_mha(
         self,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: T,
+        attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
-        if prefill_metadata.route is SparseMLAPrefillRoute.DENSE_MHA:
+        if (
+            not isinstance(prefill_metadata, SparseMLAPrefillMetadata)
+            or prefill_metadata.route is SparseMLAPrefillRoute.DENSE_MHA
+        ):
             return super().forward_mha(
                 q,
                 kv_c_normed,
@@ -1498,6 +1501,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             )
 
         assert prefill_metadata.route is SparseMLAPrefillRoute.MASKED_MHA
+        assert isinstance(attn_metadata, SparseMLACommonMetadata)
         assert output_scale is None
         assert self.masked_mha_available
         assert prefill_metadata.query_lens_cpu is not None

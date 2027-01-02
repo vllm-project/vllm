@@ -37,7 +37,7 @@ from vllm.sequence import IntermediateTensors
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
-    SupportsPP,
+    SupportsPPDraft,
     _require_is_multimodal,
 )
 from .utils import (
@@ -191,7 +191,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
     },
     enable_if=should_torch_compile_mtp_drafter,
 )
-class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPPDraft):
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -253,7 +253,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
 
         return inputs_embeds
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

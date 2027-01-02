@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
 from vllm.benchmarks.datasets.utils import get_sampling_params
 from vllm.tokenizers import TokenizerLike
+
+if TYPE_CHECKING:
+    from transformers import BatchEncoding
+
+    from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 
 class _FakeTokenizer(TokenizerLike):
@@ -65,7 +72,14 @@ class _FakeTokenizer(TokenizerLike):
     def num_special_tokens_to_add(self) -> int:
         return self._num_special_tokens
 
-    def __call__(self, text, text_pair=None, **kw):  # type: ignore[override]
+    def __call__(
+        self,
+        text: str | list[str],
+        text_pair: str | None = None,
+        add_special_tokens: bool = True,
+        truncation: bool = False,
+        max_length: int | None = None,
+    ) -> "BatchEncoding":
         raise NotImplementedError
 
     def get_vocab(self) -> dict[str, int]:
@@ -74,10 +88,21 @@ class _FakeTokenizer(TokenizerLike):
     def get_added_vocab(self) -> dict[str, int]:
         return {}
 
-    def encode(self, text, **kw) -> list[int]:  # type: ignore[override]
+    def encode(
+        self,
+        text: str,
+        truncation: bool | None = None,
+        max_length: int | None = None,
+        add_special_tokens: bool = True,
+    ) -> list[int]:
         raise NotImplementedError
 
-    def apply_chat_template(self, messages, **kw):  # type: ignore[override]
+    def apply_chat_template(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        tools: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> str | list[int]:
         raise NotImplementedError
 
     def convert_tokens_to_ids(self, tokens):

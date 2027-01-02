@@ -387,10 +387,10 @@ class LazyLoader(ModuleType):
         self.__dict__.update(module.__dict__)
         return module
 
-    def __getattr__(self, item: Any) -> Any:
+    def __getattr__(self, name: Any) -> Any:
         if self._module is None:
             self._module = self._load()
-        return getattr(self._module, item)
+        return getattr(self._module, name)
 
     def __dir__(self) -> list[str]:
         if self._module is None:

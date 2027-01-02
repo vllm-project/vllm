@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, cast, overload
 
 import torch
 import torch.nn.functional as F
+from typing_extensions import TypeVar
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
@@ -234,7 +235,18 @@ def _unpack(
         return (None, result)
 
 
-class MoERunner(MoERunnerInterface):
+NativeMoERouting = Literal["native"]
+PrecomputedMoERouting = Literal["precomputed"]
+MoERouting = TypeVar(
+    "MoERouting",
+    bound=NativeMoERouting | PrecomputedMoERouting,
+    contravariant=True,
+    default=Never,
+)
+_NativeRunnerT = TypeVar("_NativeRunnerT", bound="MoERunner[NativeMoERouting]")
+
+
+class MoERunner(MoERunnerInterface, Generic[MoERouting]):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
     This is the primary concrete implementation of MoE execution logic, providing
@@ -255,6 +267,12 @@ class MoERunner(MoERunnerInterface):
     Eventually, this class may be split into more specialized implementations
     for different configurations (e.g., with/without shared experts, gates, etc.).
     """
+
+    if TYPE_CHECKING:
+
+        def __new__(
+            cls: type[_NativeRunnerT], *args: Any, **kwargs: Any
+        ) -> _NativeRunnerT: ...
 
     def __init__(
         self,
@@ -737,7 +755,7 @@ class MoERunner(MoERunnerInterface):
             result = result + zero_expert_output
         return result
 
-    def forward(
+    def _forward_native(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
@@ -854,6 +872,31 @@ class MoERunner(MoERunnerInterface):
         )
 
         return self._maybe_add_zero_expert_output(result)
+
+    _forward_dispatch: Callable[..., torch.Tensor] = _forward_native
+
+    @overload
+    def forward(
+        self: "MoERunner[NativeMoERouting]",
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self: "MoERunner[PrecomputedMoERouting]",
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor: ...
+
+    def forward(
+        self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        return self._forward_dispatch(hidden_states, *args, **kwargs)
 
     @property
     def do_naive_dispatch_combine(self) -> bool:

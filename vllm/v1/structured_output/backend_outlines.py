@@ -170,8 +170,8 @@ class OutlinesGrammar(StructuredOutputGrammar):
         self.guide.rollback_state(len(tokens))
         return finished
 
-    def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
-        mask = bitmask[idx]
+    def fill_bitmask(self, bitmask: torch.Tensor, batch_index: int) -> None:
+        mask = bitmask[batch_index]
         self.guide.write_mask_into(mask.data_ptr(), mask.numel(), mask.element_size())
 
     def is_terminated(self) -> bool:

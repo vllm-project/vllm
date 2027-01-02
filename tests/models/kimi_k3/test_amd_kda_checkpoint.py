@@ -211,7 +211,8 @@ STATE_LEN = WIDTH - 1
 
 
 def store_conv_checkpoints(x, conv_state, cu, offsets, rows, state_len) -> None:
-    KimiK3ROCmKDAPrefillCheckpointExporter(state_len=state_len).export(
+    exporter = KimiK3ROCmKDAPrefillCheckpointExporter(state_len=state_len)
+    exporter.export_conv_window(
         MambaPrefillCheckpointMetadata(offsets, rows),
         raw_qkv=x,
         conv_state=conv_state,
@@ -274,9 +275,17 @@ def test_exporter_stores_conv_window_through_shared_interface() -> None:
         _i32([192, 0]), _i32([5, NULL_BLOCK_ID])
     )
 
-    exporter.export(checkpoint, raw_qkv=x, conv_state=conv_state, cu_seqlens=cu)
+    token_indices = torch.arange(x.shape[0] - 1, -1, -1, device=x.device)
+    exporter.export(
+        checkpoint,
+        raw_qkv=x,
+        conv_state=conv_state,
+        cu_seqlens=cu,
+        token_indices=token_indices,
+    )
 
-    torch.testing.assert_close(conv_state[5], x[192 - STATE_LEN : 192].transpose(0, 1))
+    expected = x[token_indices[192 - STATE_LEN : 192]].transpose(0, 1)
+    torch.testing.assert_close(conv_state[5], expected)
     untouched = torch.ones(16, dtype=torch.bool, device="cuda")
     untouched[5] = False
     assert bool(conv_state[untouched].isnan().all())

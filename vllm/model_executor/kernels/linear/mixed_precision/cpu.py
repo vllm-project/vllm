@@ -24,7 +24,8 @@ class CPUWNA16LinearKernel(MPLinearKernel):
         return -1
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         if not current_platform.is_cpu():
             return False, "CPUWNA16 only supported on CPU"
 

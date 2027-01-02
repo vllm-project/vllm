@@ -76,7 +76,7 @@ def test_pooling_rejects_media_before_fetching_on_text_model(
             self.end_headers()
             self.wfile.write(b"not an image")
 
-        def log_message(self, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     media_server = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)

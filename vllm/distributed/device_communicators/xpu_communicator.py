@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import overload
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -355,8 +357,27 @@ class XpuCommunicator(DeviceCommunicatorBase):
             output_tensor = None
         return output_tensor
 
-    def broadcast(self, input_: torch.Tensor, src: int = 0) -> None:
-        dist.broadcast(input_, src=src, group=self.device_group)
+    @overload
+    def broadcast(self, tensor: torch.Tensor, src: int = 0) -> None: ...
+
+    @overload
+    def broadcast(self, *, input_: torch.Tensor, src: int = 0) -> None: ...
+
+    def broadcast(
+        self,
+        tensor: torch.Tensor | None = None,
+        src: int = 0,
+        *,
+        input_: torch.Tensor | None = None,
+    ) -> None:
+        """Broadcast in place from a world rank."""
+        if tensor is None:
+            tensor = input_
+        elif input_ is not None:
+            raise TypeError("broadcast() takes either input_ or tensor")
+        if tensor is None:
+            raise TypeError("broadcast() requires a tensor")
+        dist.broadcast(tensor, src=src, group=self.device_group)
 
     def dispatch_router_logits(
         self,

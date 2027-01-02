@@ -845,33 +845,33 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
         return 0
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "RDNAHybridW4A16LinearKernel only targets ROCm"
 
         if not _on_gfx1x():
             return False, "RDNAHybridW4A16LinearKernel only targets gfx11/gfx12"
 
-        if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
+        if config.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
                 (
-                    f"Quant type {c.weight_type} not supported; "
+                    f"Quant type {config.weight_type} not supported; "
                     f"supported: {cls.SUPPORTED_QUANT_TYPES}"
                 ),
             )
 
-        if c.act_type not in (torch.float16, torch.bfloat16):
+        if config.act_type not in (torch.float16, torch.bfloat16):
             return False, "requires float16 or bfloat16 activations"
 
-        gs = c.group_size
+        gs = config.group_size
         if gs not in SUPPORTED_GROUP_SIZES:
             return (
                 False,
                 f"Group size {gs} not supported; supported: {SUPPORTED_GROUP_SIZES}",
             )
 
-        K = c.partition_weight_shape[0]
+        K = config.partition_weight_shape[0]
         if K % 16 != 0:
             return False, f"K={K} must be divisible by 16"
 

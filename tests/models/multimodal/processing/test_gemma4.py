@@ -32,6 +32,7 @@ from vllm.model_executor.models.interfaces import supports_multimodal
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.multimodal.processing import ProcessorInputs, TimingContext
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker.encoder_cudagraph_defs import ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG
@@ -401,6 +402,43 @@ def test_embedding_gemma2_dummy_video_respects_size_hints(options: dict[str, int
 
     assert width <= options.get("width", width)
     assert height <= options.get("height", height)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_tokens"),
+    [
+        ({}, 256),
+        ({"do_resize": False}, 4),
+        ({"images_kwargs": {"do_resize": False}}, 4),
+    ],
+)
+def test_embedding_gemma2_prompt_matches_image_tokens(kwargs, expected_tokens):
+    config = ModelConfig(
+        EMBEDDING_GEMMA2_MODEL_ID,
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_kwargs={"max_soft_tokens": 280},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    image = PILImage.new("RGB", (96, 96))
+    hf_processor = processor.info.get_hf_processor()
+    result = processor.apply(
+        ProcessorInputs(
+            prompt=[hf_processor.image_token_id],
+            mm_data_items=processor.info.parse_mm_data({"image": image}),
+            hf_processor_mm_kwargs=kwargs,
+        ),
+        TimingContext(enabled=False),
+    )
+
+    (item,) = result["mm_kwargs"]["image"]
+    assert item is not None
+    positions = item.get_data()["pixel_position_ids"]
+    assert isinstance(positions, torch.Tensor)
+    real_patches = int((positions != -1).all(dim=-1).sum())
+    vision_tokens = real_patches // hf_processor.image_processor.pooling_kernel_size**2
+    (placeholder,) = result["mm_placeholders"]["image"]
+    assert placeholder.get_num_embeds() == vision_tokens == expected_tokens
 
 
 @pytest.mark.parametrize("model_id", [GEMMA4_MODEL_ID])

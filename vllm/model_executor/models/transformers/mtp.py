@@ -23,7 +23,8 @@ import torch
 from transformers.conversion_mapping import WeightTransform
 
 from vllm.distributed import in_single_pp_stage
-from vllm.model_executor.models.transformers.causal import CausalMixin
+from vllm.model_executor.models.interfaces import SupportsPPDraft
+from vllm.model_executor.models.transformers.causal import _CausalModelMixin
 from vllm.model_executor.offloader import BaseOffloader, NoopOffloader
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.dynamic_module import get_transformers_model_class
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedModel
 
 
-class MTPMixin(CausalMixin):
+class MTPMixin(_CausalModelMixin, SupportsPPDraft):
     """Serve the MTP layers of a model which opts into the Transformers MTP standard
     (i.e. its config sets `num_mtp_layers`) as a draft model.
 
@@ -114,7 +115,7 @@ class MTPMixin(CausalMixin):
             self.has_own_embed_tokens = any(n.startswith(embed_prefix) for n in loaded)
         return loaded
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,

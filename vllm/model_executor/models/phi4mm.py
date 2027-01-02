@@ -915,7 +915,7 @@ class Phi4MMMultiModalProcessor(BaseMultiModalProcessor[Phi4MMProcessingInfo]):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
-        hf_kwargs: Mapping[str, object],
+        hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
         return dict(
             input_image_embeds=MultiModalFieldConfig.batched("image"),

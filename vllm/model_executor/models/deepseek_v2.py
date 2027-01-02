@@ -1359,8 +1359,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-@support_torch_compile
-class DeepseekV2Model(nn.Module):
+class _DeepseekV2ModelBase(nn.Module):
     fall_back_to_pt_during_load = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1448,7 +1447,7 @@ class DeepseekV2Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def forward(
+    def _forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1761,6 +1760,18 @@ class DeepseekV2Model(nn.Module):
         return loaded_params
 
 
+@support_torch_compile
+class DeepseekV2Model(_DeepseekV2ModelBase):
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._forward(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+
 class DeepseekV2MixtureOfExperts(MixtureOfExperts):
     moe_mlp_layers: list[DeepseekV2MoE]
     """
@@ -1802,9 +1813,8 @@ class DeepseekV2MixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class DeepseekV2ForCausalLM(
+class _DeepseekV2ForCausalLMBase(
     nn.Module,
-    SupportsPP,
     DeepseekV2MixtureOfExperts,
     SupportsLoRA,
     SupportsEagle,
@@ -1896,18 +1906,6 @@ class DeepseekV2ForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
-        hidden_states = self.model(
-            input_ids, positions, intermediate_tensors, inputs_embeds
-        )
-        return hidden_states
-
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1930,6 +1928,20 @@ class DeepseekV2ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
+
+
+class DeepseekV2ForCausalLM(_DeepseekV2ForCausalLMBase, SupportsPP):
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        hidden_states = self.model(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+        return hidden_states
 
 
 class DeepseekForCausalLM(DeepseekV2ForCausalLM):

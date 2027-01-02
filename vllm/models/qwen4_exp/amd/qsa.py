@@ -512,7 +512,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         return output
 
 
-class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase[Qwen4ExpQSAImpl]):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
     supports_dcp = False
@@ -627,7 +627,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         set_default_quant_scales(self, register_buffer=True)
 
         self.attn_backend = Qwen4ExpQSABackend
-        self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(  # type: ignore[assignment]
+        self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(
             self.num_heads,
             self.head_dim,
             self.scaling,

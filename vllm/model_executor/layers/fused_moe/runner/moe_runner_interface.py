@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
@@ -14,6 +15,13 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+        MoERunner,
+        NativeMoERouting,
+        PrecomputedMoERouting,
+    )
 
 
 class MoERunnerInterface(PluggableLayer, ABC):
@@ -29,13 +37,27 @@ class MoERunnerInterface(PluggableLayer, ABC):
         # HACK
         self._already_called_process_weights_after_loading = True
 
-    @abstractmethod
+    @overload
     def forward(
-        self,
+        self: "MoERunner[NativeMoERouting]",
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self: "MoERunner[PrecomputedMoERouting]",
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor: ...
+
+    @abstractmethod
+    def forward(
+        self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any
     ) -> torch.Tensor:
         raise NotImplementedError
 

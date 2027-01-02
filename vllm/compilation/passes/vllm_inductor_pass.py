@@ -223,8 +223,7 @@ class VllmPatternReplacement(ABC, Generic[P, R]):
         ...
 
     # Helpers for get_inputs: uninitialized tensors of common dtypes.
-    @staticmethod
-    def empty(*args, **kwargs) -> torch.Tensor:
+    def empty(self, *args, **kwargs) -> torch.Tensor:
         return torch.empty(*args, device=DEVICE_TYPE, **kwargs)
 
     @staticmethod

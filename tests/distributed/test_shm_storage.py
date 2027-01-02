@@ -304,7 +304,7 @@ class TestMsgpackSerdeMarkerFormat(unittest.TestCase):
         (body,) = serde.encoder.encode(value)
         payload = b"\x01" + bytes(body)
 
-        result = serde.deserialize(memoryview(payload))
+        result = serde.deserialize(data=memoryview(payload))
         self.assertEqual(result, value)
 
     def test_deserialize_legacy_pickle_format_unchanged(self):
@@ -315,7 +315,7 @@ class TestMsgpackSerdeMarkerFormat(unittest.TestCase):
         payload = metadata + b"".join(bytes(frame) for frame in frames)
         self.assertEqual(payload[0], 0x80)
 
-        result = serde.deserialize(memoryview(payload))
+        result = serde.deserialize(data=memoryview(payload))
         self.assertEqual(result, value)
 
 

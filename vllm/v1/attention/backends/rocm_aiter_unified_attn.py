@@ -52,7 +52,7 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
 
-    def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
+    def update_draft_decode_metadata(self, metadata: RocmAttentionMetadata) -> None:
         pass
 
     def build_for_cudagraph_capture(

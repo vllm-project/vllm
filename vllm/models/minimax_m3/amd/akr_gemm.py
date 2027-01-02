@@ -100,11 +100,12 @@ class AkrMxfp8LinearKernel(RocmDotScaledMxfp8LinearKernel):
         return super().is_supported(compute_capability)
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.bmm_batch_size is not None:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.bmm_batch_size is not None:
             return False, "no batched MXFP8"
-        if tuple(c.weight_shape) not in _gemm().tuned_shapes(torch.bfloat16):
-            return False, f"amd_kernels has no tuned rows for {tuple(c.weight_shape)}"
+        weight_shape = tuple(config.weight_shape)
+        if weight_shape not in _gemm().tuned_shapes(torch.bfloat16):
+            return False, f"amd_kernels has no tuned rows for {weight_shape}"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

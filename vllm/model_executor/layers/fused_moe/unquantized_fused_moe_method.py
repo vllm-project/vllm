@@ -76,7 +76,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         # MoonEP replaces the named parameters with its [E+B] gate/down
         # split and keeps the up projection outside the parameter registry,
         # so a pre-processed (e.g. ipc_cache) load cannot reconstruct it.
-        self.supports_pre_processed_weights = (
+        self.supports_pre_processed_weights: bool = (
             self.unquantized_backend != UnquantizedMoeBackend.MOONEP
         )
 

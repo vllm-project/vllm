@@ -1310,12 +1310,12 @@ class PaddleOCRVLForConditionalGeneration(
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
         del path
-        vision_outputs = self.visual(inputs["pixel_values"], encoder_metadata=inputs)
-        return self.mlp_AR.forward_packed(vision_outputs, inputs["merge_index"])
+        vision_outputs = self.visual(values["pixel_values"], encoder_metadata=values)
+        return self.mlp_AR.forward_packed(vision_outputs, values["merge_index"])
 
     def encoder_eager_forward(
         self,
