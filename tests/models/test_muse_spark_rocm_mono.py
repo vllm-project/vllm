@@ -1005,8 +1005,8 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
 @pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("wait", [False, True])
 def test_health_poll_raises_after_a_timeout(wait) -> None:
-    """A launch's timeout record raises at the poll that reads it: the next
-    poll, or the same one with `wait`."""
+    """A launch's timeout record raises at the next poll at the latest, or at
+    the same one with `wait`."""
     health = HealthWords("mono", 3, {8: 24, 32: 40}, torch.device("cuda", 0))
     for _ in range(3):
         health.poll()
@@ -1016,12 +1016,32 @@ def test_health_poll_raises_after_a_timeout(wait) -> None:
     record = [1, 13, 0, 194, 188, 5, 77, 0]
     health.rows[32][8:16] = torch.tensor(record, dtype=torch.int32)
     health.rows[32][0] = 1
-    if not wait:
-        health.poll()
-        torch.accelerator.synchronize()
     with pytest.raises(RuntimeError, match="rank 3, S=32") as error:
         health.poll(wait)
+        assert not wait
+        torch.accelerator.synchronize()
+        health.poll()
     assert str(record) in str(error.value)
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs a GPU")
+def test_health_poll_reports_a_timeout_in_its_step() -> None:
+    """With the host steps ahead of the GPU, the step whose launch timed out
+    reports it itself, although an earlier step's poll had not landed yet."""
+    health = HealthWords("mono", 0, {8: 24}, torch.device("cuda", 0))
+    health.poll(wait=True)
+    busy = torch.randn(8192, 8192, device="cuda")
+    for _ in range(8):
+        busy = busy @ busy
+    landed = torch.cuda.Event()
+    landed.record()
+    health.poll()
+    health.rows[8][:1].add_(1)
+    health.poll()
+    assert not landed.query()  # the host was ahead of both polls
+    torch.accelerator.synchronize()
+    with pytest.raises(RuntimeError, match="rank 0, S=8"):
+        health.poll()
 
 
 @requires_gfx950

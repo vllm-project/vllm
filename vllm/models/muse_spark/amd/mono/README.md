@@ -82,9 +82,10 @@ op. 40-128 rows keep vLLM's op.
   every launch argument is a fixed pointer, so the launches are captured in
   vLLM's FULL graphs.
 - Health: a wait on a peer rank times out instead of hanging and leaves a
-  record in the build's health words; `compute_logits` copies them back
-  asynchronously every step and raises on a timeout (the first time, and the
-  first time after a graph capture, it waits for the copy).
+  record in the build's health words; `compute_logits` launches a store of
+  their flag into host memory every step and raises on a timeout that has
+  landed (the first time, and the first time after a graph capture, it waits
+  for the store).
 
 ## Numerics
 

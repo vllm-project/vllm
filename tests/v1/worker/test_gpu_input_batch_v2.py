@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the V2 model runner's InputBatch (vllm.v1.worker.gpu.input_batch)."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -17,9 +19,11 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
+    combine_sampled_and_draft_tokens,
     get_num_sampled_and_rejected,
     set_dummy_context,
 )
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 DEVICE = current_platform.device_type
@@ -286,3 +290,37 @@ def test_single_token_sampled_counts_ignore_stale_buffer():
     seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
     sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "num_logits"),
+    [
+        pytest.param([4, 4, 4], [4, 4, 4], id="every_token"),
+        pytest.param([4, 1, 3], [4, 1, 3], id="every_token_uneven"),
+        pytest.param([6, 4, 1], [1, 4, 1], id="prefill_and_decode"),
+    ],
+)
+def test_sample_hidden_states_are_the_logits_rows(num_tokens, num_logits):
+    """The rows projected to logits are the ones the runner's logits_indices
+    name, also where they are taken without them."""
+    num_reqs, num_drafts = len(num_tokens), 3
+
+    def ints(values, dtype=torch.int32):
+        return torch.tensor(values, dtype=dtype, device=DEVICE)
+
+    logits_indices = combine_sampled_and_draft_tokens(
+        input_ids=ints([0] * 16),
+        idx_mapping=ints(range(num_reqs), torch.int64),
+        last_sampled_tokens=ints([0] * num_reqs),
+        query_start_loc=ints([0, *np.cumsum(num_tokens)]),
+        seq_lens=ints([100] * num_reqs),
+        prefill_len=ints([10] * num_reqs),
+        draft_tokens=torch.zeros(num_reqs, num_drafts, dtype=torch.int32).to(DEVICE),
+        cu_num_logits=ints([0, *np.cumsum(num_logits)]),
+        num_logits=sum(num_logits),
+    )
+    hidden_states = torch.arange(16.0, device=DEVICE).unsqueeze(1)  # with padding
+    batch = SimpleNamespace(logits_indices=logits_indices, num_tokens=sum(num_tokens))
+    model_state = object.__new__(DefaultModelState)
+    selected = model_state.select_sample_hidden_states(hidden_states, batch)
+    assert torch.equal(selected, hidden_states[logits_indices])

@@ -1707,10 +1707,10 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         return self._apply_output_transform(logits)
 
     def _apply_output_transform(self, logits: torch.Tensor) -> torch.Tensor:
-        if logits.dtype != torch.float32:
-            logits = logits.to(torch.float32)
         if self.mul_tanh_soft_cap is not None:
             return self.mul_tanh_soft_cap(logits)
+        if logits.dtype != torch.float32:
+            logits = logits.to(torch.float32)
         if self.metap_output_multiplier != 1.0:
             logits = logits * self.metap_output_multiplier
         if self.output_soft_cap_temp is not None:

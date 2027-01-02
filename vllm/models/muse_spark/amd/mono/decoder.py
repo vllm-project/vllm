@@ -25,6 +25,8 @@ from vllm.models.muse_spark.common.layers import (
     MuseSparkRMSNormWithInputScale,
     norm_then_gated_residual,
 )
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 
 from .. import fp8_dense
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
@@ -55,12 +57,21 @@ def register_health_check(key: int, check: Callable[[bool], None]) -> None:
     _HEALTH_CHECKS[key] = check
 
 
+@triton.jit
+def _health_flag_kernel(flag_ptr, words_ptr, words_stride, ROWS: tl.constexpr):
+    flag = tl.zeros((), dtype=tl.int32)
+    for row in tl.static_range(ROWS):
+        flag |= tl.load(words_ptr + row * words_stride)
+    tl.store(flag_ptr, flag)
+
+
 class HealthWords:
     """The health words of a set of builds, one row each: word 0 is set when
     a launch timed out waiting for a peer rank, then one 8-word record per
     CTA. The kernels keep running on stale peer data after a timeout, so
-    `poll` runs every step: it checks the last asynchronous copy that has
-    landed and starts the next one.
+    `poll` runs every step: it launches a store of the flags (word 0 of every
+    row) into host memory behind the step's launches, and raises if a store
+    that has landed carries one. A host copy would hold up the stream.
     """
 
     def __init__(
@@ -71,35 +82,30 @@ class HealthWords:
             len(words), max(words.values()), dtype=torch.int32, device=device
         )
         self.rows = {b: self.words[j, :n] for j, (b, n) in enumerate(words.items())}
-        self._host = torch.zeros_like(self.words, device="cpu").pin_memory()
-        # Word 0 of every row, checked with one host op per poll.
-        self._flags = self._host.numpy()[:, 0]
-        self._event = torch.cuda.Event()
-        self._pending = False
-
-    def _copy(self) -> None:
-        self._host.copy_(self.words, non_blocking=True)
-        self._event.record()
-        self._pending = True
+        # The flags are sticky, so a later store never clears a set one.
+        self._flag = UvaBuffer(1, torch.int32)
 
     def poll(self, wait: bool = False) -> None:
         """Raise if a launch timed out; `wait`: check the launches so far."""
+        _health_flag_kernel[(1,)](
+            self._flag.uva(),
+            self.words,
+            self.words.stride(0),
+            ROWS=self.words.shape[0],
+            num_warps=1,
+        )
         if wait:
-            self._copy()
-            self._event.synchronize()
-        if self._pending and self._event.query():
-            self._pending = False
-            if self._flags.any():
-                for b, host in zip(self.rows, self._host):
-                    if int(host[0]) != 0:
-                        records = host[8:].view(-1, 8)
-                        stuck = records[records[:, 0] != 0][:8].tolist()
-                        raise RuntimeError(
-                            f"{self.name}: rank {self.rank}, S={b}: a launch "
-                            f"timed out waiting for a peer rank {stuck}"
-                        )
-        if not self._pending:
-            self._copy()
+            torch.cuda.current_stream().synchronize()
+        if self._flag.np[0] == 0:
+            return
+        for b, host in zip(self.rows, self.words.cpu()):
+            if int(host[0]) != 0:
+                records = host[8:].view(-1, 8)
+                stuck = records[records[:, 0] != 0][:8].tolist()
+                raise RuntimeError(
+                    f"{self.name}: rank {self.rank}, S={b}: a launch "
+                    f"timed out waiting for a peer rank {stuck}"
+                )
 
 
 BF16_KV_DTYPES = ("auto", "bfloat16")
@@ -1167,10 +1173,10 @@ class MuseSparkMono:
     def poll_health(self) -> None:
         """Raise if a launch timed out waiting for a peer rank.
 
-        The first poll, and the first after a graph capture, waits for the
-        copy, so a timeout in the startup warmups stops the server before a
+        The first poll, and the first after a graph capture, waits for its
+        launch, so a timeout in the startup warmups stops the server before a
         step's output. Both run before the worker enables the GPU sync check;
-        steps only check copies that have already landed.
+        steps only read a flag in host memory.
         """
         if torch.cuda.is_current_stream_capturing():
             return

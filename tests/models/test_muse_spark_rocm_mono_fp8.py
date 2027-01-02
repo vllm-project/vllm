@@ -34,6 +34,7 @@ if not _on_gfx950():
 from vllm.models.muse_spark.amd.mono.decoder import (  # noqa: E402
     K3_ROWS,
     K5_ROWS,
+    HealthWords,
     built_buckets,
 )
 from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
@@ -309,6 +310,22 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     assert torch.equal(torch.isfinite(a), finite)
     a, b = a[finite], b[finite]
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
+
+
+def test_silent_peer_reaches_the_host() -> None:
+    """A launch whose peers never push times out, and the poll behind it
+    brings the flag to the host."""
+    S = K3_ROWS[0]
+    r = Rank("k3", S, 0, True)
+    health = HealthWords("mono", 0, {S: r.mod.HEALTH_WORDS}, torch.device("cuda", 0))
+    r.health = health.rows[S]
+    health.poll(wait=True)
+    nobody_pushes = torch.ones_like(r.peer, dtype=torch.bool)
+    assert r.launch(False, nobody_pushes)["timed_out"] == 1
+    with pytest.raises(RuntimeError, match=f"rank 0, S={S}: a launch timed out"):
+        health.poll()
+        torch.accelerator.synchronize()
+        health.poll()
 
 
 OUTPUTS = {
