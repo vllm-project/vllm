@@ -5,8 +5,9 @@
 import json
 
 import pytest
-from transformers import MistralCommonBackend, TokenizersBackend
+from transformers import AutoTokenizer, MistralCommonBackend, TokenizersBackend
 
+from tests.config_utils import create_test_model_config
 from vllm.config import StructuredOutputsConfig
 from vllm.exceptions import VLLMClientError, VLLMValidationError
 from vllm.sampling_params import (
@@ -16,11 +17,13 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.tokenizers import mistral as mistral_tokenizers
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import backend_guidance
 from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
+from vllm.v1.structured_output.request import get_structured_output_key
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -344,6 +347,23 @@ def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend)
     )
     assert params.structured_outputs is not None
     assert params.structured_outputs._backend == expected_backend
+
+
+def test_json_schema_reaches_engine_with_integer_beyond_64_bits():
+    """JSON integers are unbounded, but MessagePack integers are not."""
+    schema = {"type": "integer", "maximum": 2**64}
+    params = SamplingParams(structured_outputs=StructuredOutputsParams(json=schema))
+    params.verify(
+        create_test_model_config(),
+        None,
+        StructuredOutputsConfig(),
+        AutoTokenizer.from_pretrained("openai-community/gpt2"),
+    )
+
+    received = MsgpackDecoder(SamplingParams).decode(MsgpackEncoder().encode(params))
+
+    _, grammar_spec = get_structured_output_key(received.structured_outputs)
+    assert json.loads(grammar_spec) == schema
 
 
 # ================================================

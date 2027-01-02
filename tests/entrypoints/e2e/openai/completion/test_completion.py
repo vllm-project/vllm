@@ -915,6 +915,19 @@ async def test_invalid_json_schema(client: openai.AsyncOpenAI, model_name: str) 
 
 
 @pytest.mark.asyncio
+async def test_json_schema_integer_beyond_64_bits(client: openai.AsyncOpenAI) -> None:
+    """A valid schema is served even if MessagePack cannot carry its integers."""
+    completion = await client.completions.create(
+        model=MODEL_NAME,
+        prompt="Say ok: ",
+        max_tokens=16,
+        temperature=0.0,
+        extra_body={"structured_outputs": {"json": {"const": "ok", "default": 10**20}}},
+    )
+    assert completion.choices[0].text == '"ok"'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
