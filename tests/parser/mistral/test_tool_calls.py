@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import logging
 import warnings
 from collections.abc import Generator
 from typing import Any, cast
@@ -2382,6 +2383,64 @@ def test_streaming_pre_v11_parallel_calls_batched_deltas(
     assert len(args) == 2
     # trailing args of the final call are flushed by the serving layer
     assert json.loads(args[0]) == {"a": 3.5, "b": 4}
+
+
+@pytest.mark.parametrize("chunking", [1, 3, 5, 7, 13, "coalesced_close_brace"])
+def test_streaming_pre_v11_chunked_json_arguments(
+    mistral_pre_v11_tool_parser,
+    mistral_pre_v11_tokenizer,
+    chunking,
+    caplog,
+):
+    """Chunked text deltas must preserve valid JSON arguments."""
+    model_output = (
+        '[TOOL_CALLS] [{"name": "get_weather", "arguments": '
+        '{"n": 9223372036854775807, "city": "Paris"}}]'
+    )
+    tag = "[TOOL_CALLS] ["
+    assert model_output.startswith(tag)
+    body = model_output[len(tag) :]
+    if chunking == "coalesced_close_brace":
+        assert body.endswith('s"}}]')
+        chunks = [tag, body[:-5], body[-5:]]
+    else:
+        chunks = [tag] + [
+            body[i : i + chunking] for i in range(0, len(body), chunking)
+        ]
+
+    previous_text = ""
+    names: list[str] = []
+    args: dict[int, str] = {}
+    with caplog.at_level(logging.ERROR):
+        for delta_text in chunks:
+            current_text = previous_text + delta_text
+            delta_message = mistral_pre_v11_tool_parser.extract_tool_calls_streaming(
+                previous_text=previous_text,
+                current_text=current_text,
+                delta_text=delta_text,
+                previous_token_ids=[],
+                current_token_ids=[],
+                delta_token_ids=mistral_pre_v11_tokenizer.encode(
+                    delta_text, add_special_tokens=False
+                ),
+                request=_DUMMY_REQUEST,
+            )
+            if delta_message:
+                for tool_call in delta_message.tool_calls or []:
+                    args.setdefault(tool_call.index, "")
+                    if tool_call.function:
+                        if tool_call.function.name:
+                            names.append(tool_call.function.name)
+                        if tool_call.function.arguments:
+                            args[tool_call.index] += tool_call.function.arguments
+            previous_text = current_text
+
+    assert names == ["get_weather"]
+    assert json.loads(args[0]) == {"n": 9223372036854775807, "city": "Paris"}
+    error_records = [
+        record for record in caplog.records if record.levelno >= logging.ERROR
+    ]
+    assert error_records == []
 
 
 @pytest.mark.parametrize(
