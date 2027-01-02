@@ -225,6 +225,24 @@ class DFlash2Speculator(DFlashSpeculator):
         # candidates.
         return torch.float32, -float("inf")
 
+    def draft_logits_vocab_size(self) -> int:
+        # The cache kernel scatters scores at the candidate ids only, and the
+        # candidate head already restricts those ids to
+        # min(target vocab, draft vocab). Allocating the draft's full width
+        # therefore only adds -inf padding, which trips
+        # `assert draft_vocab_size <= vocab_size` in rejection_sample() when the
+        # target trims its logits to an unpadded vocab narrower than the draft
+        # (#75376). Keeping the assert meaningful also rejects a drafter whose
+        # padded columns carry finite logits, since those would renormalize the
+        # proposal over the target vocab.
+        processor = getattr(self.model, "candidate_logits_processor", None)
+        if processor is None:
+            # DFlash2BeamForCausalLM / DSpineQwen3ForCausalLM have no candidate
+            # head: they score the draft's full vocabulary through
+            # `logits_processor`, so the cache keeps the draft's own width.
+            return self.vocab_size
+        return min(self.vocab_size, processor.vocab_size)
+
     def _generate_draft(
         self,
         num_reqs: int,
