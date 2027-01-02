@@ -91,6 +91,13 @@ class CPUOffloadingSpec(OffloadingSpec):
         "store_threshold",
     }
 
+    @classmethod
+    @override
+    def supports_batch_invariant_compat_check(
+        cls, extra_config: Mapping[str, Any]
+    ) -> bool:
+        return True
+
     @staticmethod
     def _store_threshold(extra_config: Mapping[str, Any]) -> int:
         """Read the `store_threshold` option."""

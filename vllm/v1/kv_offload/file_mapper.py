@@ -73,8 +73,7 @@ class FileMapper:
             self.fields["batch_invariant"] = True
             if batch_invariance.attn_backends:
                 self.fields["attn_backends"] = list(batch_invariance.attn_backends)
-            if batch_invariance.device_identity is not None:
-                self.fields["device_identity"] = batch_invariance.device_identity
+            self.fields["device_identity"] = batch_invariance.device_identity
         # The canonical byte format is not interchangeable with the direct
         # layout (or with other canonical format versions/families), so its
         # identity participates in the storage namespace.

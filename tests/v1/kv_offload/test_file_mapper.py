@@ -3,12 +3,13 @@
 """Unit tests for FileMapper."""
 
 import ast
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO, make_offloading_config
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.base import OffloadingSpec, make_offload_key
 from vllm.v1.kv_offload.config import (
@@ -20,6 +21,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingParallelConfig,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Helper
@@ -69,7 +71,6 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         canonical_layout=kwargs.get("canonical_layout", False),
         canonical_format=kwargs.get("canonical_format"),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
-        batch_invariance=kwargs.get("batch_invariance"),
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config
@@ -108,55 +109,28 @@ def test_get_file_name_full_structure():
     assert path == expected_path
 
 
-def test_batch_invariant_disabled_preserves_namespace():
-    mapper = make_mapper_from_offloading_spec(batch_invariance=None)
-
-    assert mapper.base_path == "/tmp/cache/test-model_a469a92f9c3a"
-    assert "batch_invariant" not in mapper.fields
-    assert "attn_backends" not in mapper.fields
-    assert "device_identity" not in mapper.fields
-
-
-def test_batch_invariant_namespace_records_run_identity():
-    mapper = make_mapper_from_offloading_spec(
-        batch_invariance=OffloadingBatchInvarianceConfig(
-            attn_backends=("FLASH_ATTN", "TRITON_ATTN"),
-            device_identity="cuda:9.0",
-        )
+def test_batch_invariant_namespace_separates_backend_and_device(tmp_path):
+    config = make_offloading_config(
+        spec_name="FSOffloadingSpec",
+        cpu_bytes_to_use=None,
+        extra_config={"root_dir": str(tmp_path)},
     )
-    default = make_mapper_from_offloading_spec()
+    legacy = FSOffloadingSpec(config).file_mapper
 
-    assert mapper.base_path != default.base_path
-    assert mapper.get_run_config()["batch_invariant"] is True
-    assert mapper.get_run_config()["attn_backends"] == [
-        "FLASH_ATTN",
-        "TRITON_ATTN",
-    ]
-    assert mapper.get_run_config()["device_identity"] == "cuda:9.0"
+    def mapper(backend, device):
+        identity = OffloadingBatchInvarianceConfig((backend,), device)
+        return FSOffloadingSpec(replace(config, batch_invariance=identity)).file_mapper
 
-
-def test_batch_invariant_namespace_separates_backend_and_device():
-    backend_a = make_mapper_from_offloading_spec(
-        batch_invariance=OffloadingBatchInvarianceConfig(
-            attn_backends=("FLASH_ATTN",),
-            device_identity="cuda:8.0",
-        )
-    )
-    backend_b = make_mapper_from_offloading_spec(
-        batch_invariance=OffloadingBatchInvarianceConfig(
-            attn_backends=("TRITON_ATTN",),
-            device_identity="cuda:8.0",
-        )
-    )
-    device_b = make_mapper_from_offloading_spec(
-        batch_invariance=OffloadingBatchInvarianceConfig(
-            attn_backends=("FLASH_ATTN",),
-            device_identity="cuda:9.0",
-        )
-    )
-
-    assert backend_a.base_path != backend_b.base_path
-    assert backend_a.base_path != device_b.base_path
+    flash = mapper("FLASH_ATTN", "cuda:8.0")
+    assert flash.get_run_config() == {
+        **legacy.get_run_config(),
+        "batch_invariant": True,
+        "attn_backends": ["FLASH_ATTN"],
+        "device_identity": "cuda:8.0",
+    }
+    assert flash.base_path != legacy.base_path
+    assert flash.base_path != mapper("TRITON_ATTN", "cuda:8.0").base_path
+    assert flash.base_path != mapper("FLASH_ATTN", "cuda:9.0").base_path
 
 
 def test_get_run_config_fields():

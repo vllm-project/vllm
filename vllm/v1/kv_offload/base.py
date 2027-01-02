@@ -992,6 +992,13 @@ class OffloadingSpec(ABC):
         return ()
 
     @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, extra_config: Mapping[str, Any]
+    ) -> bool:
+        """Whether all reused KV is engine-local or isolated by numerical settings."""
+        return False
+
+    @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import vllm.envs as envs
 from vllm.distributed.kv_transfer.kv_connector.utils import (
-    get_batch_invariant_device_identity,
+    get_batch_invariant_kv_identity,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -25,12 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheGroupRole,
-    MambaSpec,
-    SparseCacheRole,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroupRole, MambaSpec
 from vllm.v1.kv_offload.config import (
     OffloadingBatchInvarianceConfig,
     OffloadingCacheConfig,
@@ -408,27 +403,12 @@ def build_offloading_config(
 
     batch_invariance: OffloadingBatchInvarianceConfig | None = None
     if envs.VLLM_BATCH_INVARIANT:
-        attn_backends = tuple(
-            sorted(
-                {
-                    backend_name
-                    for group in global_groups
-                    for layer_name, spec in group.kv_cache_specs.items()
-                    if isinstance(spec, AttentionSpec)
-                    and spec.cache_role is not SparseCacheRole.INDEXER
-                    and (backend_name := group.attn_backend_names.get(layer_name))
-                }
-            )
-        )
-        if not attn_backends:
-            backend = vllm_config.attention_config.backend
-            if backend is not None:
-                attn_backends = (
-                    backend.name if hasattr(backend, "name") else str(backend),
-                )
+        attn_backends, device = get_batch_invariant_kv_identity(kv_cache_config)
+        if not attn_backends and (backend := vllm_config.attention_config.backend):
+            attn_backends = (backend.name,)
         batch_invariance = OffloadingBatchInvarianceConfig(
             attn_backends=attn_backends,
-            device_identity=get_batch_invariant_device_identity(),
+            device_identity=device,
         )
 
     return OffloadingConfig(

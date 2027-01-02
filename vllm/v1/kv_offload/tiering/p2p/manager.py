@@ -252,6 +252,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     tier exists.
     """
 
+    supports_batch_invariant_compat_check: ClassVar[bool] = True
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
 

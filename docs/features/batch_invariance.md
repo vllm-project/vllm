@@ -176,17 +176,18 @@ the FlashAttention version selector uses FlashAttention 2 in this mode.
 
 ### KV Offloading and KV Connectors
 
-With `VLLM_BATCH_INVARIANT=1`, KV-offload namespaces include batch-invariant
-mode, the resolved attention backend(s), and the device architecture. This
-isolates file, object-store, direct-FS, and P2P offload data across instances
-that differ in any of those properties. NIXL handshake compatibility checks
-include the same mode and device architecture alongside the attention backend.
+With `VLLM_BATCH_INVARIANT=1`, only reuse KV blocks from engines with the same
+batch-invariance setting, attention backends, and device architecture.
+Direct filesystem offloading, the filesystem and object-store tiers, and
+P2P fingerprints include these properties. NIXL checks them during the
+handshake. The check uses the target model's main attention backend for
+each KV layer, excluding draft layers and sparse indexers.
 
-Determinism across offloaded or transferred KV blocks holds only between
-producers and consumers using the same batch-invariant mode, attention backend,
-and device architecture. Connectors that do not verify these properties during
-their handshake emit a warning on the scheduler side so deployments can ensure
-compatibility manually.
+If a connector or storage tier cannot verify compatibility, or if you disable
+NIXL handshake checks, the scheduler logs a warning. In that case, use
+separate storage locations or route transfers only between compatible engines.
+With batch invariance disabled, the existing namespaces and NIXL hashes are
+unchanged.
 
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.

@@ -1203,6 +1203,7 @@ class NixlBaseConnectorWorker:
                         self.vllm_config,
                         self._compat_backend_name(),
                         transfer_mode=self._TRANSFER_MODE,
+                        kv_cache_config=self.kv_cache_config,
                     )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
@@ -1547,6 +1548,7 @@ class NixlBaseConnectorWorker:
             self.vllm_config,
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
+            kv_cache_config=self.kv_cache_config,
         )
 
         if self._is_csa_linear and self.use_host_buffer:

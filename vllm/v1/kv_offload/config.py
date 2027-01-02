@@ -162,10 +162,9 @@ class OffloadingParallelConfig:
 
 @dataclass(frozen=True, slots=True)
 class OffloadingBatchInvarianceConfig:
-    # Resolved attention backend names for non-indexer attention layers.
-    attn_backends: tuple[str, ...] = ()
-    # Platform and device architecture (e.g. "cuda:8.9").
-    device_identity: str | None = None
+    # A single backend name or the per-layer assignments for a mixed model.
+    attn_backends: tuple[str, ...]
+    device_identity: str
 
 
 @dataclass(frozen=True, slots=True)

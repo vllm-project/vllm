@@ -29,7 +29,12 @@ from huggingface_hub import ResolvedRevision
 from transformers import DeepseekV2Config
 
 import vllm.envs as envs
-from tests.v1.core.utils import element_byte_addrs, new_kv_cache_group, uniform_spec
+from tests.v1.core.utils import (
+    element_byte_addrs,
+    full_layer,
+    new_kv_cache_group,
+    uniform_spec,
+)
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     allocate_kv_caches,
@@ -85,7 +90,9 @@ from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability, Platform
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.engine import EngineCoreRequest
@@ -94,6 +101,7 @@ from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
     KVQuantMode,
     MambaSpec,
@@ -102,6 +110,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.utils import customize_layer_config
 
 from .utils import (
     as_single_stage,
@@ -5099,58 +5108,106 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
     assert (on_hash == default_hash) is (mode == "pull")
 
 
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_batch_invariant_nixl_handshake_tracks_layer_backends(
+    dist_init, monkeypatch, connector_cls
+):
+    block_size = maybe_update_block_size(16)
+    config = create_vllm_config(block_size=block_size)
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=64, dtype=torch.float16
+    )
+
+    def handshake_hash(backends, draft_backend):
+        layers = {
+            name: customize_layer_config(backend, full_layer(spec), name)
+            for name, backend in backends.items()
+        }
+        draft = customize_layer_config(draft_backend, full_layer(spec), "draft")
+        layers["draft"] = replace(draft, is_draft=True)
+        group = KVCacheGroup.from_layers(layers)
+        kv_config, caches = allocate_kv_caches(config, [group], 2, device="cpu")
+        connector = connector_cls(
+            config, KVConnectorRole.WORKER, as_single_stage(kv_config)
+        )
+        try:
+            connector.register_kv_caches(caches)
+            metadata = connector.get_handshake_metadata()
+            assert isinstance(metadata, NixlHandshakePayload)
+            return metadata.compatibility_hash
+        finally:
+            connector.shutdown()
+
+    flash, triton = FlashAttentionBackend, TritonAttentionBackend
+    mixed = {"a": flash, "b": triton, "c": flash}
+    expected = handshake_hash(mixed, flash)
+    assert expected == handshake_hash(mixed, triton)
+    assert expected == handshake_hash(dict(reversed(mixed.items())), flash)
+    assert expected != handshake_hash({"a": flash, "b": flash, "c": triton}, flash)
+
+
 @pytest.mark.skip_global_cleanup
-def test_batch_invariant_disabled_preserves_nixl_hash_factors(monkeypatch):
+@pytest.mark.parametrize("mode", ["pull", "push"])
+def test_batch_invariant_nixl_compatibility_hash(monkeypatch, mode):
     config = create_vllm_config()
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
+    original = get_nixl_compatibility_factors(config, "FLASH_ATTN", mode)
+    assert "batch_invariant" not in original
+    assert "device_identity" not in original
+    legacy = compute_nixl_compatibility_hash(config, "FLASH_ATTN", mode)
 
-    factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
-    compatibility_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    with (
+        patch.object(current_platform, "is_rocm", return_value=False),
+        patch.object(current_platform, "get_device_capability") as capability,
+    ):
+        capability.return_value = DeviceCapability(9, 0)
+        monkeypatch.setattr(current_platform, "device_name", "cuda")
+        factors = get_nixl_compatibility_factors(config, "FLASH_ATTN", mode)
+        assert factors == dict(
+            original, batch_invariant=True, device_identity="cuda:9.0"
+        )
+        enabled = compute_nixl_compatibility_hash(config, "FLASH_ATTN", mode)
+        assert enabled != legacy
+        assert enabled != compute_nixl_compatibility_hash(config, "TRITON_ATTN", mode)
 
-    assert "batch_invariant" not in factors
-    assert "device_identity" not in factors
-    assert compatibility_hash == compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+        monkeypatch.setattr(current_platform, "device_name", "rocm")
+        assert enabled != compute_nixl_compatibility_hash(config, "FLASH_ATTN", mode)
+        monkeypatch.setattr(current_platform, "device_name", "cuda")
+        capability.return_value = DeviceCapability(8, 0)
+        assert enabled != compute_nixl_compatibility_hash(config, "FLASH_ATTN", mode)
+
+        capability.return_value = None
+        monkeypatch.setattr(current_platform, "device_name", "xpu")
+        with patch.object(current_platform, "get_device_name", return_value="Max 1550"):
+            xpu = get_nixl_compatibility_factors(config, "TRITON_ATTN", mode)
+        assert xpu["device_identity"] == "xpu:Max 1550"
 
 
-@pytest.mark.skip_global_cleanup
-def test_batch_invariant_enabled_hashes_device_identity(monkeypatch):
+def test_batch_invariant_identity_uses_active_rocm_device(monkeypatch):
     config = create_vllm_config()
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
-    disabled_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-
-    with patch.object(
-        current_platform,
-        "get_device_capability",
-        return_value=DeviceCapability(8, 0),
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(current_platform, "device_name", "rocm")
+    with (
+        patch.object(current_platform, "is_rocm", return_value=True),
+        patch.object(
+            current_platform,
+            "get_device_capability",
+            return_value=DeviceCapability(9, 4),
+        ),
+        patch.object(torch.cuda, "is_initialized", return_value=True),
+        patch.object(torch.accelerator, "current_device_index", return_value=1),
+        patch.object(torch.cuda, "get_device_properties") as properties,
     ):
-        first_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
-        first_factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
-    with patch.object(
-        current_platform,
-        "get_device_capability",
-        return_value=DeviceCapability(9, 0),
-    ):
-        second_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
-    with patch.object(
-        current_platform,
-        "get_device_capability",
-        return_value=None,
-    ):
-        no_cap_factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
-    with patch.object(
-        current_platform,
-        "get_device_capability",
-        return_value=DeviceCapability(8, 0),
-    ):
-        matching_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
-
-    assert first_factors["batch_invariant"] is True
-    assert first_factors["device_identity"] == f"{current_platform.device_type}:8.0"
-    assert no_cap_factors["device_identity"] == current_platform.device_type
-    assert first_hash != disabled_hash
-    assert first_hash != second_hash
-    assert first_hash == matching_hash
+        properties.return_value.gcnArchName = "gfx950:sramecc+:xnack-"
+        factors = get_nixl_compatibility_factors(config, "TRITON_ATTN")
+        assert factors["device_identity"] == "rocm:gfx950"
+        properties.assert_called_once_with(1)
 
 
 @pytest.mark.skip_global_cleanup
@@ -5210,6 +5267,7 @@ def test_scheduler_advertises_transfer_topology(
         ),
         ("hidden_size", {"hf_overrides": {"hidden_size": 1536}}, {}, True, True),
         ("block_size", {"block_size": 8}, {}, False, True),
+        ("batch_invariant", {}, {}, True, True),
         ("matching_config", {}, {}, False, True),
         ("escape_hatch", {"model": "facebook/opt-350m"}, {}, False, False),
     ],
@@ -5266,7 +5324,13 @@ def test_compatibility_hash_validation(
     remote_vllm_config = create_vllm_config(**remote_config_params)
 
     with contextlib.ExitStack() as stack:
-        if "vllm_version" in version_override:
+        if mismatch_type == "batch_invariant":
+            stack.enter_context(
+                patch.object(
+                    envs, "VLLM_BATCH_INVARIANT", not envs.VLLM_BATCH_INVARIANT
+                )
+            )
+        elif "vllm_version" in version_override:
             stack.enter_context(
                 patch("vllm.__version__", version_override["vllm_version"])
             )

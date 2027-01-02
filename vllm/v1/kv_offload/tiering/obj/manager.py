@@ -144,6 +144,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
 
+    supports_batch_invariant_compat_check: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
     backpressure_profile: ClassVar[str | None] = "obj"
 

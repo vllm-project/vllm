@@ -28,6 +28,7 @@ from tests.v1.kv_connector.unit.utils import (
     make_stage_configs,
 )
 from vllm.config import (
+    AttentionConfig,
     AuxOutputConfig,
     KVTransferConfig,
     ParallelConfig,
@@ -54,6 +55,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
@@ -115,7 +117,6 @@ def _make_vllm_config(
     config.cache_config.prefix_match_unit = None
     config.cache_config.cache_dtype = torch.float16
     config.cache_config.prefix_cache_retention_interval = None
-    config.attention_config.backend = None
     config.model_config.model = "test-model"
     config.model_config.max_model_len = 4096
     config.model_config.use_mla = use_mla
@@ -2629,99 +2630,84 @@ def test_batch_invariant_offloading_config_matches_scheduler_and_worker(
     main = _full_attention_spec(block_size=config.cache_config.block_size)
     indexer = replace(main, cache_role=SparseCacheRole.INDEXER)
 
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
-    # Each worker sees only one of the two backends that identify the cache.
-    stages = [
-        {
-            "layer.0": customize_layer_config(
-                TritonAttentionBackend, full_layer(main), "layer.0"
-            ),
-            "indexer": customize_layer_config(
-                DeepseekV32IndexerBackend, full_layer(indexer), "indexer"
-            ),
-        },
-        {
-            "layer.1": customize_layer_config(
-                FlashAttentionBackend, full_layer(main), "layer.1"
-            )
-        },
-    ]
-    scheduler_kv, workers = plan_kv_cache(config, stages, [1 << 30] * 2)
-    with patch.object(
-        current_platform, "get_device_capability", return_value=DeviceCapability(8, 9)
-    ):
-        scheduler = build_offloading_config(config, scheduler_kv)
-        assert scheduler.batch_invariance is not None
-        assert scheduler.batch_invariance.attn_backends == ("FLASH_ATTN", "TRITON_ATTN")
-        assert (
-            scheduler.batch_invariance.device_identity
-            == f"{current_platform.device_type}:8.9"
-        )
-        path = FSOffloadingSpec(scheduler).file_mapper.base_path
-
-        assert len(workers) == 2
-        for rank, worker_kv in enumerate(workers):
-            config.parallel_config.rank = rank
-            worker = build_offloading_config(config, worker_kv)
-            assert worker.batch_invariance == scheduler.batch_invariance
-            assert FSOffloadingSpec(worker).file_mapper.base_path == path
+    def plan(first, second):
+        # Each worker sees only one of the two backends that identify the cache.
+        stages = [
+            {
+                "layer.0": customize_layer_config(first, full_layer(main), "layer.0"),
+                "indexer": customize_layer_config(
+                    DeepseekV32IndexerBackend, full_layer(indexer), "indexer"
+                ),
+            },
+            {"layer.1": customize_layer_config(second, full_layer(main), "layer.1")},
+        ]
+        return plan_kv_cache(config, stages, [1 << 30] * 2)
 
     monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
-    config.parallel_config.rank = 0
-    disabled = build_offloading_config(config, scheduler_kv)
+    legacy, _ = plan(TritonAttentionBackend, FlashAttentionBackend)
+    disabled = build_offloading_config(config, legacy)
     assert disabled.batch_invariance is None
-    assert FSOffloadingSpec(disabled).file_mapper.base_path != path
+
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    with (
+        patch.object(current_platform, "is_rocm", return_value=False),
+        patch.object(
+            current_platform,
+            "get_device_capability",
+            return_value=DeviceCapability(9, 0),
+        ),
+    ):
+        scheduler_kv, workers = plan(TritonAttentionBackend, FlashAttentionBackend)
+        swapped, _ = plan(FlashAttentionBackend, TritonAttentionBackend)
+    scheduler = build_offloading_config(config, scheduler_kv)
+    assert scheduler.batch_invariance is not None
+    path = FSOffloadingSpec(scheduler).file_mapper.base_path
+    assert path != FSOffloadingSpec(disabled).file_mapper.base_path
+
+    assert (
+        scheduler.batch_invariance.device_identity
+        == f"{current_platform.device_name}:9.0"
+    )
+    other = build_offloading_config(config, swapped)
+    assert FSOffloadingSpec(other).file_mapper.base_path != path
+    assert scheduler.batch_invariance.attn_backends == (
+        "layer.0=TRITON_ATTN",
+        "layer.1=FLASH_ATTN",
+    )
+
+    assert len(workers) == 2
+    for rank, worker_kv in enumerate(workers):
+        config.parallel_config.rank = rank
+        worker = build_offloading_config(config, worker_kv)
+        assert worker.batch_invariance == scheduler.batch_invariance
+        assert FSOffloadingSpec(worker).file_mapper.base_path == path
 
 
-def test_batch_invariant_offloading_config_falls_back_to_explicit_backend(
-    monkeypatch,
-):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-    config = _make_vllm_config()
-    config.attention_config.backend = "TRITON_ATTN"
-    spec = _full_attention_spec()
-    group = make_kv_cache_group(["layer"], spec)
-
-    with patch.object(current_platform, "get_device_capability", return_value=None):
-        result = build_offloading_config(
-            config,
-            as_single_stage(
-                KVCacheConfig(
-                    num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]
-                )
-            ),
-        )
-
+def test_batch_invariant_offloading_config_falls_back_to_explicit_backend(monkeypatch):
+    config = create_test_vllm_config(
+        attention_config=AttentionConfig(backend=AttentionBackendEnum.TRITON_ATTN),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector", kv_role="kv_both"
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    spec = _full_attention_spec(block_size=config.cache_config.block_size)
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    scheduler, _ = plan_kv_cache(config, [{"layer": full_layer(spec)}], [1 << 30])
+    result = build_offloading_config(config, scheduler)
     assert result.batch_invariance is not None
     assert result.batch_invariance.attn_backends == ("TRITON_ATTN",)
-    assert result.batch_invariance.device_identity == current_platform.device_type
 
 
-def test_customize_layer_config_stamps_backend_without_changing_identity():
-    class TestBackend:
-        @classmethod
-        def get_name(cls):
-            return "TEST_BACKEND"
-
-        @classmethod
-        def customize_spec(cls, spec):
-            return spec
-
-        @classmethod
-        def get_supported_kernel_block_sizes_for_layers(cls, spec, layer_names):
-            return []
-
-    spec = _full_attention_spec()
-    layer_cfg = KVCacheLayerConfig(
-        make_kv_cache_group(["layer"], spec).manager_config, spec
-    )
-    customized = customize_layer_config(TestBackend, layer_cfg, "layer")
-
-    assert customized.attn_backend_name == "TEST_BACKEND"
-    assert customized == layer_cfg
-    assert hash(customized) == hash(layer_cfg)
-
+def test_customize_layer_config_stamps_backend_without_changing_identity(monkeypatch):
+    layer = full_layer(_full_attention_spec())
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
+    default = customize_layer_config(TritonAttentionBackend, layer, "layer")
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    customized = customize_layer_config(TritonAttentionBackend, layer, "layer")
+    assert customized == default
+    assert hash(customized) == hash(default)
     group = KVCacheGroup.from_layers({"layer": customized})
-    assert group.attn_backend_names == {"layer": "TEST_BACKEND"}
-    assert group.for_layers({"layer"}).attn_backend_names == {"layer": "TEST_BACKEND"}
-    assert group.for_layers(set()).attn_backend_names == {}
+    assert not KVCacheGroup.from_layers({"layer": default}).attn_backends
+    assert group.attn_backends["layer"].name == "TRITON_ATTN"
+    assert not group.for_layers(set()).attn_backends

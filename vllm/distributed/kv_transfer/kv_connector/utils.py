@@ -25,9 +25,15 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import get_device_identity
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
@@ -43,12 +49,37 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def get_batch_invariant_device_identity() -> str:
-    """Return the device type and architecture used by batch-invariant kernels."""
-    cap = current_platform.get_device_capability()
-    if cap is not None:
-        return f"{current_platform.device_type}:{cap.major}.{cap.minor}"
-    return current_platform.device_type
+def get_batch_invariant_kv_identity(
+    kv_cache_config: KVCacheConfig | None,
+) -> tuple[tuple[str, ...], str]:
+    """Use the same worker-resolved backends and devices on every PP stage."""
+    if kv_cache_config is None:
+        return (), get_device_identity()
+    groups = kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+    by_layer = {
+        name: backend
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+        if isinstance(spec, AttentionSpec)
+        and spec.cache_role is not SparseCacheRole.INDEXER
+        and (backend := group.attn_backends.get(name))
+    }
+    if not by_layer:
+        return (), get_device_identity()
+
+    # A set alone loses which layers used each backend in a mixed model.
+    names = {info.name for info in by_layer.values()}
+    devices = {info.device_identity for info in by_layer.values()}
+    if len(names) == len(devices) == 1:
+        return tuple(names), devices.pop()
+    layers = sorted(by_layer.items())
+    backends = tuple(f"{name}={info.name}" for name, info in layers)
+    device = (
+        devices.pop()
+        if len(devices) == 1
+        else ",".join(f"{name}={info.device_identity}" for name, info in layers)
+    )
+    return backends, device
 
 
 EngineId = str

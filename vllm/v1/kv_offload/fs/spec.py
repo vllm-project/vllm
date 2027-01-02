@@ -57,6 +57,13 @@ class FSOffloadingSpec(OffloadingSpec):
 
     @classmethod
     @override
+    def supports_batch_invariant_compat_check(
+        cls, extra_config: Mapping[str, Any]
+    ) -> bool:
+        return True
+
+    @classmethod
+    @override
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         return FSWorkerFactory.kv_cache_access(extra_config)
 

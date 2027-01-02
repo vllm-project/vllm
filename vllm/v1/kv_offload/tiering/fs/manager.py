@@ -89,6 +89,7 @@ class FileSystemTierManager(SecondaryTierManager):
         prefix-caching hash algorithm, which seeds `NONE_HASH` randomly.
     """
 
+    supports_batch_invariant_compat_check: ClassVar[bool] = True
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
     backpressure_profile: ClassVar[str | None] = "fs"
