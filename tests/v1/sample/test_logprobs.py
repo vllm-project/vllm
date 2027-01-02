@@ -1176,88 +1176,42 @@ def test_correct_decoded_token_preserves_valid_tokens():
                     assert "�" not in decoded_token
 
 
+SPEC_DECODE_SETUPS = {
+    # name: (speculative_config, top_logprobs values to compare)
+    "eagle": (
+        {
+            "method": "eagle",
+            "model": "nm-testing/Llama3_2_1B_speculator.eagle3",
+            "num_speculative_tokens": 3,
+        },
+        [0, 3],
+    ),
+    "ngram": (
+        {
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 3,
+            "num_speculative_tokens": 3,
+        },
+        [3],
+    ),
+}
+
+
+@large_gpu_mark(min_gb=32)
 @pytest.mark.parametrize("logprobs_mode", get_args(LogprobsMode))
-@pytest.mark.parametrize(
-    "model_setup",
-    [
-        pytest.param(
-            (
-                "eagle",
-                "meta-llama/Llama-3.2-1B-Instruct",
-                {
-                    "method": "eagle",
-                    "model": "nm-testing/Llama3_2_1B_speculator.eagle3",
-                    "num_speculative_tokens": 3,
-                },
-                0,
-            ),
-            marks=large_gpu_mark(min_gb=32),
-            id="eagle0",
-        ),
-        pytest.param(
-            (
-                "eagle",
-                "meta-llama/Llama-3.2-1B-Instruct",
-                {
-                    "method": "eagle",
-                    "model": "nm-testing/Llama3_2_1B_speculator.eagle3",
-                    "num_speculative_tokens": 3,
-                },
-                3,
-            ),
-            marks=large_gpu_mark(min_gb=32),
-            id="eagle3",
-        ),
-        pytest.param(
-            (
-                "ngram",
-                "meta-llama/Llama-3.2-1B-Instruct",
-                {
-                    "method": "ngram",
-                    "prompt_lookup_max": 5,
-                    "prompt_lookup_min": 3,
-                    "num_speculative_tokens": 3,
-                },
-                3,
-            ),
-            marks=large_gpu_mark(min_gb=32),
-            id="ngram",
-        ),
-    ],
-)
-def test_spec_decode_logprobs(
-    logprobs_mode: LogprobsMode,
-    model_setup: tuple[str, str, dict, int],
-):
+def test_spec_decode_logprobs(logprobs_mode: LogprobsMode):
     """Spec decode logprobs should match those of the base model.
 
-    Runs the base model and spec decode model sequentially, ensuring
-    only one LLM instance is alive at a time to avoid GPU memory
-    contention. Both use identical chunked prefill settings and eager
-    mode to control for infrastructure differences.
-
-    Args:
-        logprobs_mode: logprobs mode.
-        model_setup: Tuple of (method, base model name,
-            speculative_config dict, top_logprobs).
-
+    Runs the base model once, then each spec decode setup in turn, ensuring
+    only one LLM instance is alive at a time to avoid GPU memory contention.
+    All use identical chunked prefill settings and eager mode to control for
+    infrastructure differences.
     """
     from vllm import LLM
 
-    method, model_name, spec_config, top_logprobs = model_setup
-
+    model_name = "meta-llama/Llama-3.2-1B-Instruct"
     prompt = "Hello world " * 50
-    sampling_params = SamplingParams(
-        temperature=0, logprobs=top_logprobs, max_tokens=10, ignore_eos=False
-    )
-    penalty_sampling_params = SamplingParams(
-        temperature=0,
-        logprobs=top_logprobs,
-        max_tokens=10,
-        ignore_eos=False,
-        presence_penalty=-1.0,
-    )
-
     max_model_len = 256
     llm_kwargs = dict(
         max_logprobs=5,
@@ -1273,66 +1227,68 @@ def test_spec_decode_logprobs(
         **GPU_DETERMINISM_KWARGS,
     )
 
-    # Run base LLM.
-    ref_llm = LLM(
-        model=model_name,
-        **llm_kwargs,
-    )
-    ref_results = ref_llm.generate(
-        [prompt, prompt], [sampling_params, penalty_sampling_params]
-    )
-    # Collect logprobs outputs from reference LLM.
-    ref_logprobs: list[Logprob] = []
-    for results in ref_results:
-        for output in results.outputs:
-            assert output.logprobs is not None
-            for logprobs in output.logprobs:
-                assert logprobs is not None
-                ref_logprobs.extend(logprobs.values())
-    del ref_llm
-    torch.accelerator.empty_cache()
-    cleanup_dist_env_and_memory()
+    def run(llm_args: dict, top_logprobs_list: list[int]) -> dict[int, list[Logprob]]:
+        llm = LLM(model_name, **llm_args)
+        all_logprobs = {}
+        for top_logprobs in top_logprobs_list:
+            sampling_params = SamplingParams(
+                temperature=0, logprobs=top_logprobs, max_tokens=10, ignore_eos=False
+            )
+            penalty_sampling_params = SamplingParams(
+                temperature=0,
+                logprobs=top_logprobs,
+                max_tokens=10,
+                ignore_eos=False,
+                presence_penalty=-1.0,
+            )
+            results = llm.generate(
+                [prompt, prompt], [sampling_params, penalty_sampling_params]
+            )
+            # Collect the per-token logprobs outputs.
+            all_logprobs[top_logprobs] = []
+            for result in results:
+                for output in result.outputs:
+                    assert output.logprobs is not None
+                    for logprobs in output.logprobs:
+                        assert logprobs is not None
+                        all_logprobs[top_logprobs].extend(logprobs.values())
+        del llm
+        torch.accelerator.empty_cache()
+        cleanup_dist_env_and_memory()
+        return all_logprobs
 
-    # Run spec decode LLM.
-    # Add max_model_len to spec_config if not present
-    spec_config_with_len = {**spec_config, "max_model_len": max_model_len}
-    spec_llm = LLM(
-        model_name,
-        speculative_config=spec_config_with_len,
-        **llm_kwargs,
-    )
-    spec_results = spec_llm.generate(
-        [prompt, prompt], [sampling_params, penalty_sampling_params]
-    )
-    # Collect logprobs outputs from spec decode LLM.
-    spec_logprobs: list[Logprob] = []
-    for results in spec_results:
-        for output in results.outputs:
-            assert output.logprobs is not None
-            for logprobs in output.logprobs:
-                assert logprobs is not None
-                spec_logprobs.extend(logprobs.values())
-    del spec_llm
-    torch.accelerator.empty_cache()
-    cleanup_dist_env_and_memory()
+    ref = run(llm_kwargs, [0, 3])
+    for method, (spec_config, top_logprobs_list) in SPEC_DECODE_SETUPS.items():
+        spec_config_with_len = {**spec_config, "max_model_len": max_model_len}
+        spec = run(
+            {**llm_kwargs, "speculative_config": spec_config_with_len},
+            top_logprobs_list,
+        )
+        for top_logprobs, spec_logprobs in spec.items():
+            name = f"{method}{top_logprobs}"
+            _assert_logprobs_match(name, ref[top_logprobs], spec_logprobs)
 
+
+def _assert_logprobs_match(
+    name: str, ref_logprobs: list[Logprob], spec_logprobs: list[Logprob]
+) -> None:
     # Per-token logprobs are expected to be the same.
-    assert len(ref_logprobs) == len(spec_logprobs)
+    assert len(ref_logprobs) == len(spec_logprobs), name
     for ref_logprob, spec_logprob in zip(ref_logprobs, spec_logprobs):
         assert math.isclose(
             ref_logprob.logprob, spec_logprob.logprob, rel_tol=5e-2, abs_tol=2.5e-1
         ), (
-            f"Logprob mismatch: ref={ref_logprob.logprob} "
+            f"{name}: logprob mismatch: ref={ref_logprob.logprob} "
             f"spec={spec_logprob.logprob} "
             f"diff={abs(ref_logprob.logprob - spec_logprob.logprob)} "
             f"(token={ref_logprob.decoded_token!r})"
         )
         assert ref_logprob.rank == spec_logprob.rank, (
-            f"Rank mismatch: ref={ref_logprob.rank} "
+            f"{name}: rank mismatch: ref={ref_logprob.rank} "
             f"spec={spec_logprob.rank} "
             f"(token={ref_logprob.decoded_token!r})"
         )
-        assert ref_logprob.decoded_token == spec_logprob.decoded_token
+        assert ref_logprob.decoded_token == spec_logprob.decoded_token, name
 
 
 def test_prompt_logprobs_with_chunking_and_preemption():
