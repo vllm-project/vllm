@@ -204,6 +204,39 @@ def test_attn_res_block_counts(num_blocks: int):
     torch.testing.assert_close(actual, expected, atol=8e-2, rtol=3e-2)
 
 
+@pytest.mark.parametrize("backend", ["nvidia", "xpu"])
+@pytest.mark.parametrize(
+    ("num_blocks", "block_write_idx", "match"),
+    [
+        (3, -1, "num_blocks=3"),
+        (-1, -1, "num_blocks=-1"),
+        (2, 2, "block_write_idx=2"),
+        (2, -2, "block_write_idx=-2"),
+    ],
+)
+def test_attn_res_rejects_out_of_range_blocks(
+    backend: str, num_blocks: int, block_write_idx: int, match: str
+):
+    module = importlib.import_module(f"vllm.models.kimi_k3.{backend}.ops.attn_res")
+    prefix, weight = torch.ones(1, 128), torch.ones(128)
+    # A view, so that a missing check cannot corrupt memory outside the test.
+    blocks = torch.ones(1, 4, 128)[:, :2]
+
+    with pytest.raises(ValueError, match=match):
+        module.attn_res(
+            prefix,
+            None,
+            blocks,
+            weight,
+            weight,
+            None,
+            num_blocks,
+            block_write_idx,
+            EPS,
+            EPS,
+        )
+
+
 def test_attn_res_without_output_norm():
     _skip_on_old_rocm(MAX_BLOCKS)
     prefix = torch.randn(
