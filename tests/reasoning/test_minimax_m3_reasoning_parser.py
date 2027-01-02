@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.minimax_m3_reasoning_parser import MiniMaxM3ReasoningParser
 
@@ -494,3 +495,32 @@ def test_streaming_end_check_ignores_prompt_markers():
     assert parser.is_reasoning_end_streaming(
         prompt_ids + open_ids + closed_ids, closed_ids
     )
+
+
+def test_enabled_reasoning_end_in_draft() -> None:
+    parser, tokenizer = make_parser(chat_template_kwargs={"thinking_mode": "enabled"})
+    draft = tokenizer.encode("a</mm:think><mm:think>")
+    assert parser.find_reasoning_end(draft) == ReasoningEnd(1, False)
+    # A rejected draft must not affect the next lookup.
+    assert parser.find_reasoning_end(tokenizer.encode("abc")) == ReasoningEnd(3, False)
+
+
+@pytest.mark.parametrize("tokenizer_cls", [MiniMaxM3Tokenizer, SplitMiniMaxM3Tokenizer])
+def test_enabled_reasoning_end_without_text_extraction(
+    tokenizer_cls: type[MiniMaxM3Tokenizer],
+) -> None:
+    tokenizer = tokenizer_cls()
+    parser = MiniMaxM3ReasoningParser(
+        tokenizer, chat_template_kwargs={"thinking_mode": "enabled"}
+    )
+    ids = tokenizer.encode(PROMPT + "<mm:think>x")
+    close = tokenizer.encode("</mm:think>")
+    if tokenizer_cls is SplitMiniMaxM3Tokenizer:
+        assert parser.find_reasoning_end(close) is None
+        prefix = tokenizer.encode(PROMPT + "<mm:think>x</mm:think")
+        assert parser.find_reasoning_end(close[-1:]) is None
+        assert parser.is_reasoning_end_streaming(prefix + close[-1:], close[-1:])
+    assert not parser.is_reasoning_end_streaming(ids, ids[-1:])
+    for i, token in enumerate(close, 1):
+        ids.append(token)
+        assert parser.is_reasoning_end_streaming(ids, [token]) == (i == len(close))
