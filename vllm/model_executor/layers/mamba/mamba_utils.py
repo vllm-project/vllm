@@ -75,6 +75,10 @@ class MambaStateDtypeCalculator:
         mamba_ssm_cache_dtype: MambaSSMDType,
     ) -> tuple[torch.dtype, ...]:
         """`(conv, ssm)`, plus an FP32 per-row scale page for 8-bit SSM state."""
+        if mamba_cache_dtype == "auto" and mamba_ssm_cache_dtype == "auto":
+            # Decode rounds the state to this dtype on every token; in 16 bits
+            # that loses slow decay, so decode drifts from the fp32 prefill.
+            mamba_ssm_cache_dtype = "float32"
         if mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
             conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
             ssm_state_dtype = (
