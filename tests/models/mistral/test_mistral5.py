@@ -1075,17 +1075,16 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     assert draft_model_config.max_model_len == 128_000
 
 
-def test_mistral5_mtp_top_tokens_match_full_argmax(
-    dist_init, monkeypatch: pytest.MonkeyPatch
-):
+def test_mistral5_mtp_top_tokens_match_full_argmax(dist_init):
     """`use_local_argmax_reduction` drafts the same tokens as the full logits."""
-    from vllm.models.mistral.mistral5.nvidia import mtp as mtp_mod
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTP
 
     hf_config = LlamaConfig(
         architectures=["LlamaForCausalLM"],
         vocab_size=1000,
         hidden_size=64,
         num_attention_heads=4,
+        num_hidden_layers=0,  # the output layer is not part of them
         softmax_tanh_gating=30.0,
     )
     vllm_config = create_test_vllm_config(hf_config)
@@ -1095,9 +1094,8 @@ def test_mistral5_mtp_top_tokens_match_full_argmax(
         target_model_config=vllm_config.model_config,
         target_parallel_config=vllm_config.parallel_config,
     )
-    monkeypatch.setattr(mtp_mod, "Mistral5MTPModel", lambda **_: torch.nn.Identity())
     with set_current_vllm_config(vllm_config):
-        draft_model = mtp_mod.Mistral5MTP(vllm_config=vllm_config)
+        draft_model = Mistral5MTP(vllm_config=vllm_config)
 
     generator = torch.Generator().manual_seed(0)
     torch.nn.init.normal_(draft_model.lm_head.weight, generator=generator)
