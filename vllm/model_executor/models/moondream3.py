@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Moondream3 model implementation."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import islice
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -77,11 +78,14 @@ from vllm.transformers_utils.processors.moondream3 import Moondream3Processor
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
 )
 from .utils import (
+    StageMissingLayer,
     extract_layer_index,
+    flatten_bn,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
@@ -1029,7 +1033,9 @@ class Moondream3MultiModalProcessor(BaseMultiModalProcessor[Moondream3Processing
     info=Moondream3ProcessingInfo,
     dummy_inputs=Moondream3DummyInputsBuilder,
 )
-class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
+class Moondream3ForCausalLM(
+    nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
+):
     """Moondream3 multimodal model for causal language modeling.
 
     vLLM supports the standard autoregressive Moondream3 query and caption
@@ -1122,6 +1128,27 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
             "answer_token_id",
             getattr(hf_config, "answer_token_id", 3),
         )
+
+        # --- Encoder CUDA graph constants (image modality) ---
+        # Every crop is the fixed crop_size x crop_size vision input and
+        # emits (crop_size / enc_patch_size)^2 patch features. The graph
+        # covers the vision encoder only, so each crop contributes its patch
+        # grid to the encoder token budget (rather than the fixed 1 +
+        # enc_n_layers^2 embedding size produced after crop reconstruction,
+        # pooling, concatenation and projection outside the graph). Sizing
+        # the budget by actual crop features keeps the captured buffer close
+        # to the work done on replay.
+        vision_config = self.config.vision_config
+        grid = vision_config.crop_size // vision_config.enc_patch_size
+        self._encoder_cg_patches_per_crop = grid * grid
+        # The processor emits one global crop plus up to `max_crops` local
+        # crops per image (tiling r x c -> r*c + 1 crops). This caps the
+        # capture buffer size; batches whose encoder tokens exceed the
+        # largest captured budget fall back to eager in the manager.
+        self._encoder_cg_max_crops_per_image = (
+            getattr(vision_config, "max_crops", 12) + 1
+        )
+        self._encoder_cg_pixel_size = vision_config.crop_size
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -1298,6 +1325,278 @@ class Moondream3ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
         # all-reduce internally, ensuring identical outputs on all ranks.
 
         return projected
+
+    # ------------------------------------------------------------------
+    # SupportsEncoderCudaGraph protocol methods
+    # ------------------------------------------------------------------
+
+    def _moondream_crops_per_item(self, mm_kwargs: dict[str, Any]) -> list[int]:
+        """Number of crops per image: 1 global + r*c local crops.
+
+        Batched `pixel_values` are stacked as [num_items, num_crops, C, H, W]
+        when item shapes match, or kept as a list of [num_crops, C, H, W]
+        tensors when ragged (different tiling per image).
+        """
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            return [int(pv.shape[0]) for pv in pixel_values]
+        return [int(pixel_values.shape[1])] * int(pixel_values.shape[0])
+
+    def _moondream_flat_crops(
+        self, pixel_values: torch.Tensor | list[torch.Tensor]
+    ) -> torch.Tensor:
+        return flatten_bn(pixel_values, concat=True)
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = self.config.vision_config.enc_dim
+        empty = EncoderCudaGraphConfig(
+            modalities=[],
+            buffer_keys=[],
+            out_hidden_size=out_hidden_size,
+        )
+        # Pipeline-parallel stage slicing removes modules from this rank.
+        if isinstance(self.vision, StageMissingLayer) or isinstance(
+            self.vision_proj, StageMissingLayer
+        ):
+            return empty
+        # Non-UVA CPU offloading leaves offloaded parameters on CPU outside
+        # forward; dynamic-FP8 encoder attention mutates scales inside the
+        # forward, which must not be recorded into a graph.
+        weights_on_accelerator = all(
+            p.device.type != "cpu" for p in self.vision.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(m, "_fp8_dynamic_scale", False)) for m in self.vision.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return empty
+        # The captured callable is the vision encoder only: crop
+        # reconstruction, pooling, concatenation, projection and the BOS
+        # embedding stay outside the graph because they depend on the
+        # per-image tiling metadata. The ViT uses standard fixed-shape
+        # attention (no rotary embeddings, no variable-length sequence
+        # metadata), so the only graph-recorded buffer is pixel_values_flat.
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values_flat"],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        # One crop is the smallest encoder input, emitting one patch grid.
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (self._encoder_cg_patches_per_crop, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        return [
+            EncoderItemSpec(
+                input_size=num_crops,
+                output_tokens=num_crops * self._encoder_cg_patches_per_crop,
+            )
+            for num_crops in self._moondream_crops_per_item(mm_kwargs)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            selected_pixel_values = [pixel_values[i] for i in indices]
+        else:
+            # Dim 0 is the item dim; keep the item dim for replay flattening.
+            selected_pixel_values = pixel_values[indices]
+
+        selected: dict[str, Any] = {"pixel_values": selected_pixel_values}
+        tilings = mm_kwargs.get("tilings")
+        if tilings is not None:
+            if isinstance(tilings, list):
+                selected["tilings"] = [tilings[i] for i in indices]
+            else:
+                selected["tilings"] = tilings[indices]
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        # Budget is in crop feature rows, so a captured batch holds at most
+        # token_budget // patches_per_crop crops (also bounded by the number
+        # of images times their maximum crop count).
+        max_crops = token_budget // self._encoder_cg_patches_per_crop
+        max_crops = min(
+            max(max_crops, 1),
+            max(max_batch_size, 1) * self._encoder_cg_max_crops_per_image,
+        )
+        # With mm_device_do_normalize the processor emits raw uint8 crops;
+        # otherwise pixels already arrive in the vision dtype.
+        pixel_dtype = self.vision.input_norm.input_dtype or dtype
+        dummy_pixel_values = torch.zeros(
+            max_crops,
+            3,
+            self._encoder_cg_pixel_size,
+            self._encoder_cg_pixel_size,
+            device=device,
+            dtype=pixel_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values_flat": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values_flat": self._moondream_flat_crops(
+                    mm_kwargs["pixel_values"]
+                ),
+            },
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        features = self.vision(values["pixel_values_flat"])
+        return features.view(-1, self.config.vision_config.enc_dim)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        features = self.vision(self._moondream_flat_crops(mm_kwargs["pixel_values"]))
+        return features.view(-1, self.config.vision_config.enc_dim)
+
+    def _moondream_project_image_features(
+        self,
+        features: torch.Tensor,
+        tiling: tuple[int, int] | None,
+    ) -> torch.Tensor:
+        """Project one image's crop features to text embeddings.
+
+        Mirrors the tail of `_encode_image_input` (crop reconstruction,
+        pooling, global/local concatenation and projection) on precomputed
+        vision features.
+        """
+        vision_config = self.config.vision_config
+        grid_size = vision_config.crop_size // vision_config.enc_patch_size
+        enc_dim = vision_config.enc_dim
+        global_features = features[0]
+
+        if features.shape[0] > 1:
+            if tiling is None:
+                raise ValueError(
+                    "Missing tiling metadata for multi-crop Moondream image."
+                )
+            local = features[1:].contiguous().view(-1, grid_size, grid_size, enc_dim)
+            reconstructed = reconstruct_from_crops(
+                local,
+                tiling,
+                overlap_margin=vision_config.overlap_margin,
+                patch_size=1,
+            )
+        else:
+            reconstructed = global_features.view(grid_size, grid_size, enc_dim)
+
+        recon = reconstructed.permute(2, 0, 1).contiguous()
+        pooled_size = vision_config.enc_n_layers
+        if pooled_size != grid_size:
+            logger.warning_once(
+                "Moondream3 pooled_size (%d) differs from crop grid (%d). "
+                "Using enc_n_layers to match HF reference behavior.",
+                pooled_size,
+                grid_size,
+            )
+        recon = F.adaptive_avg_pool2d(recon, output_size=(pooled_size, pooled_size))
+        recon = recon.permute(1, 2, 0).contiguous().view(-1, enc_dim)
+
+        combined = torch.cat([global_features, recon], dim=-1).unsqueeze(0)
+        return self.vision_proj(combined).squeeze(0)
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Assemble per-image embeddings from flat vision features.
+
+        The graph only covers the vision encoder on the flat crop buffer;
+        crop reconstruction, pooling, projection and the BOS embedding are
+        computed outside the graph per image, matching `embed_multimodal`.
+        """
+        assert batch_mm_kwargs is not None
+        enc_dim = self.config.vision_config.enc_dim
+        patches_per_crop = self._encoder_cg_patches_per_crop
+        flat_features = outputs["default"]
+        crops_per_item = self._moondream_crops_per_item(batch_mm_kwargs)
+
+        tilings = batch_mm_kwargs.get("tilings")
+        if isinstance(tilings, torch.Tensor):
+            tilings = tilings.tolist()
+        elif isinstance(tilings, list):
+            tilings = [
+                t.tolist() if isinstance(t, torch.Tensor) else t for t in tilings
+            ]
+
+        bos_embedding = self.text.embed_input_ids(self._bos_ids)
+
+        offset = 0
+        for pos, idx in enumerate(indices):
+            num_crops = crops_per_item[pos]
+            features = flat_features[
+                offset : offset + num_crops * patches_per_crop
+            ].view(num_crops, patches_per_crop, enc_dim)
+            offset += num_crops * patches_per_crop
+
+            tiling = tilings[pos] if tilings is not None else None
+            if tiling is not None:
+                tiling = (int(tiling[0]), int(tiling[1]))
+            projected = self._moondream_project_image_features(features, tiling)
+            # torch.cat copies, so `dest` never aliases the graph output
+            # buffer even with clone=False.
+            dest[idx] = torch.cat([bos_embedding.to(projected.dtype), projected])
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         """Generate the HF image prefix: BOS embedding + 729 image embeddings."""
