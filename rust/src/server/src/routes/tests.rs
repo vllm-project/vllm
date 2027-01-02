@@ -1478,7 +1478,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/chat/completions/batch"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
     ] {
@@ -18917,6 +18916,216 @@ async fn completions_batched_prompts_abort_earlier_prompts_when_a_later_prompt_f
     tokio::time::timeout(Duration::from_secs(5), engine_task.finish())
         .await
         .expect("the first prompt is aborted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn batch_chat_completions_return_one_choice_per_conversation() {
+    let (mut app, engine_task, requests) =
+        test_app_with_parallel_samples(two_sample_outputs()).await;
+    let (status, mut json) = post_json(
+        &mut app,
+        "/v1/chat/completions/batch",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [
+                [{"role": "user", "content": "a"}],
+                [{"role": "user", "content": "b"}, {"role": "assistant", "content": "cd"}]
+            ],
+            "request_id": "batch",
+            "echo": true,
+            "return_token_ids": true
+        }),
+    )
+    .await;
+    // Checked first: an unexpected error leaves the engine waiting for requests.
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+
+    // Each conversation is its own engine request. `echo` does not ask the
+    // engine for prompt logprobs, since the response cannot return them.
+    let engine_requests = (requests.await.expect("engine requests").iter())
+        .map(|request| {
+            let params = request.sampling_params.as_ref().expect("sampling params");
+            (request.external_req_id.clone(), params.prompt_logprobs)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        engine_requests,
+        [
+            (Some("chatcmpl-batch_0".to_string()), None),
+            (Some("chatcmpl-batch_1".to_string()), None),
+        ]
+    );
+    json["created"] = json!(0);
+    expect_test::expect![[r#"
+        {
+          "id": "chatcmpl-batch",
+          "object": "chat.completion",
+          "created": 0,
+          "model": "Qwen/Qwen1.5-0.5B-Chat",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "hi",
+                "refusal": null,
+                "audio": null,
+                "function_call": null,
+                "reasoning": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "stop_reason": null,
+              "token_ids": [
+                104,
+                105,
+                33
+              ],
+              "routed_experts": null,
+              "weight_versions": null
+            },
+            {
+              "index": 1,
+              "message": {
+                "role": "assistant",
+                "content": "cdyo",
+                "refusal": null,
+                "audio": null,
+                "function_call": null,
+                "reasoning": null
+              },
+              "logprobs": null,
+              "finish_reason": "length",
+              "stop_reason": null,
+              "token_ids": [
+                121,
+                111
+              ],
+              "routed_experts": null,
+              "weight_versions": null
+            }
+          ],
+          "service_tier": null,
+          "usage": {
+            "prompt_tokens": 50,
+            "total_tokens": 55,
+            "completion_tokens": 5,
+            "completion_tokens_details": null
+          },
+          "metrics": null,
+          "system_fingerprint": null,
+          "prompt_logprobs": null,
+          "prompt_token_ids": null,
+          "prompt_text": null,
+          "kv_transfer_params": null,
+          "ec_transfer_params": null
+        }"#]]
+    .assert_eq(&serde_json::to_string_pretty(&json).unwrap());
+}
+
+/// A conversation that fails to submit drops the requests of the ones
+/// submitted before it, which aborts them in the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn batch_chat_completions_abort_earlier_conversations_when_a_later_one_fails() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
+        boxed_test_future(async move {
+            let request_id = decode_add_request(&recv_engine_message(dealer).await).request_id;
+            let abort = recv_engine_message(dealer).await;
+            assert_eq!(abort[0].as_ref(), b"\x01");
+            assert_eq!(
+                decode_value(&abort[1]).expect("decode abort payload"),
+                Value::Array(vec![Value::from(request_id)])
+            );
+        })
+    })
+    .await;
+
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions/batch",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [
+                [{"role": "user", "content": "a"}],
+                [{"role": "user", "content": [image]}]
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    tokio::time::timeout(Duration::from_secs(5), engine_task.finish())
+        .await
+        .expect("the first conversation is aborted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn batch_chat_completions_reject_what_a_batch_cannot_serve() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-openai-batch-chat-errors",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                max_completion_prompts: 2,
+                ..Default::default()
+            },
+        ),
+    ));
+
+    let conversation = json!([{"role": "user", "content": "hello"}]);
+    let mut errors = String::new();
+    for (field, value) in [
+        (
+            "messages",
+            json!([conversation, conversation, conversation]),
+        ),
+        ("messages", json!([])),
+        ("messages", json!([conversation, []])),
+        ("messages", conversation.clone()),
+        ("n", json!(2)),
+        ("use_beam_search", json!(true)),
+        ("stream", json!(true)),
+        (
+            "tools",
+            json!([{"type": "function", "function": {"name": "f"}}]),
+        ),
+        ("tool_choice", json!("auto")),
+        ("prompt_logprobs", json!(1)),
+        ("return_prompt_text", json!(true)),
+        ("kv_transfer_params", json!({})),
+        ("ec_transfer_params", json!({})),
+        ("model", json!("other")),
+    ] {
+        let mut body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [conversation]});
+        body[field] = value;
+        let (status, json) = post_json(&mut app, "/v1/chat/completions/batch", body).await;
+        let error = &json["error"];
+        errors += &format!("{status} {}: {}\n", error["param"], error["message"]);
+    }
+    expect_test::expect![[r#"
+        400 Bad Request "body.messages": "messages must have at most 2 items, got 3. To increase this limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable."
+        400 Bad Request "body.messages": "messages must have at least 1 item."
+        400 Bad Request "body.messages.1": "messages.1 must have at least 1 item."
+        400 Bad Request "body.messages.0": "Failed to deserialize the JSON body into the target type: messages.0: invalid type: map, expected a sequence at line 1 column 46"
+        400 Bad Request "n": "Batch chat completions do not support `n > 1`. Please set `n` to 1."
+        400 Bad Request "use_beam_search": "Batch chat completions do not support beam search. Please set `use_beam_search` to False."
+        400 Bad Request "stream": "Batch chat completions do not support `stream`."
+        400 Bad Request "tools": "Batch chat completions do not support `tools`."
+        400 Bad Request "tool_choice": "Batch chat completions do not support `tool_choice`."
+        400 Bad Request "prompt_logprobs": "Batch chat completions do not support `prompt_logprobs`."
+        400 Bad Request "return_prompt_text": "Batch chat completions do not support `return_prompt_text`."
+        400 Bad Request "kv_transfer_params": "Batch chat completions do not support `kv_transfer_params`."
+        400 Bad Request "ec_transfer_params": "Batch chat completions do not support `ec_transfer_params`."
+        404 Not Found "model": "The model `other` does not exist. Valid aliases: Qwen/Qwen1.5-0.5B-Chat."
+    "#]].assert_eq(&errors);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

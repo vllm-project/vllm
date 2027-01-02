@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use super::types::ChatCompletionRequest;
-use crate::error::{ApiError, bail_invalid_request};
+use super::types::{BatchChatCompletionRequest, ChatCompletionRequest};
+use crate::error::{ApiError, bail_invalid_request, bail_json_parse_error};
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
+use crate::routes::openai::utils::types::{ToolChoice, ToolChoiceValue};
 use crate::routes::openai::utils::validate_beam_search;
 
 /// Validate OpenAI chat-completions protocol invariants and reject
@@ -12,7 +13,7 @@ use crate::routes::openai::utils::validate_beam_search;
 /// Cross-route domain rules (sampling bounds, `max_tokens`, logprobs, token
 /// IDs, `cache_salt`, chat messages/tools) belong in `vllm-text` or
 /// `vllm-chat`, not here.
-pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), ApiError> {
+pub(super) fn validate_request<M>(request: &ChatCompletionRequest<M>) -> Result<(), ApiError> {
     if request.stream_options.as_ref().is_some_and(|options| !options.is_empty()) && !request.stream
     {
         bail_invalid_request!(
@@ -47,9 +48,79 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
     Ok(())
 }
 
+/// Validate what only `/v1/chat/completions/batch` checks, like Python's
+/// `BatchChatCompletionRequest`.
+///
+/// Python lets most of the `unsupported` fields through, and then ignores them
+/// or drops what they return.
+pub(super) fn validate_batch_request(
+    request: &BatchChatCompletionRequest,
+    max_conversations: i64,
+) -> Result<(), ApiError> {
+    if request.use_beam_search {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Batch chat completions do not support beam search. \
+             Please set `use_beam_search` to False."
+        );
+    }
+    if request.n.is_some_and(|n| n != 1) {
+        bail_invalid_request!(
+            param = "n",
+            "Batch chat completions do not support `n > 1`. Please set `n` to 1."
+        );
+    }
+    let unsupported = [
+        ("stream", request.stream),
+        ("tools", request.tools.is_some()),
+        (
+            "tool_choice",
+            !matches!(
+                request.tool_choice,
+                None | Some(ToolChoice::Value(ToolChoiceValue::None))
+            ),
+        ),
+        ("prompt_logprobs", request.prompt_logprobs.is_some()),
+        (
+            "return_prompt_text",
+            request.return_prompt_text == Some(true),
+        ),
+        ("kv_transfer_params", request.kv_transfer_params.is_some()),
+        ("ec_transfer_params", request.ec_transfer_params.is_some()),
+    ];
+    if let Some((param, _)) = unsupported.into_iter().find(|(_, set)| *set) {
+        bail_invalid_request!(
+            param = param,
+            "Batch chat completions do not support `{param}`."
+        );
+    }
+
+    let count = request.messages.len();
+    if i64::try_from(count).map_or(true, |count| count > max_conversations) {
+        bail_json_parse_error!(
+            param = "body.messages".to_string(),
+            "messages must have at most {max_conversations} items, got {count}. To increase this \
+             limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable."
+        );
+    }
+    if request.messages.is_empty() {
+        bail_json_parse_error!(
+            param = "body.messages".to_string(),
+            "messages must have at least 1 item."
+        );
+    }
+    if let Some(index) = request.messages.iter().position(Vec::is_empty) {
+        bail_json_parse_error!(
+            param = format!("body.messages.{index}"),
+            "messages.{index} must have at least 1 item."
+        );
+    }
+    Ok(())
+}
+
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
-fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiError> {
+fn reject_unsupported_fields<M>(request: &ChatCompletionRequest<M>) -> Result<(), ApiError> {
     validate_beam_search(
         request.use_beam_search,
         request.length_penalty,

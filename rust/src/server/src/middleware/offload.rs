@@ -25,6 +25,7 @@ use crate::state::AppState;
 const OFFLOADED_PATHS: &[&str] = &[
     // HTTP routes:
     "/v1/chat/completions",
+    "/v1/chat/completions/batch",
     "/v1/completions",
     "/v1/responses",
     "/v1/messages",
@@ -126,6 +127,7 @@ mod tests {
     #[test]
     fn offloads_generation_and_tokenization_paths() {
         assert!(should_offload("/v1/chat/completions"));
+        assert!(should_offload("/v1/chat/completions/batch"));
         assert!(should_offload("/v1/completions"));
         assert!(should_offload("/v1/responses"));
         assert!(should_offload("/v1/messages"));

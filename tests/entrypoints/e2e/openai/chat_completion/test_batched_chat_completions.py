@@ -52,9 +52,6 @@ def server(default_server_args):
             "v1/chat/completions/batch",
             {"messages": [[{"role": "user", "content": "Hello"}]]},
             id="batch-chat",
-            marks=pytest.mark.skip_rust_frontend(
-                "does not serve /v1/chat/completions/batch"
-            ),
         ),
         pytest.param("v1/responses", {"input": "Hello"}, id="responses"),
         pytest.param(
@@ -85,7 +82,6 @@ async def test_inference_invalid_model_error_is_bounded(
     }
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
@@ -123,7 +119,6 @@ async def test_batched_chat_completions(
         assert choice["message"]["content"]
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 async def test_batched_chat_completions_rejects_too_many_conversations(
     server: RemoteOpenAIServer,
@@ -147,7 +142,6 @@ async def test_batched_chat_completions_rejects_too_many_conversations(
     assert f"at most {MAX_BATCH_CONVERSATIONS} items" in error["message"]
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
@@ -194,7 +188,6 @@ async def test_batched_chat_completions_with_json_schema(
         assert parsed["answer"] in ("yes", "no")
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
@@ -235,7 +228,6 @@ async def test_batched_chat_completions_logprobs_not_token_id_placeholders(
             assert not top["token"].startswith("token_id:")
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
@@ -272,7 +264,6 @@ async def test_batched_chat_completions_return_tokens_as_token_ids(
     assert all(entry["token"].startswith("token_id:") for entry in content)
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 async def test_batched_chat_completions_logprob_token_ids(
     server: RemoteOpenAIServer,
@@ -307,7 +298,6 @@ async def test_batched_chat_completions_logprob_token_ids(
     }
 
 
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 @pytest.mark.asyncio
 async def test_batched_chat_completions_prompt_tokens_details(
     server: RemoteOpenAIServer,

@@ -79,7 +79,19 @@ pub(super) struct ResponseOptions {
 /// `lora_resolution.model_names` must be non-empty; the first entry is used as
 /// the base `model` field in responses when no LoRA adapter is selected.
 pub(super) fn prepare_chat_request(
-    request: ChatCompletionRequest,
+    mut request: ChatCompletionRequest,
+    lora_resolution: &LoraModelResolution,
+    ctx: ResolvedRequestContext,
+) -> Result<PreparedRequest, ApiError> {
+    let messages = std::mem::take(&mut request.messages);
+    prepare_conversation(request, messages, lora_resolution, ctx)
+}
+
+/// Like [`prepare_chat_request`], for the conversation in `messages`:
+/// `request.messages` is not read.
+pub(super) fn prepare_conversation<M>(
+    request: ChatCompletionRequest<M>,
+    messages: Vec<ChatMessage>,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<PreparedRequest, ApiError> {
@@ -97,7 +109,7 @@ pub(super) fn prepare_chat_request(
     let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
-    let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
+    let messages: Vec<_> = messages.into_iter().map(convert_message).try_collect()?;
     let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
