@@ -4,7 +4,8 @@
 
 `engram_masks`, `mean_hc` and `embed_ids` each replace a few torch launches of
 `DeepseekV4Model.forward` with identical results; `mean_hc` sums in the order of
-torch's `mean(dim=1)`. They run only when `step_glue_on()`.
+torch's `mean(dim=1)` (the sign of a zero mean apart: see there). They run only
+when `step_glue_on()`.
 """
 
 import torch
@@ -12,15 +13,17 @@ import torch
 from vllm.triton_utils import tl, triton
 
 _MAX_FUSED_MEANS = 4
+# The copies (hc) whose mean the launch gives as torch does: torch keeps four
+# running sums, so up to four copies add in index order, and 1 / hc is exact.
+_FUSED_HC = (1, 2, 4)
 
 
 def step_glue_on() -> bool:
-    """--monokernel on a CDNA4 (gfx950) GPU. Not cached: `ops.record_monokernel`
-    resets the flag when a model is created."""
+    """Whether the step glue runs: --monokernel on a CDNA3 or CDNA4 GPU
+    (gfx942, gfx950), which is `ops.monokernel_cdna3_or_4()`."""
     from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
-    from vllm.platforms.rocm import get_cdna_version
 
-    return monokernel_cdna3_or_4() and get_cdna_version() == 4
+    return monokernel_cdna3_or_4()
 
 
 @triton.jit(do_not_specialize=["num_ids", "num_lookback"])
@@ -116,14 +119,22 @@ def _mean_hc_kernel(
 
 def mean_hc(streams: list[torch.Tensor]) -> list[torch.Tensor]:
     """`[s.mean(dim=1) for s in streams]`, one launch per `_MAX_FUSED_MEANS`
-    streams; 2-D entries are already means and are returned unchanged."""
+    streams; 2-D entries are already means and are returned unchanged.
+
+    The launch adds a token's copies in fp32 in index order, scales the sum by
+    1 / hc and rounds it to bf16, which are torch's bits for `_FUSED_HC` copies
+    but for the sign of a zero: where every copy is -0.0 the launch gives -0.0
+    and torch, whose sums start from +0.0, gives +0.0. Other streams take
+    torch's op."""
     outs = list(streams)
     todo = [i for i, s in enumerate(streams) if s.dim() == 3]
     for k in range(0, len(todo), _MAX_FUSED_MEANS):
         idx = todo[k : k + _MAX_FUSED_MEANS]
         chunk = [streams[i] for i in idx]
         tokens, hc, dim = chunk[0].shape
-        if not all(s.shape == chunk[0].shape and s.is_contiguous() for s in chunk):
+        if hc not in _FUSED_HC or not all(
+            s.shape == chunk[0].shape and s.is_contiguous() for s in chunk
+        ):
             for i, s in zip(idx, chunk):
                 outs[i] = s.mean(dim=1)
             continue

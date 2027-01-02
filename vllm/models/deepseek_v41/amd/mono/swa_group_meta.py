@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The decode SWA metadata of every SWA group of a --monokernel decode step in
-one launch (gfx950).
+one launch (gfx942, gfx950).
 
 `prelaunch_swa` writes all target groups ahead of the metadata builders, with the
 same outputs as their `swa_decode_meta.launch`, and returns those builders; while
@@ -13,6 +13,12 @@ from typing import Any
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.metadata import _token_request
 
@@ -209,6 +215,12 @@ def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
         seq_lens,
         query_start_loc.shape[0] - 1,
         num_tokens,
+        **_launch_opts(width, num_tokens),
+    )
+
+
+def _launch_opts(width: int, num_tokens: int) -> dict[str, int]:
+    return dict(
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
         ROWS=triton.next_power_of_2(num_tokens),
@@ -216,6 +228,35 @@ def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
         FIELDS=FIELDS,
         num_warps=4,
     )
+
+
+def _warmup_inputs(*, width: int) -> dict[str, Any]:
+    # one step per ROWS that `prelaunch_swa` takes
+    num_tokens: Any = WarmupChoices(1, 2, 4, 8, 16, GROUPS_MAX_ROWS)
+    return dict(
+        table=TritonWarmupTensor(torch.int64, shape=(2, FIELDS)),
+        query_start_loc=TritonWarmupTensor(torch.int32),
+        seq_lens=TritonWarmupTensor(torch.int32),
+        num_reqs=1,
+        num_tokens=num_tokens,
+        width=width,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_decode_swa_meta_groups_kernel, warmup_inputs=_warmup_inputs
+)
+def launch_groups_warmup(
+    table: Any,
+    query_start_loc: Any,
+    seq_lens: Any,
+    num_reqs: int,
+    num_tokens: int,
+    width: int,
+) -> DispatchSpec:
+    """The kernel variants of `launch_groups`, for startup to compile: the
+    capture does not make this launch, so a decode step would."""
+    return (table.shape[0],), _launch_opts(width, num_tokens)
 
 
 def prelaunch_swa(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The DSpark draft's non-causal SWA metadata update of all its SWA groups in
-one launch (gfx950).
+one launch (gfx942, gfx950).
 
 `DraftModelSpeculator._update_draft_decode_metadata` runs, for each SWA group,
 `compute_token_to_req_indices` and `swa_decode_meta.launch` (2 launches, so 6
@@ -126,7 +126,7 @@ def _launch(items, query_start_loc, seq_lens, num_tokens) -> None:
 
 def _takes(builder: Any, metadata: Any) -> bool:
     """Whether a group's metadata is the plain non-causal decode block that
-    `swa_decode_meta.update` refreshes on gfx950."""
+    `swa_decode_meta.update` refreshes."""
     from vllm.models.deepseek_v41.amd.rocm import (
         DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
     )

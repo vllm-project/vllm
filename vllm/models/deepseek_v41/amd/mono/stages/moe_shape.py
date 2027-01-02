@@ -63,6 +63,8 @@ class MoeBuild:
     tuned: bool = False
     # the launch's CTAs (``layer.MonoBuild.ctas``)
     ctas: int = BLOCKS
+    # K2's CTAs in the launch's deployment (``layer.MonoBuild.k2``)
+    k2: int = BLOCKS
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +87,7 @@ class RouteShape:
     ug_groups: int = 2
     tuned: bool = False  # ``MoeBuild.tuned``
     ctas: int = BLOCKS  # ``MoeBuild.ctas``
+    k2: int = BLOCKS  # ``MoeBuild.k2``
 
     @property
     def tp4_tuned(self) -> bool:
@@ -112,10 +115,20 @@ class RouteShape:
         return mplan.ug_parts(self.dims.inter_real // UG_PART, self.ug_groups)
 
     @property
+    def ug_wave_tiles(self) -> int:
+        """The 16-row w13 tiles a wave of an ug task runs: both tiles of a
+        16-column half (2), or one of them (1) at one FP4 group a task where
+        K2 is gfx942's fast build (`k2`: in that K2 and in the FFN launch
+        beside it). The group's 4 tiles x 2 K halves are then the 8 waves,
+        each (tile, K half) the block chain a wave of two groups runs for it
+        (`moe.ug_wave_pair`)."""
+        return 1 if self.ug_groups == 1 and self.k2 == FAST_CTAS else 2
+
+    @property
     def ug_k_slices(self) -> int:
         """The K slices of an ug task's waves: a wave a (group, 16-column half,
-        slice)."""
-        return WAVES // (2 * self.ug_groups)
+        slice), or (tile, 16-column half, slice) at `ug_wave_tiles` 1."""
+        return WAVES // (2 * self.ug_groups * (2 // self.ug_wave_tiles))
 
     @property
     def picks(self) -> int:
@@ -261,5 +274,12 @@ class RouteShape:
 
 def route_shape(key: MoeBuild) -> RouteShape:
     return RouteShape(
-        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned, key.ctas
+        key.experts,
+        key.topk,
+        key.tokens,
+        key.tp,
+        key.ug_groups,
+        key.tuned,
+        key.ctas,
+        key.k2,
     )
