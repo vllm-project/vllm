@@ -254,14 +254,13 @@ class AutoEncoder(nn.Module):
         if not wavs:
             return []
 
-        def _pad(wav: torch.Tensor) -> torch.Tensor:
-            wav = wav.reshape(-1, self.data_channels)
-            pad_size = (self.patch_size - wav.shape[0]) % self.patch_size
-            return F.pad(wav, (0, 0, 0, pad_size))
-
-        embeds: list[torch.Tensor] = []
-        for wav in wavs:
-            wav_batch = _pad(wav).unsqueeze(0)  # [1, T, C]
-            embed = self._encode_prefill(wav_batch)
-            embeds.append(embed.squeeze(0))  # [num_tokens, latent_channels]
-        return embeds
+        flat_wavs = [wav.reshape(-1, self.data_channels) for wav in wavs]
+        token_counts = [
+            (wav.shape[0] + self.patch_size - 1) // self.patch_size for wav in flat_wavs
+        ]
+        batch = torch.nn.utils.rnn.pad_sequence(flat_wavs, batch_first=True)
+        batch = F.pad(batch, (0, 0, 0, (-batch.shape[1]) % self.patch_size))
+        params = next(self.parameters())
+        batch = batch.to(device=params.device, dtype=params.dtype)
+        embed = self._encode_prefill(batch)
+        return [embed[i, :count] for i, count in enumerate(token_counts)]
