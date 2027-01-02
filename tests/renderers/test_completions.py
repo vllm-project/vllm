@@ -973,6 +973,109 @@ class TestMaxTokensNotReservation:
         assert chained.max_output_tokens == 20
         assert chained.max_input_tokens == 100
 
+    @pytest.mark.parametrize(
+        (
+            "base_kwargs",
+            "override_kwarg",
+            "expected_attr",
+            "prompt_len",
+            "expected_len",
+        ),
+        [
+            (
+                {"pad_prompt_tokens": 50},
+                {"padding": False},
+                "pad_prompt_tokens",
+                30,
+                30,
+            ),
+            (
+                {"pad_prompt_tokens": 50},
+                {"padding": "do_not_pad"},
+                "pad_prompt_tokens",
+                30,
+                30,
+            ),
+            (
+                {"truncate_prompt_tokens": 50},
+                {"truncation": False},
+                "truncate_prompt_tokens",
+                55,
+                55,
+            ),
+            (
+                {"truncate_prompt_tokens": 50},
+                {"truncation": "do_not_truncate"},
+                "truncate_prompt_tokens",
+                55,
+                55,
+            ),
+        ],
+        ids=["padding-false", "padding-do-not-pad", "trunc-false", "trunc-do-not"],
+    )
+    def test_with_kwargs_disables_padding_and_truncation(
+        self,
+        base_kwargs,
+        override_kwarg,
+        expected_attr,
+        prompt_len,
+        expected_len,
+        caplog_vllm,
+    ):
+        """Passing False disables inherited padding and truncation."""
+        tok_params = TokenizeParams(
+            max_total_tokens=100, max_output_tokens=40, **base_kwargs
+        )
+        with caplog_vllm.at_level("WARNING", logger="vllm.renderers.params"):
+            chained = tok_params.with_kwargs(**override_kwarg)
+
+        assert getattr(chained, expected_attr) is None
+        assert not caplog_vllm.records
+
+        renderer = _build_renderer(MockModelConfig())
+        prompts = renderer.render_prompts(
+            _preprocess_prompt(renderer.model_config, "x" * prompt_len)
+        )
+        baseline_results = renderer.tokenize_prompts(prompts, tok_params)
+        assert len(baseline_results[0]["prompt_token_ids"]) == 50
+
+        results = renderer.tokenize_prompts(prompts, chained)
+        assert len(results[0]["prompt_token_ids"]) == expected_len
+
+    @pytest.mark.parametrize(
+        ("base_kwargs", "override_kwarg", "preserved_attr", "expected_val"),
+        [
+            ({"pad_prompt_tokens": 50}, {"padding": 0}, "pad_prompt_tokens", 50),
+            ({"pad_prompt_tokens": 50}, {"padding": 1}, "pad_prompt_tokens", 50),
+            (
+                {"truncate_prompt_tokens": 50},
+                {"truncation": 0},
+                "truncate_prompt_tokens",
+                50,
+            ),
+            (
+                {"truncate_prompt_tokens": 50},
+                {"truncation": 1},
+                "truncate_prompt_tokens",
+                50,
+            ),
+        ],
+        ids=["padding-0", "padding-1", "truncation-0", "truncation-1"],
+    )
+    def test_with_kwargs_does_not_treat_int_as_bool(
+        self, base_kwargs, override_kwarg, preserved_attr, expected_val, caplog_vllm
+    ):
+        """Integer values do not match bool padding/truncation branches."""
+        tok_params = TokenizeParams(
+            max_total_tokens=100, max_output_tokens=40, **base_kwargs
+        )
+        with caplog_vllm.at_level("WARNING", logger="vllm.renderers.params"):
+            chained = tok_params.with_kwargs(**override_kwarg)
+
+        assert getattr(chained, preserved_attr) == expected_val
+        assert len(caplog_vllm.records) == 1
+        assert "not supported" in caplog_vllm.records[0].message
+
 
 class TestRenderEmbedPrompt:
     def _create_test_embed_bytes(self, tensor: torch.Tensor) -> bytes:
