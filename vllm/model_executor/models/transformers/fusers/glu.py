@@ -5,6 +5,7 @@
 import ast
 import copy
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -41,13 +42,24 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-CLS2ACT: dict[type, list[str]] = {}
+# By class name, as remote code may vendor a copy of a Transformers activation class.
+# ACT2CLS only has `nn.SiLU` as "swish".
+CLS2ACT: dict[str, list[str]] = {"SiLU": ["silu"]}
 for _act_name, _act_cls in ACT2CLS.items():
     if isinstance(_act_cls, tuple):
         _act_cls = _act_cls[0]
-    CLS2ACT.setdefault(_act_cls, []).append(_act_name)
+    CLS2ACT.setdefault(_act_cls.__name__, []).append(_act_name)
 
 ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys())
+
+
+def get_act_names(act: nn.Module | Callable) -> list[str]:
+    """Transformers names of `act`, a module or a function such as `F.silu`."""
+    # nn.GELU is not in ACT2CLS, but could be in model code
+    if isinstance(act, nn.GELU):
+        return ["gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"]
+    names = CLS2ACT.get(type(act).__name__)
+    return names or [getattr(act, "__name__", type(act).__name__)]
 
 
 class ActAndMulQuant(nn.Module):
@@ -123,13 +135,7 @@ class GLUFuser(MergedColumnParallelFuser):
     @staticmethod
     def _get_act_and_mul_name(act: nn.Module) -> str | None:
         """Get the name of `act` if it has an `...AndMul` equivalent."""
-        for name in CLS2ACT.get(type(act), []):
-            if name in ACT_AND_MUL_NAMES:
-                return name
-        # nn.GELU is not in ACT2CLS, but could be in model code
-        if type(act) is nn.GELU:
-            return "gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"
-        return None
+        return next((n for n in get_act_names(act) if n in ACT_AND_MUL_NAMES), None)
 
     @classmethod
     def _get_act_and_mul(cls, act: nn.Module) -> nn.Module:
