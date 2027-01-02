@@ -62,6 +62,7 @@ CacheDType = Literal[
     "octave_k3v3_compact",
     "ultraquant_4bit",
     "int4_per_token_head",
+    "k8v4_per_token_head",
     "int8_per_token_head",
     "fp8_per_token_head",
     "nvfp4",
@@ -280,6 +281,10 @@ class CacheConfig:
     "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
     On dense MLA models, "nvfp4" stores the latent as NVFP4 and the RoPE dims as
     fp8 (FLASHINFER_MLA on SM100/SM103).
+    "k8v4_per_token_head" stores the keys as int8 and the values as int4, with
+    dynamic per-(token, head) scales (Triton attention backend). It sits
+    between "int4_per_token_head" and "int8_per_token_head" in memory and
+    accuracy.
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
