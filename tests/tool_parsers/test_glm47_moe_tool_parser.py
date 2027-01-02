@@ -131,19 +131,24 @@ class TestGlm47ExtractToolCalls:
         assert not r.tools_called
         assert r.content == out
 
-    def test_zero_arg_inline(self, glm47_tool_parser, mock_request):
+    def test_empty_call_pattern_is_literal(self, glm47_tool_parser, mock_request):
+        # <tool_call>name</tool_call> with no args is byte-identical to a prose quotation
+        # of the markup; tool_start_lookahead resolves the ambiguity toward
+        # prose, so the empty pattern stays literal (see
+        # TestToolStartLookaheadInPlainProse in tests/parser/engine/).
         out = "<tool_call>get_current_date</tool_call>"
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
-        assert r.tools_called
-        assert r.tool_calls[0].function.name == "get_current_date"
-        assert json.loads(r.tool_calls[0].function.arguments) == {}
-        assert r.content is None
+        assert not r.tools_called
+        assert r.content == out
 
-    def test_zero_arg_newline(self, glm47_tool_parser, mock_request):
+    def test_empty_call_pattern_newline_is_literal(
+        self, glm47_tool_parser, mock_request
+    ):
+        # A newline before the close is still the close-only pattern.
         out = "<tool_call>get_current_date\n</tool_call>"
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
-        assert r.tools_called
-        assert r.tool_calls[0].function.name == "get_current_date"
+        assert not r.tools_called
+        assert r.content == out
 
     def test_args_same_line(self, glm47_tool_parser, mock_request):
         out = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Beijing</arg_value></tool_call>"
@@ -164,10 +169,12 @@ class TestGlm47ExtractToolCalls:
         assert json.loads(r.tool_calls[0].function.arguments) == {"city": "  Beijing  "}
 
     def test_content_before(self, glm47_tool_parser, mock_request):
+        # Prose before an empty-call pattern is preserved along with the
+        # literal markup.
         out = "Checking.<tool_call>get_current_date</tool_call>"
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
-        assert r.tools_called
-        assert r.content == "Checking."
+        assert not r.tools_called
+        assert r.content == out
 
     def test_multiple(self, glm47_tool_parser, mock_request):
         out = (
@@ -177,14 +184,19 @@ class TestGlm47ExtractToolCalls:
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
         assert len(r.tool_calls) == 2
 
-    def test_empty_content_none(self, glm47_tool_parser, mock_request):
-        out = "<tool_call>get_current_date</tool_call>"
+    def test_call_only_response_content_none(self, glm47_tool_parser, mock_request):
+        # A real call with args and no surrounding prose yields no content.
+        out = "<tool_call>get_weather<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value></tool_call>"
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
+        assert r.tools_called
         assert r.content is None
 
-    def test_whitespace_content_none(self, glm47_tool_parser, mock_request):
-        out = "  \n  <tool_call>get_current_date</tool_call>"
+    def test_whitespace_before_call_content_none(self, glm47_tool_parser, mock_request):
+        # Leading whitespace around a real call is stripped; content stays
+        # None.
+        out = "  \n  <tool_call>get_weather<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value></tool_call>"
         r = glm47_tool_parser.extract_tool_calls(out, request=mock_request)
+        assert r.tools_called
         assert r.content is None
 
 
@@ -198,7 +210,11 @@ def _reset(parser):
 
 
 class TestGlm47Streaming:
-    def test_no_args(self, glm47_tool_parser, mock_request):
+    def test_no_args_empty_pattern_streams_as_text(
+        self, glm47_tool_parser, mock_request
+    ):
+        # Streaming the close-only empty pattern emits text deltas, never
+        # a tool call.
         _reset(glm47_tool_parser)
         chunks = ["<tool_call>", "get_current_date", "</tool_call>"]
         current_text = ""
@@ -219,18 +235,9 @@ class TestGlm47Streaming:
         tool_calls = [
             tool_call for delta in deltas for tool_call in (delta.tool_calls or [])
         ]
-        names = [
-            tool_call.function.name
-            for tool_call in tool_calls
-            if tool_call.function and tool_call.function.name
-        ]
-        arguments = [
-            tool_call.function.arguments
-            for tool_call in tool_calls
-            if tool_call.function and tool_call.function.arguments
-        ]
-        assert names == ["get_current_date"]
-        assert "".join(arguments) == "{}"
+        assert tool_calls == []
+        content = "".join((delta.content or "") for delta in deltas)
+        assert content == "".join(chunks)
 
     def test_with_args(self, glm47_tool_parser, mock_request):
         _reset(glm47_tool_parser)
