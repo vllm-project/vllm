@@ -35,6 +35,9 @@ from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import 
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    nvfp4_swizzled_scale_to_cutedsl_mma_view,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
 )
@@ -583,11 +586,11 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             token_selected_experts=topk_ids.to(torch.int32).contiguous(),
             token_final_scales=topk_weights.float().contiguous(),
             w1_weight=w1,
-            w1_weight_sf=self.w1_scale,
+            w1_weight_sf=nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w1_scale),
             w1_alpha=self.g1_alphas,
             fc2_input_scale=self.a2_gscale,
             w2_weight=w2,
-            w2_weight_sf=self.w2_scale,
+            w2_weight_sf=nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w2_scale),
             w2_alpha=self.g2_alphas,
             num_experts=self.global_num_experts,
             top_k=self.topk,

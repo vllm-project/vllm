@@ -9,6 +9,7 @@ import torch
 
 from vllm.config.model import ModelConfig
 from vllm.distributed.localization import LocalizedResources
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -27,6 +28,7 @@ from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
     Mxfp4OnlineMoEMethod,
 )
+from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     _LOCALIZED_SHARD_PARAMS,
     _shard_nvfp4_moe_weights_per_die,
@@ -38,6 +40,7 @@ from vllm.model_executor.model_loader.reload.direct import (
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.offloader.uva import UVAOffloader
 from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoEConfig,
     NemotronShortcutRoutedExperts,
@@ -340,6 +343,20 @@ NEMOTRON_SHORTCUT = dict(
     routed_experts_cls=NemotronShortcutRoutedExperts,
     routed_experts_args=dict(activation_clamp_value=16.0),
 )
+FP4_GROUP = dict(dtype="fp4", qscheme="per_group", group_size=16)
+FP8_TENSOR = dict(dtype="fp8_e4m3", qscheme="per_tensor", is_dynamic=False)
+QUARK_NVFP4 = QuarkConfig.from_config(
+    dict(
+        export=dict(kv_cache_group=[], pack_method="reorder"),
+        exclude=[],
+        global_quant_config=dict(
+            weight=[FP4_GROUP | dict(is_dynamic=False), FP8_TENSOR],
+            input_tensors=[FP4_GROUP | dict(is_dynamic=True), FP8_TENSOR],
+        ),
+        layer_quant_config={},
+        layer_type_quant_config={},
+    )
+)
 RELOAD_CASES = [
     pytest.param(
         lambda: _moe(Mxfp4Config(), **CLAMPED_RELU2),
@@ -458,6 +475,61 @@ def test_direct_reload_keeps_kernel_tensor_addresses(
     fresh = _kernel_tensors(*_cold_start(build, default_vllm_config, seed=1)[:2])
     # bytes: random FP8/E8M0 payloads include NaN encodings
     assert [n for n in reloaded if not _same_bytes(reloaded[n], fresh[n])] == []
+
+
+@pytest.mark.parametrize(
+    "quant_config,moe_kwargs",
+    [
+        (ModelOptNvFp4Config(**NVFP4, exclude_modules=[]), {}),
+        (ModelOptNvFp4Config(**NVFP4, exclude_modules=[]), NEMOTRON_SHORTCUT),
+        (QUARK_NVFP4, {}),
+    ],
+    ids=["modelopt", "nemotron-shortcut", "quark"],
+)
+def test_cutedsl_nvfp4_moe_runs_on_moved_params(
+    quant_config: QuantizationConfig,
+    moe_kwargs: dict,
+    monkeypatch,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+) -> None:
+    """The weight cache's deposit moves each processed parameter to new storage
+    (`set_`): nothing keeps the old storage, and the layer runs on the new one.
+    The layer also runs with all its parameters offloaded to CPU memory that the GPU
+    may not be able to read."""
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.kernel_config.moe_backend = "flashinfer_cutedsl"
+    layer, _, _ = _cold_start(
+        lambda: _moe(quant_config, **moe_kwargs), default_vllm_config, seed=0
+    )
+    x = torch.randn(8, SIZE, dtype=torch.bfloat16, device="cuda")
+    topk_ids = torch.arange(16, dtype=torch.int32, device="cuda").view(8, 2) % 8
+    topk_weights = torch.full((8, 2), 0.5, device="cuda")
+
+    def run() -> torch.Tensor:
+        with set_forward_context(None, default_vllm_config, num_tokens=8):
+            return layer.forward_modular(x, topk_weights, topk_ids)
+
+    expected = run()
+    assert expected.isfinite().all() and expected.any()
+
+    for name, param in layer.named_parameters():
+        allocated = torch.accelerator.memory_allocated()
+        old = param.data
+        param.set_(old.clone())
+        old.zero_()
+        del old
+        assert torch.accelerator.memory_allocated() <= allocated, name
+    torch.testing.assert_close(run(), expected)
+
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY", "1")
+    model = torch.nn.Module()
+    model.layer, model.forward = layer, run
+    UVAOffloader(2**30).wrap_modules(iter([model]))
+    assert all(p.device.type == "cpu" for p in layer.parameters())
+    torch.testing.assert_close(model(), expected)
 
 
 def test_localized_nvfp4_shards_refilled_in_place():

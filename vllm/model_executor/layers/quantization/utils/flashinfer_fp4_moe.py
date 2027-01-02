@@ -319,7 +319,7 @@ def nvfp4_swizzled_scale_to_cutedsl_mma_view(scale: torch.Tensor) -> torch.Tenso
     )
     assert mma_view.data_ptr() == scale.data_ptr(), (
         "convert_sf_to_mma_layout no longer returns a view of its input; "
-        "the quant config would go stale after weight updates."
+        "views held across weight updates would go stale."
     )
     return mma_view
 

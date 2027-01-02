@@ -25,7 +25,6 @@ from vllm.model_executor.layers.quantization.utils.b12x_moe import (
     prepare_nvfp4_moe_layer_for_b12x,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    nvfp4_swizzled_scale_to_cutedsl_mma_view,
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
     prepare_nvfp4_moe_layer_for_flashinfer_cutedsl,
 )
@@ -592,10 +591,6 @@ def make_nvfp4_moe_quant_config(
             gemm1_beta=swiglu_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-
-    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
-        w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
-        w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
     a1_gscale = 1.0 / a13_scale
     a2_gscale = 1.0 / a2_scale
