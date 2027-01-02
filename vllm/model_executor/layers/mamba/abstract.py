@@ -217,18 +217,17 @@ def get_mamba_prefill_checkpoint_grid(
 ) -> int:
     """Token grid every Mamba layer keeps its prefill checkpoint offsets on.
 
-    Prefix-cache boundaries, made multiples of the layers' checkpoint alignment
-    (the platform already keeps blocks on it). The scheduler checks offsets
-    against one alignment, so every Mamba spec must use this one.
+    Prefix-cache boundaries, made multiples of the layers' checkpoint alignment.
+    The scheduler checks offsets against one alignment, so every Mamba spec
+    must use this one.
     """
     if alignment is None:
         alignment = get_mamba_prefill_checkpoint_alignment(vllm_config)
     assert alignment is not None
     cache_config = vllm_config.cache_config
-    if cache_config.prefix_match_unit is not None:
-        return lcm(cache_config.prefix_match_unit, alignment)
-    assert cache_config.mamba_block_size is not None
-    return cache_config.mamba_block_size
+    unit = cache_config.prefix_match_unit or cache_config.mamba_block_size
+    assert unit is not None
+    return lcm(unit, alignment)
 
 
 def get_kv_cache_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
