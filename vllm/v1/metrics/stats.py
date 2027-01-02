@@ -329,7 +329,8 @@ class PrefillStats:
         num_computed_tokens: Tokens to be prefilled locally (actual compute work).
         num_cached_tokens: Tokens to be prefilled without actual compute work.
         num_local_cached_tokens: Tokens to be prefilled from local prefix cache.
-        num_external_cached_tokens: Tokens to be prefilled from external KV transfer.
+        external_tokens_by_source: Tokens to be prefilled from external KV transfer,
+            by the cache tier that supplied them.
         num_cache_creation_tokens: Tokens computed and written to the prefix cache.
     """
 
@@ -337,8 +338,19 @@ class PrefillStats:
     num_computed_tokens: int = 0
     num_cached_tokens: int = 0
     num_local_cached_tokens: int = 0
-    num_external_cached_tokens: int = 0
+    external_tokens_by_source: dict[CacheHitSource, int] = field(default_factory=dict)
     num_cache_creation_tokens: int = 0
+
+    @property
+    def num_external_cached_tokens(self) -> int:
+        return sum(self.external_tokens_by_source.values())
+
+    @property
+    def cached_tokens_by_source(self) -> dict[str, int]:
+        """`num_cached_tokens` by cache tier. Only non-zero counts are included."""
+        sources = {CacheHitSource.DEVICE: self.num_local_cached_tokens}
+        sources |= self.external_tokens_by_source
+        return {source.value: count for source, count in sources.items() if count}
 
     def set(
         self,
@@ -353,7 +365,16 @@ class PrefillStats:
         self.num_computed_tokens = num_prompt_tokens - num_cached_tokens
         self.num_cached_tokens = num_cached_tokens
         self.num_local_cached_tokens = num_local_cached_tokens
-        self.num_external_cached_tokens = num_external_cached_tokens
+        self.external_tokens_by_source = (
+            {CacheHitSource.EXTERNAL_UNSPECIFIED: num_external_cached_tokens}
+            if num_external_cached_tokens
+            else {}
+        )
+
+    def set_external_sources(self, sources: dict[CacheHitSource, int]) -> None:
+        """Name the tiers of the external tokens, unless the counts disagree."""
+        if sum(sources.values()) == self.num_external_cached_tokens:
+            self.external_tokens_by_source = sources
 
     def finalize(self, num_cached_tokens: int) -> None:
         assert num_cached_tokens >= 0

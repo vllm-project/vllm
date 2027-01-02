@@ -234,6 +234,7 @@ class RequestState:
         self.queue = queue
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
+        self.cached_tokens_by_source: dict[str, int] | None = None
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
         # Accumulate verification steps until this sequence finishes.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
@@ -315,6 +316,7 @@ class RequestState:
             self.num_cached_tokens = self.remote_prefill_cached_tokens
         elif stats is not None:
             self.num_cached_tokens = stats.num_cached_tokens
+            self.cached_tokens_by_source = stats.cached_tokens_by_source
 
         if stats is None:
             return
@@ -322,7 +324,9 @@ class RequestState:
         self.num_cache_creation_tokens = stats.num_cache_creation_tokens
         if self.parent_req is not None:
             self.parent_req.observe_prefill(
-                self.num_cached_tokens, self.num_cache_creation_tokens
+                self.num_cached_tokens,
+                self.num_cache_creation_tokens,
+                self.cached_tokens_by_source,
             )
 
     @classmethod
@@ -462,6 +466,7 @@ class RequestState:
         external_req_id = self.external_req_id
         num_cached_tokens = self.num_cached_tokens
         num_cache_creation_tokens = self.num_cache_creation_tokens
+        cached_tokens_by_source = self.cached_tokens_by_source
 
         output = self._new_completion_output(new_token_ids, finish_reason, stop_reason)
 
@@ -475,6 +480,7 @@ class RequestState:
             if self.parent_req.num_cached_tokens is not None:
                 num_cached_tokens = self.parent_req.num_cached_tokens
                 num_cache_creation_tokens = self.parent_req.num_cache_creation_tokens
+                cached_tokens_by_source = self.parent_req.cached_tokens_by_source
 
         return self._new_request_output(
             external_req_id,
@@ -484,6 +490,7 @@ class RequestState:
             ec_transfer_params,
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
+            cached_tokens_by_source=cached_tokens_by_source,
         )
 
     def flush_held_tokens(self) -> RequestOutput | PoolingRequestOutput | None:
@@ -508,6 +515,7 @@ class RequestState:
         *,
         num_cached_tokens: int,
         num_cache_creation_tokens: int,
+        cached_tokens_by_source: dict[str, int] | None = None,
     ) -> RequestOutput | PoolingRequestOutput:
         # If prompt embeds were used, put placeholder prompt token ids
         prompt_token_ids = self.prompt_token_ids
@@ -550,6 +558,7 @@ class RequestState:
             ec_transfer_params=ec_transfer_params,
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
+            cached_tokens_by_source=cached_tokens_by_source,
             metrics=copy.copy(self.stats),
         )
 

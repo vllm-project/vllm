@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from starlette.requests import Request
 
+from tests.config_utils import create_test_vllm_config
 from tests.entrypoints.unit_tests.openai.utils import (
     accumulate_streaming_response,
     verify_chat_response,
@@ -59,6 +60,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.metrics.stats import RequestStateStats
 
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -182,6 +184,7 @@ def _build_serving_chat(
     tool_parser: str | None = None,
     enable_auto_tools: bool = False,
     enable_prompt_token_ids: bool = False,
+    enable_prompt_tokens_details: bool = False,
 ) -> OpenAIServingChat:
     models = OpenAIServingModels(
         engine_client=engine,
@@ -202,6 +205,7 @@ def _build_serving_chat(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
+        enable_prompt_tokens_details=enable_prompt_tokens_details,
     )
 
     return serving_chat
@@ -1206,6 +1210,7 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
     output = _make_metrics_request_output(None)
     output.num_cached_tokens = 2
     output.num_cache_creation_tokens = 1
+    output.cached_tokens_by_source = {"device": 1, "host": 1}
     request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "Test prompt"}],
@@ -1232,6 +1237,38 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
     )
     assert (first["cached_tokens"], first["created_cache_tokens"]) == (2, 1)
     assert (last["cached_tokens"], last["created_cache_tokens"]) == (2, 1)
+    assert first["cached_tokens_details"] == {"device": 1, "host": 1}
+    assert last["cached_tokens_details"] == {"device": 1, "host": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sources", [{"device": 1, "host": 1}, {}, None])
+async def test_chat_reports_cached_tokens_details(sources):
+    """Reported next to `cached_tokens`, and absent without a split."""
+    output = _make_metrics_request_output(None)
+    output.num_cached_tokens = sum((sources or {}).values())
+    output.cached_tokens_by_source = sources
+    config = create_test_vllm_config()
+    renderer = HfRenderer(config, get_tokenizer(MODEL_NAME))
+    engine = MagicMock(
+        spec=AsyncLLM,
+        errored=False,
+        model_config=config.model_config,
+        renderer=renderer,
+        input_processor=InputProcessor(config, renderer),
+    )
+    engine.generate.side_effect = lambda *_, **__: _single_request_output(output)
+    serving = _build_serving_chat(engine, enable_prompt_tokens_details=True)
+
+    response = await serving.create_chat_completion(
+        ChatCompletionRequest(
+            model=MODEL_NAME, messages=[{"role": "user", "content": "Test prompt"}]
+        )
+    )
+
+    details = response.model_dump()["usage"]["prompt_tokens_details"]
+    assert details.get("cached_tokens_details", {}) == (sources or {})
+    assert ("cached_tokens_details" in details) == bool(sources)
 
 
 def test_completion_tokens_details():

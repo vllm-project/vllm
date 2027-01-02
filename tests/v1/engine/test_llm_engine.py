@@ -280,6 +280,7 @@ def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:
     assert cold.num_cached_tokens == 0
     assert cold.num_cache_creation_tokens == warm_n1.num_cached_tokens
     assert warm.num_cached_tokens == warm_n1.num_cached_tokens
+    assert warm.cached_tokens_by_source == {"device": warm.num_cached_tokens}
 
 
 def test_engine_metrics(vllm_runner, example_prompts):
