@@ -340,6 +340,10 @@ def _stream_required_tool_calls(
                 assert tc.function.name is None
                 assert tc.function.arguments
                 calls[tc.index]["arguments"] += tc.function.arguments
+        if tool_call_idx is not None:
+            # Mirror Parser.parse_delta: every newly announced call advances
+            # the ID counter passed into the next delta.
+            tool_call_idx += sum(tc.id is not None for tc in delta_message.tool_calls)
     assert list(calls) == list(range(len(calls)))
     return [calls[i] for i in range(len(calls))]
 
@@ -424,6 +428,66 @@ def test_streaming_multiple_calls_completed_in_one_delta():
     _assert_streams_to(TWO_CALLS, [text])
 
 
+def test_streaming_resumes_at_first_unfinished_call():
+    text = json.dumps(TWO_CALLS)
+    first_end = text.index("}, {") + 1
+    second_args = text.index('"parameters": {', first_end) + len('"parameters": {')
+    scanner = RequiredToolCallScanner()
+
+    def extract(delta: str):
+        return extract_required_tool_call_streaming(
+            delta_text=delta,
+            scanner=scanner,
+            tool_call_idx=None,
+            tool_call_id_type="kimi_k2",
+        )
+
+    first, _ = extract(text[:first_end])
+    assert first is not None and first.tool_calls is not None
+    assert [call.index for call in first.tool_calls] == [0]
+    assert scanner.next_span_index == 1
+
+    second_start, _ = extract(text[first_end:second_args])
+    assert second_start is not None and second_start.tool_calls is not None
+    assert [call.index for call in second_start.tool_calls] == [1]
+    assert second_start.tool_calls[0].function is not None
+    assert second_start.tool_calls[0].function.name == "get_forecast"
+    assert scanner.next_span_index == 1
+
+    second_end, returned = extract(text[second_args:])
+    assert returned is True
+    assert second_end is not None and second_end.tool_calls is not None
+    assert [call.index for call in second_end.tool_calls] == [1]
+    assert scanner.next_span_index == 2
+    arguments = "".join(
+        (call.function.arguments or "") if call.function is not None else ""
+        for call in [*second_start.tool_calls, *second_end.tool_calls]
+    )
+    assert json.loads(arguments) == TWO_CALLS[1]["parameters"]
+
+
+def test_streaming_completed_calls_stay_finished_after_trailing_delta():
+    scanner = RequiredToolCallScanner()
+    message, returned = extract_required_tool_call_streaming(
+        delta_text=json.dumps(TWO_CALLS),
+        scanner=scanner,
+        tool_call_idx=None,
+        tool_call_id_type="kimi_k2",
+    )
+    assert returned is True
+    assert message is not None and message.tool_calls is not None
+    assert [call.index for call in message.tool_calls] == [0, 1]
+
+    message, returned = extract_required_tool_call_streaming(
+        delta_text=" trailing",
+        scanner=scanner,
+        tool_call_idx=None,
+        tool_call_id_type="kimi_k2",
+    )
+    assert returned is True
+    assert message is None
+
+
 def test_streaming_delta_crossing_call_boundary():
     """A delta that closes one call and opens the next must attribute the
     closing argument text to the first call and still announce the next."""
@@ -455,6 +519,32 @@ def test_streaming_tool_call_idx_increments_per_started_call():
         "functions.get_current_weather:5",
         "functions.get_forecast:6",
     ]
+
+
+@pytest.mark.parametrize("delta_len", [3, 37])
+def test_streaming_many_parallel_calls_preserve_indices_and_ids(delta_len):
+    """Finished calls must not be revisited or renumbered as later calls
+    stream in small deltas."""
+    output = [
+        {
+            "name": "write_note",
+            "parameters": {"index": i, "content": "x" * (i % 23)},
+        }
+        for i in range(64)
+    ]
+    text = json.dumps(output)
+    calls = _stream_required_tool_calls(
+        text,
+        _fixed_len_deltas(text, delta_len),
+        tool_call_id_type="kimi_k2",
+        tool_call_idx=11,
+    )
+    assert [c["id"] for c in calls] == [
+        f"functions.write_note:{11 + i}" for i in range(len(output))
+    ]
+    assert [
+        {"name": c["name"], "parameters": json.loads(c["arguments"])} for c in calls
+    ] == output
 
 
 FUNCTION_TOOL = FunctionTool(

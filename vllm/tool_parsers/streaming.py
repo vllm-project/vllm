@@ -126,6 +126,7 @@ class RequiredToolCallScanner:
     key: str | None = None
     value_start: int = 0
     done: bool = False
+    next_span_index: int = 0
 
     def scan(self, delta_text: str) -> list[_RequiredToolCallSpan]:
         """Append and scan new text, retaining lexical state across deltas."""
@@ -266,10 +267,15 @@ def extract_required_tool_call_streaming(
 
     tool_calls: list[DeltaToolCall] = []
     started = 0
-    for index, span in enumerate(spans):
+    # Finished calls never emit again, so resume at the first unfinished span.
+    first_index = scanner.next_span_index
+    function_name_returned = first_index > 0
+    for index in range(first_index, len(spans)):
+        span = spans[index]
         if not span.ready:
             # Elements are generated in order: nothing later can be ready.
             break
+        function_name_returned = True
         assert span.args_start is not None
         end = span.args_end if span.args_end is not None else len(current_text)
         if span.ready_at(sent_len):
@@ -287,25 +293,27 @@ def extract_required_tool_call_streaming(
                         ),
                     )
                 )
-            continue
-
-        idx = None if tool_call_idx is None else tool_call_idx + started
-        started += 1
-        tool_calls.append(
-            DeltaToolCall(
-                id=make_tool_call_id(
-                    id_type=tool_call_id_type, func_name=span.name, idx=idx
-                ),
-                type="function",
-                index=index,
-                function=DeltaFunctionCall(
-                    name=span.name,
-                    arguments=current_text[span.args_start : end],
+        else:
+            idx = None if tool_call_idx is None else tool_call_idx + started
+            started += 1
+            tool_calls.append(
+                DeltaToolCall(
+                    id=make_tool_call_id(
+                        id_type=tool_call_id_type, func_name=span.name, idx=idx
+                    ),
+                    type="function",
+                    index=index,
+                    function=DeltaFunctionCall(
+                        name=span.name,
+                        arguments=current_text[span.args_start : end],
+                    ),
                 ),
             )
-        )
+        if span.args_end is not None:
+            scanner.next_span_index = index + 1
 
-    function_name_returned = any(span.ready for span in spans)
+    if not function_name_returned:
+        function_name_returned = any(span.ready for span in spans)
     if not tool_calls:
         return None, function_name_returned
     return DeltaMessage(tool_calls=tool_calls), function_name_returned
