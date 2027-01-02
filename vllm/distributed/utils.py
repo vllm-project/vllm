@@ -304,6 +304,9 @@ def create_tcp_store(
     **kwargs: Any,
 ) -> TCPStore:
     """Create a TCPStore, optionally taking ownership of `listen_socket`."""
+    # Direct construction bypasses torch.distributed's rendezvous URL parser.
+    if "USE_LIBUV" in os.environ:
+        kwargs.setdefault("use_libuv", os.environ["USE_LIBUV"] == "1")
     if listen_socket is None:
         return TCPStore(host_name=host, port=port, **kwargs)
 
@@ -650,7 +653,7 @@ def get_cached_tcp_store_client(host: str, port: int) -> TCPStore:
     Cached so that every call with the same `(host, port)` reuses the
     same connection.  A new `(host, port)` evicts the old entry.
     """
-    return TCPStore(host, port, is_master=False, wait_for_workers=False)
+    return create_tcp_store(host, port, is_master=False, wait_for_workers=False)
 
 
 def allocate_group_ports(

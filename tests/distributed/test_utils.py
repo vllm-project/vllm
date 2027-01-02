@@ -9,12 +9,31 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.utils import (
+    StatelessProcessGroup,
+    create_tcp_store,
+    get_cached_tcp_store_client,
+)
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 
 from ..utils import multi_gpu_test
+
+
+@pytest.mark.cpu_test
+def test_tcp_store_honors_use_libuv(monkeypatch):
+    monkeypatch.setenv("USE_LIBUV", "0")
+    host = "127.0.0.1"
+    store = create_tcp_store(host, 0, world_size=1, is_master=True)
+    assert not store.libuvBackend
+    try:
+        assert not get_cached_tcp_store_client(host, store.port).libuvBackend
+    finally:
+        get_cached_tcp_store_client.cache_clear()
+
+    explicit = create_tcp_store(host, 0, world_size=1, is_master=True, use_libuv=True)
+    assert explicit.libuvBackend
 
 
 def test_stateless_many_to_one_messages_keep_each_senders_rounds():
