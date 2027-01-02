@@ -11,8 +11,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Literal, TypeAlias
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import BatchFeature, Lfm2Model
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -144,25 +146,71 @@ class Lfm3AudioDownsampler(nn.Module):
         return self.lin_out(hidden_states.flatten(1, 2)).transpose(1, 2)
 
 
+_SLIDING_WINDOW_BLOCK_SIZE = 512
+_SLIDING_WINDOW_ATTN_IMPL = "lfm3_audio_sliding_window"
+
+
+def _sliding_window_attention_forward(
+    _module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: list[tuple[int, int, int, torch.Tensor]],
+    dropout: float = 0.0,
+    scaling: float | None = None,
+    **kwargs: object,
+) -> tuple[torch.Tensor, None]:
+    """Causal sliding-window attention without a dense T x T mask."""
+    if query.shape[1] != key.shape[1]:
+        repeats = query.shape[1] // key.shape[1]
+        key = key.repeat_interleave(repeats, dim=1)
+        value = value.repeat_interleave(repeats, dim=1)
+
+    attn_output = torch.empty_like(query)
+    for start, end, key_start, block_mask in attention_mask:
+        attn_output[:, :, start:end, :] = F.scaled_dot_product_attention(
+            query[:, :, start:end, :],
+            key[:, :, key_start:end, :],
+            value[:, :, key_start:end, :],
+            attn_mask=block_mask,
+            dropout_p=dropout,
+            scale=scaling,
+        )
+    return attn_output.transpose(1, 2).contiguous(), None
+
+
+ALL_ATTENTION_FUNCTIONS.register(
+    _SLIDING_WINDOW_ATTN_IMPL, _sliding_window_attention_forward
+)
+
+
 class Lfm3AudioEncoder(nn.Module):
     def __init__(self, config: Lfm3AudioEncoderConfig) -> None:
         super().__init__()
         self.sliding_window = config.sliding_window
         self.downsample = Lfm3AudioDownsampler(config)
         lfm_config = copy.deepcopy(config.text_config)
-        lfm_config._attn_implementation = "sdpa"
+        lfm_config._attn_implementation = _SLIDING_WINDOW_ATTN_IMPL
         self.lfm = Lfm2Model(lfm_config)
         # The encoder consumes spectrogram features only
         self.lfm.embed_tokens = None
 
     def forward(self, input_features: torch.Tensor) -> torch.Tensor:
         hidden_states = self.downsample(input_features)
-        positions = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-        distance = positions[:, None] - positions[None, :]
-        mask = (distance >= 0) & (distance < self.sliding_window)
+        num_tokens = hidden_states.shape[1]
+        window_blocks = []
+        for start in range(0, num_tokens, _SLIDING_WINDOW_BLOCK_SIZE):
+            end = min(start + _SLIDING_WINDOW_BLOCK_SIZE, num_tokens)
+            key_start = max(0, start - (self.sliding_window - 1))
+            query_pos = torch.arange(start, end, device=hidden_states.device)[:, None]
+            key_pos = torch.arange(key_start, end, device=hidden_states.device)[None, :]
+            mask = (query_pos >= key_pos) & (
+                (query_pos - key_pos) < self.sliding_window
+            )
+            window_blocks.append((start, end, key_start, mask))
         return self.lfm(
             inputs_embeds=hidden_states,
-            attention_mask={"full_attention": mask[None, None], "conv": None},
+            attention_mask={"full_attention": window_blocks, "conv": None},
             use_cache=False,
         ).last_hidden_state
 
