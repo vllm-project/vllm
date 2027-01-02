@@ -15,7 +15,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 DEVICE = current_platform.device_type
 
@@ -379,6 +379,42 @@ def test_causal_conv1d_varlen(
     )
     unpadded_out = out[:, : out_ref_tensor.shape[-1]]
     assert torch.allclose(unpadded_out, out_ref_tensor, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("pad_slot_id", [PAD_SLOT_ID, 1])
+def test_causal_conv1d_varlen_pad_slot_id_skips_sequence(pad_slot_id):
+    """Padding is a cache slot, even when it equals a valid sequence index."""
+    device = DEVICE
+    dim, width = 4, 4
+    # The first row catches writes to slot -1 just before the state view.
+    backing = torch.full((4, dim, width - 1), 1000.0, device=device)
+    conv_states = backing[1:]
+
+    x = torch.arange(1.0, 11.0, device=device).repeat(dim, 1).T.contiguous().T
+    out = causal_conv1d_fn(
+        x,
+        torch.ones(dim, width, device=device),
+        None,
+        conv_states=conv_states,
+        query_start_loc=torch.tensor([0, 5, 10], dtype=torch.int32, device=device),
+        # Sequence 1 must run even when slot 1 denotes padding.
+        cache_indices=torch.tensor([pad_slot_id, 2], dtype=torch.int32, device=device),
+        has_initial_state=torch.tensor([True, False], device=device),
+        activation=None,
+        pad_slot_id=pad_slot_id,
+    )
+
+    # Only slot 2 (the last row) may change.
+    assert torch.all(backing[:-1] == 1000)
+    torch.testing.assert_close(
+        conv_states[2],
+        torch.tensor([8.0, 9.0, 10.0], device=device).expand(dim, width - 1),
+    )
+    # Only the active sequence has defined output.
+    torch.testing.assert_close(
+        out[:, 5:],
+        torch.tensor([6.0, 13.0, 21.0, 30.0, 34.0], device=device).expand(dim, 5),
+    )
 
 
 @pytest.mark.parametrize("itype", [torch.bfloat16])
