@@ -1101,3 +1101,179 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+def test_zero_aligned_split_does_not_block_shorter_waiting_requests(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """A waiting request whose aligned split is 0 must not stall the queue.
+
+    Regression test for https://github.com/vllm-project/vllm/issues/72549.
+    Scaled-down version of the reported deployment (block 1088, budget 2048):
+    the step budget is not a multiple of the Mamba block size, so after a
+    running prefill takes one aligned chunk the leftover is smaller than a
+    block. A waiting request that needs a non-final chunk then gets an aligned
+    split of 0. A shorter request queued behind it fits the leftover as a
+    final chunk (exempt from alignment) and should still be scheduled.
+    """
+    block_size = 64
+    hash_block_size = 16
+    budget = 120  # not a multiple of block_size; block_size <= budget
+    num_blocks = 256
+
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=budget,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=_opt_model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=block_size,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+        prefix_match_unit=hash_block_size,
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=_opt_model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=hash_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=block_size,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=16,
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        hash_block_size=hash_block_size,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(hash_block_size, sha256, 0)
+
+    def _new_req(req_id: str, base: int, prompt_len: int) -> Request:
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=[base + j for j in range(prompt_len)],
+            sampling_params=SamplingParams(ignore_eos=True, max_tokens=1),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    # Step 1: the long prefill is admitted alone and takes one aligned chunk.
+    long_prefill = _new_req("long_prefill", 100_000, 300)
+    scheduler.add_request(long_prefill)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"long_prefill": block_size}
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+
+    # Step 2: the running prefill takes 64 of 120, leaving 56 (< one block).
+    # `blocked` needs a non-final chunk -> aligned split is 0.
+    # `short` (20 tokens) fits the leftover as a final chunk.
+    blocked = _new_req("blocked", 200_000, 200)
+    short = _new_req("short", 300_000, 20)
+    scheduler.add_request(blocked)
+    scheduler.add_request(short)
+    out = scheduler.schedule()
+
+    assert out.num_scheduled_tokens.get("long_prefill") == block_size
+    assert "blocked" not in out.num_scheduled_tokens
+    # Fails on main: the waiting loop breaks at `blocked` instead of skipping it.
+    assert out.num_scheduled_tokens.get("short", 0) > 0
+
+
+def _zero_split_scheduler(budget: int) -> Scheduler:
+    return create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=budget,
+        max_model_len=2048,
+        block_size=64,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+
+
+def _add_request(
+    scheduler: Scheduler, req_id: str, num_tokens: int, max_tokens: int = 1
+) -> None:
+    (request,) = create_requests(
+        1,
+        num_tokens=num_tokens,
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        block_size=64,
+        req_ids=[req_id],
+    )
+    scheduler.add_request(request)
+
+
+def _run_step(scheduler: Scheduler, throttle_prefills: bool = False) -> dict[str, int]:
+    out = scheduler.schedule(throttle_prefills=throttle_prefills)
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+    return out.num_scheduled_tokens
+
+
+def test_zero_aligned_split_keeps_the_saturation_guard() -> None:
+    """A request skipped for lack of budget still counts as waiting, so
+    throttled steps keep admitting prefills while the queue is saturated."""
+    scheduler = _zero_split_scheduler(budget=120)
+    _add_request(scheduler, "decode", 10, max_tokens=100)
+    _run_step(scheduler)
+    _add_request(scheduler, "a", 300)
+    _add_request(scheduler, "b", 200)
+    # 55 tokens are left, less than one block, so `b` still waits.
+    assert _run_step(scheduler) == {"decode": 1, "a": 64}
+    assert "a" in _run_step(scheduler, throttle_prefills=True)
+
+
+def test_zero_aligned_split_does_not_starve_the_long_request() -> None:
+    """While only decodes hold the budget, shorter requests must not keep
+    taking the place of a request that needs a whole block."""
+    # One block fits beside at most 8 decodes.
+    scheduler = _zero_split_scheduler(budget=72)
+    for i in range(12):
+        _add_request(scheduler, f"s{i}", 5, max_tokens=40)
+        _run_step(scheduler)
+    _add_request(scheduler, "long", 200)
+    for n in range(12, 1000):
+        if "long" in _run_step(scheduler):
+            return
+        if len(scheduler.requests) < 13:
+            _add_request(scheduler, f"s{n}", 5, max_tokens=40)
+    pytest.fail("`long` was never scheduled")
