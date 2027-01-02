@@ -84,8 +84,11 @@ class Step3ToolParser(ToolParser):
         params: dict[str, Any],
     ) -> dict[str, Any]:
         for tool in self.tools or []:
-            if tool.function.name == func_name:
-                schema = tool.function.parameters or {}
+            # Responses API tools are flat (name/parameters on the tool
+            # itself); Chat Completions tools nest them under .function.
+            function = getattr(tool, "function", None) or tool
+            if function.name == func_name:
+                schema = function.parameters or {}
                 properties = schema.get("properties", {})
                 for key, value in params.items():
                     if not isinstance(value, str):

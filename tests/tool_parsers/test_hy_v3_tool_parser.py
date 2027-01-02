@@ -7,6 +7,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from openai.types.responses import FunctionTool
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -335,3 +336,28 @@ class TestHYV3MalformedProperties:
             "city": "Beijing",
             "date": "2026-03-30",
         }
+
+
+def test_extract_tool_calls_accepts_responses_function_tool(hy_v3_tool_parser):
+    """Responses API tools are flat: name/parameters live on the tool itself."""
+    request = Mock(spec=ChatCompletionRequest)
+    request.tools = [
+        FunctionTool(
+            type="function",
+            name="get_weather",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        )
+    ]
+    request.tool_choice = "auto"
+    out = (
+        "<tool_calls>\n<tool_call>get_weather<tool_sep>\n"
+        "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>\n"
+        "</tool_call>\n</tool_calls>"
+    )
+    r = hy_v3_tool_parser.extract_tool_calls(out, request=request)
+    assert r.tools_called
+    assert r.tool_calls[0].function.name == "get_weather"
+    assert json.loads(r.tool_calls[0].function.arguments) == {"city": "Beijing"}

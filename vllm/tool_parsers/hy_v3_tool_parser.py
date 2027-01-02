@@ -90,10 +90,13 @@ class HYV3ToolParser(ToolParser):
         if tools is None:
             return {}
         for tool in tools:
-            if tool.function.name == function_name:
-                if tool.function.parameters is None:
+            # Responses API tools are flat (name/parameters on the tool
+            # itself); Chat Completions tools nest them under .function.
+            function = getattr(tool, "function", None) or tool
+            if function.name == function_name:
+                if function.parameters is None:
                     return {}
-                properties = tool.function.parameters.get("properties", {})
+                properties = function.parameters.get("properties", {})
                 if not isinstance(properties, dict):
                     return {}
                 return properties.get(arg_key, {})

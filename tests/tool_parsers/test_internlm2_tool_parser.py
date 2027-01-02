@@ -5,6 +5,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from openai.types.responses import FunctionTool
 
 from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
@@ -197,3 +198,24 @@ def test_streaming_arguments_match_final_arguments(
     streamed = reconstructor.tool_calls[0].function.arguments
     streamed += parser.get_remaining_unstreamed_args()
     assert streamed == '{"location": "Beijing", "days": 3}'
+
+
+def test_extract_tool_calls_accepts_responses_function_tool():
+    """Responses API tools are flat: name/parameters live on the tool itself."""
+    tool = FunctionTool(
+        type="function",
+        name="get_weather",
+        parameters={
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+        },
+    )
+    parser = Internlm2ToolParser(MagicMock(), tools=[tool])
+    result = parser.extract_tool_calls(
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Paris"}}<|action_end|>',
+        MagicMock(),
+    )
+    assert result.tools_called
+    assert result.tool_calls[0].function.name == "get_weather"
+    assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Paris"}
