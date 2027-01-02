@@ -1277,6 +1277,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     connector = _Connector()
     scheduler.connector = connector
     scheduler.kv_checksum = None
+    scheduler.hidden_state_handoff = None
     scheduler.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True)
     )

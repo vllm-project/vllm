@@ -39,6 +39,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.hidden_state_record import get_record_tail_tokens
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -57,6 +58,10 @@ logger = init_logger(__name__)
 
 class NixlBaseConnectorScheduler:
     """Base implementation of Scheduler side methods shared by pull and push."""
+
+    # P/D hidden-state handoff: whether loads bring the requests' records
+    # (on a decoder; set from the config in __init__).
+    _loads_hidden_state_records: bool = False
 
     # Emitted in kv_transfer_params so an external router can distinguish a
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
@@ -111,6 +116,16 @@ class NixlBaseConnectorScheduler:
         self._prefill_backoff = get_prefill_backoff(
             kv_cache_config, vllm_config.num_reprefillable_tokens
         )
+        # P/D hidden-state handoff: the prefiller computes the whole prompt of
+        # a request with a record and hands over the last positions' hidden
+        # states in the KV blocks just past the prompt, which the decoder loads
+        # (see vllm.v1.core.hidden_state_record).
+        kv_transfer_config = vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None
+        hidden_state_handoff = kv_transfer_config.hidden_state_handoff
+        self._loads_hidden_state_records = (
+            hidden_state_handoff and not kv_transfer_config.is_kv_producer
+        )
 
         self._kv_cache_manager: KVCacheManager
 
@@ -149,9 +164,16 @@ class NixlBaseConnectorScheduler:
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
         # Blocks of each transfer group's sliding window (0 if none), used to
-        # clip the local attention window.
+        # clip the local attention window. With the P/D hidden-state handoff the
+        # hand-over also covers the record's slots past the prompt.
+        record_tail_tokens = (
+            get_record_tail_tokens(vllm_config, kv_cache_config)
+            if hidden_state_handoff
+            else 0
+        )
         self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
+            sliding_window_transfer_blocks(g, record_tail_tokens)
+            for g in kv_cache_config.transfer_groups
         ]
 
         # Trailing scratch slots that mamba managers co-allocate per request
@@ -534,6 +556,11 @@ class NixlBaseConnectorScheduler:
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                num_record_tokens=(
+                    req.hidden_state_record_tokens
+                    if self._loads_hidden_state_records
+                    else 0
+                ),
             )
 
         if self.use_host_buffer:

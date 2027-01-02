@@ -79,6 +79,7 @@ class TransferLayout:
     splits: list[int] = field(default_factory=list)
     layers: dict[str, TransferRegion] = field(default_factory=dict)
     layer_views: dict[str, dict[str, "torch.Tensor"]] = field(default_factory=dict)
+    hidden_state_handoff: str = ""
 
     @classmethod
     def from_peer(cls, meta: MooncakeXferMetadata) -> "TransferLayout":
@@ -98,6 +99,7 @@ class TransferLayout:
             meta.physical_blocks_per_group,
             layers,
             layer_views,
+            meta.hidden_state_handoff,
         )
 
 
