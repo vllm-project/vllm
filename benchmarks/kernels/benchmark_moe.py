@@ -42,7 +42,12 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
 from vllm.triton_utils import triton
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.deep_gemm import DEFAULT_BLOCK_SIZE
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.workspace import (
+    init_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 logger = init_logger(__name__)
 
@@ -210,9 +215,6 @@ def benchmark_config(
             (num_experts, 2 * shard_intermediate_size), dtype=torch.float32
         )
         w2_scale = torch.randn((hidden_size, num_experts), dtype=torch.float32)
-    if use_deep_gemm:
-        # we use the default block shape for deepgemm
-        block_quant_shape = [128, 128]
     if use_fp8_w8a8:
         if block_quant_shape:
             block_n, block_k = block_quant_shape[0], block_quant_shape[1]
@@ -242,12 +244,24 @@ def benchmark_config(
             w1_scale = torch.randn(num_experts, dtype=torch.float32)
             w2_scale = torch.randn(num_experts, dtype=torch.float32)
 
-        if not per_act_token_quant:
+        if not per_act_token_quant and not use_deep_gemm:
             a1_scale = torch.randn(1, dtype=torch.float32)
             a2_scale = torch.randn(1, dtype=torch.float32)
 
         w1 = w1.to(FP8_DTYPE)
         w2 = w2.to(FP8_DTYPE)
+
+    if use_deep_gemm:
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            prepare_fp8_moe_layer_for_deepgemm,
+        )
+
+        if not is_workspace_manager_initialized():
+            init_workspace_manager(x.device)
+        # Prepare the block scales once, before CUDA graph capture.
+        w1, w2, w1_scale, w2_scale = prepare_fp8_moe_layer_for_deepgemm(
+            w1, w2, w1_scale, w2_scale, tuple(block_quant_shape)
+        )
 
     input_gating = torch.empty(num_tokens, num_experts, dtype=torch.float32)
 
@@ -278,20 +292,18 @@ def benchmark_config(
 
         deep_gemm_experts = None
         if use_deep_gemm:
-            moe_config = (
-                FusedMoEConfig(
-                    num_experts=num_experts,
-                    experts_per_token=topk,
-                    hidden_dim=hidden_size,
-                    intermediate_size=shard_intermediate_size,
-                    num_local_experts=num_experts,
-                    num_logical_experts=num_experts,
-                    activation=MoEActivation.SILU,
-                    moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
-                    in_dtype=init_dtype,
-                    routing_method=RoutingMethodType.TopK,
-                    device="cuda",
-                ),
+            moe_config = FusedMoEConfig(
+                num_experts=num_experts,
+                experts_per_token=topk,
+                hidden_dim=hidden_size,
+                intermediate_size=shard_intermediate_size // 2,
+                num_local_experts=num_experts,
+                num_logical_experts=num_experts,
+                activation=MoEActivation.SILU,
+                moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+                in_dtype=dtype,
+                routing_method=RoutingMethodType.TopK,
+                device=x.device,
             )
             deep_gemm_experts = mk.FusedMoEKernel(
                 prepare_finalize=maybe_make_prepare_finalize(
@@ -321,7 +333,7 @@ def benchmark_config(
                     activation=MoEActivation.SILU,
                     global_num_experts=num_experts,
                     apply_router_weight_on_input=False,
-                    expert_map=False,
+                    expert_map=None,
                 )
             return fused_experts(
                 x,
@@ -333,6 +345,7 @@ def benchmark_config(
             )
 
     # JIT compilation & warmup
+    prepare(0)
     run()
     torch.accelerator.synchronize()
 
@@ -1038,7 +1051,18 @@ def main(args: argparse.Namespace):
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"
-    block_quant_shape = get_weight_block_size_safety(config)
+    use_deep_gemm = bool(args.use_deep_gemm)
+    if use_deep_gemm:
+        if args.tune:
+            raise ValueError(
+                "Tuning with --use-deep-gemm is not supported as it only tunes Triton "
+                "kernels. Please remove the flag."
+            )
+        if not use_fp8_w8a8:
+            raise ValueError("--use-deep-gemm requires --dtype fp8_w8a8")
+        block_quant_shape = DEFAULT_BLOCK_SIZE
+    else:
+        block_quant_shape = get_weight_block_size_safety(config)
     per_act_token_quant = (
         use_fp8_w8a8 and block_quant_shape is None and uses_per_token_act_quant(config)
     )
@@ -1081,8 +1105,6 @@ def main(args: argparse.Namespace):
     else:
         batch_sizes = args.batch_size
 
-    use_deep_gemm = bool(args.use_deep_gemm)
-
     if current_platform.is_rocm() and "HIP_VISIBLE_DEVICES" in os.environ:
         # Importing vLLM copied HIP_VISIBLE_DEVICES into CUDA_VISIBLE_DEVICES.
         # Ray narrows HIP_VISIBLE_DEVICES per worker, so an inherited copy
@@ -1120,11 +1142,6 @@ def main(args: argparse.Namespace):
             for cfg in search_space:
                 cfg["SPLIT_K"] = 1
         print(f"Start tuning over {len(search_space)} configurations...")
-        if use_deep_gemm:
-            raise ValueError(
-                "Tuning with --use-deep-gemm is not supported as it only tunes Triton "
-                "kernels. Please remove the flag."
-            )
         start = time.time()
         configs = _distribute(
             "tune",
