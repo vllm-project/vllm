@@ -3,10 +3,17 @@
 import numpy as np
 import pytest
 import torch
+import transformers
+from packaging.version import Version
+from PIL import Image
 from transformers import Qwen3VLVideoProcessor
 
 from vllm.config import ModelConfig
-from vllm.model_executor.models.transformers.multimodal import MultiModalProcessingInfo
+from vllm.exceptions import VLLMValidationError
+from vllm.model_executor.models.transformers.multimodal import (
+    MultiModalProcessingInfo,
+    MultiModalProcessor,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
@@ -297,3 +304,68 @@ def test_dummy_video_has_the_most_tokens(model_id):
         video_sizes=[[num_frames, 10_000, 10_000]]
     )["num_video_tokens"]
     assert max_tokens >= huge_frame_tokens
+
+
+IMAGE = Image.new("RGB", (896, 896))
+# Qwen2.5-VL counts 256 tokens for `IMAGE` with this `size`, 1024 by default
+SMALL_SIZE = {"size": {"shortest_edge": 3136, "longest_edge": 200704}}
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.25.0.dev0"),
+    reason="The check needs Transformers 5.25 (huggingface/transformers#50706)",
+)
+@pytest.mark.parametrize(
+    "model_id, modality, item, max_model_len, server_kwargs, request_kwargs",
+    [
+        # 1569 tokens per video
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "video", _video(), 2000, {}, {}),
+        # The processor keeps 8 of the 32 frames: 16 tokens, where all would count 64
+        (
+            "Qwen/Qwen3-VL-2B-Instruct",
+            "video",
+            _video(32, fps=8.0, do_sample_frames=True),
+            24,
+            {},
+            {},
+        ),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", "image", IMAGE, 400, SMALL_SIZE, {}),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", "image", IMAGE, 400, {}, SMALL_SIZE),
+    ],
+    ids=["video", "sampled_video", "server_kwargs", "request_kwargs"],
+)
+def test_media_over_max_model_len_rejected(
+    model_id, modality, item, max_model_len, server_kwargs, request_kwargs
+):
+    """One item fits `max_model_len` and two are rejected by their count, except when
+    profiling."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(
+            model=model_id,
+            model_impl="transformers",
+            max_model_len=max_model_len,
+            mm_processor_kwargs=server_kwargs,
+        )
+    )
+
+    def process(num_items):
+        mm_processor(
+            prompt=mm_processor.dummy_inputs.get_dummy_text({modality: num_items}),
+            mm_items=mm_processor.info.parse_mm_data({modality: [item] * num_items}),
+            hf_processor_mm_kwargs=request_kwargs,
+        )
+
+    process(1)
+    with pytest.raises(VLLMValidationError, match="images and videos alone need"):
+        process(2)
+    mm_processor.get_dummy_mm_inputs({modality: 2})
+
+
+def test_processor_that_cannot_count_is_not_rejected(monkeypatch):
+    """MiniCPM-V 4.6's processor has no `_get_num_multimodal_tokens`."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model="Qwen/Qwen2.5-VL-3B-Instruct", model_impl="transformers")
+    )
+    assert isinstance(mm_processor, MultiModalProcessor)
+    monkeypatch.setattr(mm_processor.info, "get_hf_processor", lambda **_: object())
+    mm_processor._validate_num_mm_tokens({"images": [IMAGE]}, {})
