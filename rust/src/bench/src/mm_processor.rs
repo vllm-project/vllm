@@ -466,6 +466,7 @@ fn build_chat_request(sample: &SampleRequest) -> Result<ChatRequest> {
                 image_url,
                 detail: None,
                 uuid,
+                extra_fields: Default::default(),
             });
         }
     }
@@ -706,8 +707,8 @@ mod tests {
         assert_matches!(
             &parts[1..],
             [
-                ChatContentPart::ImageUrl { image_url: u1, detail: None, uuid: Some(id) },
-                ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None },
+                ChatContentPart::ImageUrl { image_url: u1, detail: None, uuid: Some(id), .. },
+                ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None, .. },
             ] if u1.ends_with("AAA") && id == "b0" && u2.ends_with("BBB")
         );
         build_chat_request(&mk(&[
