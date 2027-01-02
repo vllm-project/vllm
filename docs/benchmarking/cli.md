@@ -261,6 +261,16 @@ tokens per output. When chunk sizes vary, such as under speculative decoding,
 this estimate may overestimate or underestimate the peak calculated using exact
 per-output token counts.
 
+#### Comparing Saved Rust Benchmark Results
+
+```bash
+vllm-bench --compare baseline.json candidate.json
+```
+
+For TTFT, TPOT, ITL, and E2EL, the main comparison table includes each
+percentile saved as a number in both result files, including custom percentiles
+selected with `--metric-percentiles`.
+
 #### Saving Server-Side Per-Request Metrics
 
 When the server is started with
