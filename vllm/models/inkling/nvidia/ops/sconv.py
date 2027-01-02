@@ -85,7 +85,7 @@ def _fused_sconv_kernel(
 
     tc_mask = t_mask[:, None] & c_mask[None, :]
 
-    # 1) Insert each token's input into its paged slot (skip PAD rows).
+    # 1) Insert each token's input into its paged slot (skip PAD and null-block rows).
     xv = tl.load(x_ptr + toff[:, None] * stride_x_t + coff[None, :], mask=tc_mask)
     safe_slot = tl.maximum(slot, 0)
     dst = (
@@ -95,7 +95,7 @@ def _fused_sconv_kernel(
         + (safe_slot % N)[:, None] * stride_c_n
         + cd[None, :] * stride_c_d
     )
-    tl.store(dst, xv, mask=tc_mask & valid[:, None])
+    tl.store(dst, xv, mask=tc_mask & (slot >= N)[:, None])
 
     # 2) Convolve the W taps ending at each token's `pos`. Each tap is read from
     # `x` if it falls inside this forward (row >= the request's first row), else

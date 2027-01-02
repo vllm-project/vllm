@@ -37,13 +37,19 @@ from .sconv_swa_attn import InklingConvState, InklingSconvMetadata
 
 class InklingShortConv(nn.Module):
     def __init__(
-        self, dim: int, kernel_size: int, owner: InklingConvState, stream_idx: int
+        self,
+        dim: int,
+        kernel_size: int,
+        owner: InklingConvState,
+        stream_idx: int,
+        use_residual: bool = True,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.kernel_size = kernel_size
         self.owner = owner
         self.stream_idx = stream_idx
+        self.use_residual = use_residual
         self.tp_rank = get_tensor_model_parallel_rank()
 
         # Depthwise conv weight; checkpoint stores (dim, 1, W).
@@ -95,5 +101,5 @@ class InklingShortConv(nn.Module):
             ws,
             block_size,
             activation=None,
-            use_residual=True,
+            use_residual=self.use_residual,
         )

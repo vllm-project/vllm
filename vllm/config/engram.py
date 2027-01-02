@@ -26,17 +26,17 @@ _NGRAM_LAYER_FIELDS = {
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
     "Clef2ForJointSchema": "ple_layer_ids",
     "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
+    "River1ForCausalLM": "engram_layers",
 }
 # Fields of models whose tables an Engram pool can split (`peer_group_size`).
 _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
 
 
 def is_ple_engram_model(model_config: "ModelConfig | None") -> bool:
-    """Whether the model's n-gram layers are Qwen4 PLE layers."""
-    return (
-        model_config is not None
-        and _NGRAM_LAYER_FIELDS.get(model_config.architecture) == "ple_layer_ids"
-    )
+    """Whether the model stores its n-gram layers in Qwen4 PLE tables."""
+    return model_config is not None and _NGRAM_LAYER_FIELDS.get(
+        model_config.architecture
+    ) in ("ple_layer_ids", "engram_layers")
 
 
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:

@@ -163,6 +163,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseGlimmerForConditionalGeneration",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
+        "River1ForCausalLM",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
         *_QWEN4_EXP_ARCHITECTURES,
@@ -1795,8 +1796,9 @@ class VllmConfig:
                 "DeepseekV41ForCausalLM",
                 "HYV4FlashForCausalLM",
                 "HYV4FlashVLForConditionalGeneration",
+                "River1ForCausalLM",
             )
-            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and model_has_engram_layers(model_config)
             and self.parallel_config.use_ubatching
         ):
             raise ValueError(
