@@ -29,6 +29,8 @@ To use the above config file:
 vllm serve --config config.yaml
 ```
 
+The standalone rendering server accepts the same YAML file with `vllm launch render --config config.yaml`.
+
 ### Generate a configuration from vLLM Recipes
 
 [vLLM Recipes](https://recipes.vllm.ai/) can be converted into `config.yaml`

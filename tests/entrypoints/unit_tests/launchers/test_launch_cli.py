@@ -101,6 +101,40 @@ def test_parse_launch_render(launch_parser):
     assert args.launch_component == "render"
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "model", "port"),
+    [
+        ([], [], "config-model", 6379),
+        ([], ["cli-model"], "cli-model", 6379),
+        (["--port", "8100", "cli-model"], [], "cli-model", 8100),
+        (["cli-model", "--port", "8100"], [], "cli-model", 8100),
+        ([], ["--model", "cli-model", "--port", "8101"], "cli-model", 8101),
+    ],
+)
+def test_launch_render_config_precedence(
+    launch_parser, tmp_path, before, after, model, port
+):
+    config = tmp_path / "render.yaml"
+    config.write_text("model: config-model\nport: 6379\nserved-model-name: [alias]\n")
+    args = launch_parser.parse_args(
+        ["launch", "render", *before, "--config", str(config), *after]
+    )
+
+    assert args.launch_component == "render"
+    assert (args.model_tag or args.model) == model
+    assert args.served_model_name == ["alias"]
+    assert args.port == port
+
+
+def test_launch_render_config_without_model(launch_parser, tmp_path):
+    config = tmp_path / "render.yaml"
+    config.write_text("served-model-name: [alias]\n")
+    args = launch_parser.parse_args(["launch", "render", "--config", str(config), "m"])
+
+    assert args.model_tag == "m"
+    assert args.served_model_name == ["alias"]
+
+
 def test_parse_launch_requires_component(launch_parser):
     with pytest.raises(SystemExit):
         launch_parser.parse_args(["launch", "--model", "test-model"])
