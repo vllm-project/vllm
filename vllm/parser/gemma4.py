@@ -107,15 +107,27 @@ def _parse_gemma4_fields(
         if i >= n:
             break
 
-        key_start = i
-        while i < n and args_str[i] != ":":
+        if args_str.startswith(STRING_DELIM, i):
+            i += _DELIM_LEN
+            key_start = i
+            end_pos = args_str.find(STRING_DELIM, i)
+            if end_pos == -1:
+                break
+            key = args_str[key_start:end_pos]
+            i = end_pos + _DELIM_LEN
+            while i < n and args_str[i] in (" ", "\n", "\t"):
+                i += 1
+            if i >= n or args_str[i] != ":":
+                break
             i += 1
-        if i >= n:
-            break
-        key = args_str[key_start:i].strip()
-        if key.startswith(STRING_DELIM) and key.endswith(STRING_DELIM):
-            key = key[_DELIM_LEN:-_DELIM_LEN]
-        i += 1
+        else:
+            key_start = i
+            while i < n and args_str[i] != ":":
+                i += 1
+            if i >= n:
+                break
+            key = args_str[key_start:i].strip()
+            i += 1
 
         if i >= n:
             if not partial:
@@ -227,7 +239,10 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
             i += _DELIM_LEN
             end_pos = arr_str.find(STRING_DELIM, i)
             if end_pos == -1:
-                items.append(arr_str[i:])
+                value = arr_str[i:]
+                if partial:
+                    value = _strip_partial_delim(value)
+                items.append(value)
                 break
             items.append(arr_str[i:end_pos])
             i = end_pos + _DELIM_LEN
