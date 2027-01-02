@@ -1376,3 +1376,62 @@ def test_mm_device_do_normalize(
     torch.testing.assert_close(
         pixel_values_with_normalize.to(device), pixel_values_do_input_norm
     )
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+def test_mm_device_do_resize_honors_do_resize(model_id: str) -> None:
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    prompt = "<|vision_start|><|image_pad|><|vision_end|>"
+    mm_data = {"image": [Image.new("RGB", (28, 28))]}
+
+    image_grid_thw = []
+    for mm_device_do_resize in (False, True):
+        ctx.model_config.multimodal_config.mm_device_do_resize = mm_device_do_resize
+        processed_inputs = processor(
+            prompt,
+            mm_items=processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs={"images_kwargs": {"do_resize": False}},
+        )
+        grid_thw = processed_inputs["mm_kwargs"].get_data()["image_grid_thw"]
+        assert isinstance(grid_thw, torch.Tensor)
+        image_grid_thw.append(grid_thw)
+
+    assert image_grid_thw[0].tolist() == [[1, 2, 2]]
+    assert torch.equal(image_grid_thw[0], image_grid_thw[1])
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+@pytest.mark.parametrize("image_size", [(113, 57), (42, 42)])
+def test_mm_device_do_resize_rejects_unaligned_images(
+    model_id: str, image_size: tuple[int, int]
+) -> None:
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    ctx.model_config.multimodal_config.mm_device_do_resize = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm_data = {"image": [Image.new("RGB", image_size)]}
+
+    with pytest.raises(ValueError, match="Failed to apply"):
+        processor(
+            "<|vision_start|><|image_pad|><|vision_end|>",
+            mm_items=processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs={"images_kwargs": {"do_resize": False}},
+        )
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+def test_mm_device_do_resize_keeps_resample_on_cpu(model_id: str) -> None:
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    ctx.model_config.multimodal_config.mm_device_do_resize = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm_data = {"image": [Image.new("RGB", (405, 321))]}
+
+    processed_inputs = processor(
+        "<|vision_start|><|image_pad|><|vision_end|>",
+        mm_items=processor.info.parse_mm_data(mm_data),
+        hf_processor_mm_kwargs={
+            "images_kwargs": {"resample": Image.Resampling.NEAREST}
+        },
+    )
+
+    assert "pixel_values" in processed_inputs["mm_kwargs"].get_data()
