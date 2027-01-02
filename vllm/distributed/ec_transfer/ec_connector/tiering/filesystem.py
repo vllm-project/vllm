@@ -409,14 +409,19 @@ class ECFileSystemTierManager:
         # EC has no schedule-end callback; flush this non-blocking probe here.
         self._lookup.flush()
         if result and entry is None:
+            self._evict_to_capacity(file_size_bytes)
+            if (
+                self.used_bytes - self._pending_delete_bytes + file_size_bytes
+                > self._capacity_bytes
+            ):
+                return False
             self._entries[cache_key] = ECFileEntry(
                 cache_key,
                 get_ec_entry_path(self._root_dir, self._namespace_digest, cache_key),
                 file_size_bytes,
             )
             self._used_bytes += file_size_bytes
-            self._evict_to_capacity()
-            return cache_key in self._entries
+            return True
         return result
 
     def release_request(self, request_id: str) -> None:
@@ -762,10 +767,16 @@ class ECFileSystemTierManager:
 
     def _evict_to_capacity(self, required_bytes: int = 0) -> bool:
         target_bytes = self._capacity_bytes - required_bytes
+        pinned_bytes = sum(
+            entry.file_size_bytes
+            for cache_key, count in self._read_pins.items()
+            if count > 0 and (entry := self._entries.get(cache_key)) is not None
+        )
+        unrecoverable_bytes = (
+            self._reserved_write_bytes + self._temporary_cleanup_bytes + pinned_bytes
+        )
         evict_target_bytes = (
-            self._capacity_bytes
-            if self._reserved_write_bytes + self._temporary_cleanup_bytes > target_bytes
-            else target_bytes
+            self._capacity_bytes if unrecoverable_bytes > target_bytes else target_bytes
         )
         # Pending deletes will free space, but cannot fund a write until confirmed.
         while True:
