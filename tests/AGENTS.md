@@ -63,3 +63,11 @@
   (including `--ignore` / `--deselect`), write it as a `>-` block with
   `pytest -v -s` on the first line and one path per line, so concurrent PRs
   adding tests do not conflict on the same line.
+- **A specialized decode is held to the shared suite.** An AMD
+  `specialized_decode/` or `mono/` package under `vllm/models/` replaces a
+  whole decoder layer, so tolerances it picks for itself prove nothing: its
+  test subclasses `DecodeNumerics` and names the package it covers in the
+  subclass body, so the suite derives both the float64 reference and the
+  error bound from the arithmetic the model declares. Pre-existing gaps are
+  listed in `tools/pre_commit/decode_numerics_allowlist.txt` with a reason
+  each; that list is not the way to land a new package.
