@@ -8,6 +8,10 @@ A subset of the data, after cleaning and aggregation, will be publicly released 
 
 The list of data collected by the latest version of vLLM can be found here: [vllm/usage/usage_lib.py](../../vllm/usage/usage_lib.py)
 
+When usage reporting is enabled, only rank zero of each engine starts a reporter. For example, an engine with eight tensor-parallel workers sends one initial record with `tensor_parallel_size=8` and one stream of subsequent updates.
+
+For TorchTPU, `gpu_type` records the device name (for example, `TPU v6e`) and `gpu_count` records the local chip count. If a lookup fails, the device name falls back to `TPU` or the count stays unset. The existing `cuda_runtime` field identifies the backend as `vllm_torchtpu`.
+
 Here is an example as of v0.4.0:
 
 ??? console "Output"
