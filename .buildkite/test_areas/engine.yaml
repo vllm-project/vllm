@@ -55,6 +55,7 @@ steps:
   timeout_in_minutes: 45
   source_file_dependencies:
     - vllm/v1/engine/
+    - vllm/v1/request.py
     - tests/v1/engine/
     - tests/v1/test_tensor_ipc_queue.py
   working_dir: "/vllm-workspace/"
@@ -95,6 +96,7 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/v1/engine/
+  - vllm/v1/request.py
   - tests/v1/engine/
   - vllm/platforms/rocm.py
   - docker/Dockerfile.rocm_base
