@@ -1173,6 +1173,12 @@ class ParserEngine(Parser):
         scan.feed(text)
         return scan
 
+    def _convert_slot_args(
+        self, slot: ToolCallSlot, raw_args: str, partial: bool
+    ) -> str:
+        assert self._arg_converter is not None
+        return self._arg_converter(raw_args, partial)
+
     def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
         """The converted args of a streaming call, and False when they are
         known to be incomplete JSON (so type coercion cannot apply)."""
@@ -1180,7 +1186,7 @@ class ParserEngine(Parser):
         if scan is not None:
             return scan.span(slot.args) or "", scan.end >= 0
         assert self._arg_converter is not None
-        return self._arg_converter(slot.args, True), True
+        return self._convert_slot_args(slot, slot.args, True), True
 
     def _safe_streaming_prefix(
         self, slot: ToolCallSlot, current_json: str
@@ -1270,7 +1276,7 @@ class ParserEngine(Parser):
 
         slot = self._tool_slots[idx]
         try:
-            final_json = converter(slot.args, False)
+            final_json = self._convert_slot_args(slot, slot.args, False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
             return None
@@ -1317,7 +1323,7 @@ class ParserEngine(Parser):
                 converter = self._arg_converter
                 if converter is not None:
                     try:
-                        args_json = converter(raw_body, False)
+                        args_json = self._convert_slot_args(slot, raw_body, False)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         logger.debug(
                             "arg converter failed (extract): %s", raw_body[:80]

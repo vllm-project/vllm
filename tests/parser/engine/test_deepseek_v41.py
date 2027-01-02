@@ -298,3 +298,60 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+def test_parallel_calls_identical_raw_args_use_own_schema():
+    param = (
+        '<｜DSML｜ parameter name="arguments" string="false">'
+        '{"x": 1}</｜DSML｜ parameter>\n'
+    )
+    text = (
+        "<｜DSML｜ calls>\n"
+        '<｜DSML｜ invoke name="tool_wrapped">\n'
+        f"{param}"
+        "</｜DSML｜ invoke>\n"
+        '<｜DSML｜ invoke name="tool_literal">\n'
+        f"{param}"
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>"
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_wrapped",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_literal",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"arguments": {"type": "object"}},
+                },
+            },
+        },
+    ]
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=13,
+            finished_on_last=True,
+            tools=tools,
+        )
+    )
+    assert [call["name"] for call in output.tool_calls] == [
+        "tool_wrapped",
+        "tool_literal",
+    ]
+    assert [json.loads(call["arguments"]) for call in output.tool_calls] == [
+        {"x": 1},
+        {"arguments": {"x": 1}},
+    ]

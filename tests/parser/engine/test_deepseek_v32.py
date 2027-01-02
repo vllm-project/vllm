@@ -309,3 +309,37 @@ class TestMissingFunctionCallsWrapper:
         assert collect_function_name(results) == "fn"
         assert json.loads(collect_tool_arguments(results)) == {"k": "v"}
         assert "DSML" not in collect_content(results)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("tool_wrapped", "tool_literal", [{"x": 1}, {"arguments": {"x": 1}}]),
+        ("tool_literal", "tool_wrapped", [{"arguments": {"x": 1}}, {"x": 1}]),
+    ],
+)
+def test_parallel_calls_identical_raw_args_use_own_schema(
+    mock_tokenizer, mock_request, first, second, expected
+):
+    tools = [
+        _make_tool("tool_wrapped", {"x": {"type": "integer"}}),
+        _make_tool("tool_literal", {"arguments": {"type": "object"}}),
+    ]
+    mock_request.tools = tools
+    param = _param("arguments", "false", '{"x": 1}')
+    text = _func_calls(_invoke(first, param), _invoke(second, param))
+
+    parser = DeepSeekV32Parser(mock_tokenizer, tools=tools)
+    res = parser.extract_tool_calls(text, mock_request)
+    assert [tc.function.name for tc in res.tool_calls] == [first, second]
+    assert [json.loads(tc.function.arguments) for tc in res.tool_calls] == expected
+
+    stream_parser = DeepSeekV32Parser(mock_tokenizer, tools=tools)
+    deltas = simulate_tool_streaming(stream_parser, mock_request, list(text))
+    by_idx: dict[int, list[str]] = {}
+    for delta, _ in deltas:
+        if delta and delta.tool_calls:
+            for tc in delta.tool_calls:
+                if tc.function and tc.function.arguments:
+                    by_idx.setdefault(tc.index, []).append(tc.function.arguments)
+    assert [json.loads("".join(by_idx[i])) for i in sorted(by_idx)] == expected
