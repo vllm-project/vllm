@@ -438,10 +438,10 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
-        return self._order_blocks_for_free(tables)
+        return self.order_blocks_for_free(tables)
 
-    def _order_blocks_for_free(
-        self, tables: list[list[KVCacheBlock]]
+    def order_blocks_for_free(
+        self, tables: Sequence[list[KVCacheBlock]]
     ) -> list[KVCacheBlock]:
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
@@ -772,8 +772,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
-    def _order_blocks_for_free(
-        self, tables: list[list[KVCacheBlock]]
+    def order_blocks_for_free(
+        self, tables: Sequence[list[KVCacheBlock]]
     ) -> list[KVCacheBlock]:
         """Evict later token positions first across all groups.
 

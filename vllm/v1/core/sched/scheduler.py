@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -463,6 +462,11 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        self.waiting_eviction_protect_window = (
+            self.cache_config.waiting_queue_eviction_protect_window
+            if self.cache_config.enable_prefix_caching
+            else 0
+        )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -803,6 +807,16 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if not self.waiting_eviction_protect_window or not self.waiting:
+            return self._schedule_step(throttle_prefills)
+        pool = self.kv_cache_manager.block_pool
+        pool.before_cached_eviction = self._protect_waiting_prefixes
+        try:
+            return self._schedule_step(throttle_prefills)
+        finally:
+            pool.before_cached_eviction = None
+
+    def _schedule_step(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -3309,7 +3323,7 @@ class Scheduler(SchedulerInterface):
         if self.kv_cache_manager.usage < self.cache_aware_threshold:
             return
 
-        head = list(itertools.islice(self.waiting, self.cache_aware_window))
+        head = self.waiting.peek_top_n(self.cache_aware_window)
         slots = [
             i
             for i, request in enumerate(head)
@@ -3561,6 +3575,36 @@ class Scheduler(SchedulerInterface):
 
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
+
+    def _protect_waiting_prefixes(self, num_blocks: int) -> bool:
+        """Refresh free cached prefix blocks needed by imminent requests in
+        `self.waiting` if the upcoming eviction victims may overlap them.
+
+        Returns True iff a full protection pass ran (disarming the hook for
+        the remainder of this scheduler step).
+        """
+        head = self.waiting.peek_top_n(self.waiting_eviction_protect_window)
+        skip_preempted_resumable = bool(self.num_hash_lookahead_tokens)
+        eligible = [
+            req
+            for req in head
+            if req.status
+            in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+                RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+            )
+            and not (
+                skip_preempted_resumable
+                and req.status == RequestStatus.PREEMPTED
+                and req.resumable
+            )
+        ]
+        if not eligible:
+            return False
+        return self.kv_cache_manager.protect_waiting_prefixes_for_eviction(
+            num_blocks, eligible
+        )
 
     def add_request(self, request: Request) -> None:
         self._idle_step = None
