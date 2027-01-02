@@ -70,8 +70,8 @@ def calibrate_draft_logits(
 
 class SingleForwardSpeculator(DraftModelSpeculator):
     # Strictly net-positive overlap with both greedy and probabilistic block
-    # RejectionSampler on SM100 (14*B <= 28 stays within one M=64 FP8 tile and
-    # avoids SM/L2 contention with multi-request RejectionSampler at B >= 3).
+    # ChainRejectionSampler on SM100 (14*B <= 28 stays within one M=64 FP8 tile and
+    # avoids SM/L2 contention with multi-request ChainRejectionSampler at B >= 3).
     _SF_PREFETCH_MAX_REQS = 2
 
     def load_draft_model(
@@ -202,7 +202,7 @@ class SingleForwardSpeculator(DraftModelSpeculator):
 
     def start_sf_draft_prefetch(self, num_reqs: int) -> None:
         """Speculatively launch the 2*K-row FP8 draft LM head on an aux stream
-        after Verify `lm_head` so it overlaps with RejectionSampler on SF steps."""
+        after Verify `lm_head` so it overlaps with ChainRejectionSampler on SF steps."""
         if self._sf_prefetch_active_n:
             if self._sf_prefetch_done_evt is not None:
                 torch.cuda.current_stream(self.device).wait_event(
