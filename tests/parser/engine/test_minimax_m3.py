@@ -132,6 +132,16 @@ class TestArguments:
             "user_id": 7,
         }
 
+    @pytest.mark.parametrize(
+        "text", [f"a {NS} b", f"{NS} start", f"end {NS}", f"{NS}{NS}"]
+    )
+    def test_marker_without_tag_is_literal_text(self, parser, mock_request, text):
+        params = element("note", text) + element("user_id", "1")
+        assert parse_arguments(parser, mock_request, params) == {
+            "note": text,
+            "user_id": 1,
+        }
+
     def test_block_marker_named_element_is_argument(self, parser, mock_request):
         params = element("free", element("tool_call", "v"))
         assert parse_arguments(parser, mock_request, params) == {
