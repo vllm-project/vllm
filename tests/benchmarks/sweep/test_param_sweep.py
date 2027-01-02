@@ -250,6 +250,48 @@ class TestParameterSweepItemKeyNormalization:
         assert any("compilation-config.some_nested_param" in arg for arg in cmd)
 
 
+@pytest.mark.parametrize(
+    "key,value", [("num_prompts", 7), ("max_num_seqs", 4), ("random_input_len", 64)]
+)
+def test_resume_rejects_changed_overrides_before_rewriting_summaries(
+    tmp_path: Path, key: str, value: int
+):
+    serve = ParameterSweep.read_from_dict({"small": {"max_num_seqs": 2}})
+    bench = ParameterSweep.read_from_dict({"short": {"num_prompts": 3}})
+    base = sweep_serve._get_comb_base_path(tmp_path, serve[0], bench[0])
+    base.mkdir()
+    cached = {"run_number": 0, "completed": 3, **serve[0], **bench[0]}
+    (base / "run=0.json").write_text(json.dumps(cached))
+    summary = base / "summary.json"
+    summary.write_text(json.dumps([cached]))
+
+    def resume():
+        return sweep_serve.run_combs(
+            [],
+            [],
+            [],
+            show_stdout=False,
+            server_ready_timeout=1,
+            serve_params=serve,
+            bench_params=bench,
+            link_vars=[],
+            experiment_dir=tmp_path,
+            num_runs=1,
+            warmup_num_prompts=0,
+            dry_run=False,
+            continue_on_error=True,
+        )
+
+    assert resume().to_dict("records") == [cached]
+    csv = tmp_path / "summary.csv"
+    original = summary.read_bytes(), csv.read_bytes()
+    overrides = serve[0] if key in serve[0] else bench[0]
+    overrides[key] = value
+    with pytest.raises(ValueError, match=key):
+        resume()
+    assert (summary.read_bytes(), csv.read_bytes()) == original
+
+
 def test_run_comb_excludes_warmup_from_measured_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

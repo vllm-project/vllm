@@ -113,6 +113,9 @@ cleanup scope.
 
 !!! tip
     You can use the `--resume` option to continue the parameter sweep if an unexpected error occurs, e.g., timeout when connecting to HF Hub.
+    Keep the same server and benchmark parameters when resuming. If a requested
+    override is missing from a cached run or its value differs, the sweep stops
+    even with `--continue-on-error`. Use a new `--experiment-name` for changed settings.
 
 ### Workload Explorer
 

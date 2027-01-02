@@ -51,17 +51,8 @@ def run_server(
     print("[END SERVER]")
 
 
-def _update_run_data(
-    run_data: dict[str, object],
-    serve_overrides: ParameterSweepItem,
-    bench_overrides: ParameterSweepItem,
-    run_number: int,
-):
-    run_data["run_number"] = run_number
-    run_data.update(serve_overrides)
-    run_data.update(bench_overrides)
-
-    return run_data
+class _CachedRunMismatch(ValueError):
+    """A configuration conflict must stop the sweep even with --continue-on-error."""
 
 
 def run_benchmark(
@@ -93,18 +84,19 @@ def run_benchmark(
 
     run_data: dict[str, object]
 
+    overrides = serve_overrides | bench_overrides
     if output_path.exists():
-        print("Found existing results.")
-        print("[SKIPPED BENCHMARK]")
-
         with output_path.open("rb") as f:
             run_data = json.load(f)
-            return _update_run_data(
-                run_data,
-                serve_overrides,
-                bench_overrides,
-                run_number,
-            )
+        for key, value in overrides.items():
+            if key not in run_data or run_data[key] != value:
+                raise _CachedRunMismatch(
+                    f"Cached result at {output_path} does not match override {key!r}. "
+                    "Use a new experiment name."
+                )
+        print("Found existing results.")
+        print("[SKIPPED BENCHMARK]")
+        return run_data
 
     if server is None:
         if not dry_run:
@@ -121,12 +113,8 @@ def run_benchmark(
     with output_path.open("rb") as f:
         run_data = json.load(f)
 
-    run_data = _update_run_data(
-        run_data,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-    )
+    run_data["run_number"] = run_number
+    run_data.update(overrides)
 
     with output_path.open("w") as f:
         json.dump(run_data, f, indent=4)
@@ -245,6 +233,8 @@ def run_comb(
                 output_path=output_path,
                 dry_run=dry_run,
             )
+        except _CachedRunMismatch:
+            raise
         except Exception as exc:
             if not continue_on_error:
                 raise
@@ -350,6 +340,8 @@ def run_combs(
 
                     if comb_data is not None:
                         all_data.extend(comb_data)
+        except _CachedRunMismatch:
+            raise
         except Exception as exc:
             if not continue_on_error:
                 raise
