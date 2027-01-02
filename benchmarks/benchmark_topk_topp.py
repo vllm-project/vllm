@@ -10,7 +10,7 @@ FlashInfer timings include softmax and mask reconstruction when its APIs require
 
 Scenarios:
 - top_k only (whole batch, partial batch)
-- top_p only (whole batch, partial batch)
+- top_p only (whole batch, partial batch, one wide nucleus among peaked rows)
 - mix of top_k and top_p
 - top_k of 1000 with fewer finite logits than k (a grammar mask) or a forced logit
 - optional sparse inputs via --num-finite-logits
@@ -217,6 +217,21 @@ def create_benchmark_configs(
                 )
             )
 
+            # 4b. Top-p only, peaked rows (nuclei of a few tokens) but the first one
+            configs.append(
+                BenchmarkConfig(
+                    name=f"topp_one_wide_b{batch_size}_v{vocab_size // 1000}k",
+                    batch_size=batch_size,
+                    vocab_size=vocab_size,
+                    k_values=None,
+                    p_values=p_all,
+                    description=f"Top-p only (p=0.9, one wide nucleus), "
+                    f"batch={batch_size}, vocab={vocab_size}",
+                    ops_pct=calculate_ops_pct(None, p_all, vocab_size, batch_size),
+                    modify=sharpen_all_but_first,
+                )
+            )
+
             # 5. Mix of top-k and top-p (both applied to whole batch)
             k_mix = torch.full((batch_size,), 100, dtype=torch.int32, device=device)
             p_mix = torch.full((batch_size,), 0.9, dtype=torch.float32, device=device)
@@ -288,6 +303,11 @@ def create_benchmark_configs(
 def mask_all_but_500(logits: torch.Tensor) -> torch.Tensor:
     rank = torch.rand_like(logits).argsort(dim=-1).argsort(dim=-1)
     return logits.masked_fill(rank >= 500, -float("inf"))
+
+
+def sharpen_all_but_first(logits: torch.Tensor) -> torch.Tensor:
+    logits[1:] *= 4.0
+    return logits
 
 
 def force(logits: torch.Tensor) -> torch.Tensor:
@@ -487,6 +507,7 @@ def main():
             "topk_partial",
             "topp_whole",
             "topp_partial",
+            "topp_one_wide",
             "topk_topp_whole",
             "mixed_partial",
             "topk_grammar",
