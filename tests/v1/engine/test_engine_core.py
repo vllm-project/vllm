@@ -1084,6 +1084,8 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
     assert core.reject_new_requests
+    # Transfers must finish before the KV cache is released.
+    assert scheduler.set_pause_state.call_args.kwargs == {"drain_kv_loads": True}
     assert _executor_calls(core) == [
         "kv_connector.supports_checkpoint",
         "synchronize_device",

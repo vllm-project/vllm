@@ -296,6 +296,8 @@ def test_pending_kv_transfers_until_send_finishes(paused: bool):
         scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
         scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
         assert scheduler.has_requests()
+        scheduler.set_pause_state(PauseState.PAUSED_NEW)
+        assert scheduler.has_requests()
         scheduler.set_pause_state(PauseState.PAUSED_ALL)
         assert not scheduler.has_requests()
         scheduler.set_pause_state(PauseState.UNPAUSED)
