@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    FlashInferFp8LinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
@@ -37,6 +38,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
+    fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -44,6 +46,7 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
@@ -864,3 +867,34 @@ def test_xpu_fp8_torch_backend_selection(
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+@pytest.mark.parametrize(
+    ("act_key", "expected"),
+    [
+        (kFp8StaticTensorSym, True),
+        (kFp8DynamicTensorSym, False),
+    ],
+)
+def test_flashinfer_fp8_scaled_mm_is_batch_invariant(
+    default_vllm_config, act_key, expected
+):
+    with patch.object(
+        FlashInferFp8LinearKernel, "is_supported", return_value=(True, None)
+    ):
+        kernel = FlashInferFp8LinearKernel(
+            Fp8LinearLayerConfig(
+                weight_quant_key=kFp8StaticTensorSym,
+                activation_quant_key=act_key,
+                input_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+                weight_shape=(128, 128),
+            ),
+            layer_param_names=[
+                "weight",
+                "weight_scale",
+                "input_scale",
+                "input_scale_ub",
+            ],
+        )
+    assert fp8_scaled_mm_is_batch_invariant(kernel) is expected

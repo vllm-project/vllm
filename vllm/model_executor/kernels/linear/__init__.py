@@ -806,7 +806,10 @@ def fp8_scaled_mm_is_batch_invariant(
     # Weight-only here, and Humming honors VLLM_BATCH_INVARIANT itself.
     if isinstance(kernel, HummingFp8LinearKernel):
         return True
-    if not isinstance(kernel, (CutlassFp8LinearKernel, TritonFp8LinearKernel)):
+    if not isinstance(
+        kernel,
+        (CutlassFp8LinearKernel, FlashInferFp8LinearKernel, TritonFp8LinearKernel),
+    ):
         return False
     # A dynamic per-tensor activation scale is an amax over every row.
     scale = kernel.config.activation_quant_key.scale
