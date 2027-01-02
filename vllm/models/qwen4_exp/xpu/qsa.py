@@ -44,17 +44,20 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionCGSupport,
     AttentionImplBase,
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVCacheSpec,
     SparseCacheRole,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -141,6 +144,17 @@ class Qwen4ExpQSAXPUMetadata(Qwen4ExpQSAMetadata):
 
 class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     """Order decodes first for separate decode and prefill launches."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> int | None:
+        if (
+            cls.get_cudagraph_support(vllm_config, kv_cache_spec)
+            != AttentionCGSupport.UNIFORM_BATCH
+        ):
+            return None
+        return max_decode_query_len(vllm_config)
 
     def __init__(
         self,

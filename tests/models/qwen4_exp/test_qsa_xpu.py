@@ -354,6 +354,43 @@ def test_qsa_nvfp4_store_matches_reference(num_kv_heads: int) -> None:
     )
 
 
+def test_xpu_qsa_varlen_decode() -> None:
+    from vllm.models.qwen4_exp.xpu.ops.qsa_indexer import qsa_select_paged_decode
+
+    queries = torch.zeros((7, 1, 128), dtype=torch.bfloat16, device=DEVICE)
+    queries[:, :, 0] = 1
+    cache = torch.zeros((4, 16, 1, 128), dtype=queries.dtype, device=DEVICE)
+    cache[:, :, 0, 0] = torch.arange(64, device=DEVICE).reshape(4, 16)
+    pages = torch.tensor(
+        [[0, 1, 2, 3], [3, 2, 1, 0], [0] * 4], dtype=torch.int32, device=DEVICE
+    )
+    offsets = torch.tensor([0, 3, 6, 7], dtype=torch.int32, device=DEVICE)
+    visible = torch.full((7,), 64, dtype=torch.int32, device=DEVICE)
+    indices = torch.empty((7, 8), dtype=torch.int32, device=DEVICE)
+
+    def select():
+        qsa_select_paged_decode(
+            queries, cache, pages, visible, 32, 4, 4, indices, query_start_loc=offsets
+        )
+
+    select()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        select()
+    for first, total in [(4, 6), (1, 5)]:
+        offsets.copy_(torch.tensor([0, first, total, total], dtype=torch.int32))
+        visible.zero_()
+        visible[:total] = 64
+        graph.replay()
+        expected = torch.tensor(
+            [list(range(56, 64))] * first
+            + [list(range(8, 16))] * (total - first)
+            + [[-1] * 8] * (7 - total),
+            dtype=torch.int32,
+        )
+        torch.testing.assert_close(indices.cpu().sort(dim=1).values, expected)
+
+
 @pytest.mark.parametrize("block_topk", [8, 512])
 @pytest.mark.parametrize("columns", [64, 1024])
 @pytest.mark.parametrize("prefill", [False, True])
