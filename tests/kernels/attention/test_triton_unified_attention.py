@@ -247,6 +247,7 @@ def test_sm90_sm100_window_v_load_launch(
     applies to BLOCK_M 16 with default warps; other shapes keep the defaults."""
     monkeypatch.setattr(attention, "is_batch_invariant", False)
     monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1151", False)
     monkeypatch.setattr(attention, "is_gfx1201", False)
     platform = type(current_platform)
     monkeypatch.setattr(platform, "is_cuda", lambda self: True)
@@ -1822,3 +1823,176 @@ def test_gemma4_large_head_and_swa_attention(
         torch.testing.assert_close(
             output.float(), ref_output.float(), atol=2e-2, rtol=2e-2
         )
+
+
+@pytest.mark.parametrize(
+    "arch,query_len,options,expected",
+    [
+        # gfx1151 D=512 full causal: chunked Q@K, 4-way split P@V, reversed Q blocks.
+        (
+            "gfx1151",
+            64,
+            {"head_size": 512, "num_query_heads": 8, "window_size": (-1, -1)},
+            (64, 32, 8, 1, 64, 4, True),
+        ),
+        # gfx1151 D=256 sliding window: 2-way split P@V, forward Q blocks.
+        (
+            "gfx1151",
+            64,
+            {"head_size": 256, "num_query_heads": 2, "window_size": (1023, 0)},
+            (64, 64, 8, 1, 64, 2, False),
+        ),
+        # gfx1100 D=512 & D=256 prefill: chunked + split with TILE_SIZE=32.
+        (
+            "gfx1100",
+            128,
+            {"head_size": 512, "num_query_heads": 8, "window_size": (-1, -1)},
+            (64, 32, 8, 1, 64, 4, True),
+        ),
+        (
+            "gfx1100",
+            128,
+            {"head_size": 256, "num_query_heads": 2, "window_size": (1023, 0)},
+            (64, 32, 8, 1, 64, 2, False),
+        ),
+        # gfx1201 D=512 prefill: chunked + split with TILE_SIZE=64.
+        (
+            "gfx1201",
+            128,
+            {"head_size": 512, "num_query_heads": 8, "window_size": (-1, -1)},
+            (64, 64, 8, 1, 64, 4, True),
+        ),
+        # gfx1201 D=256 already compiles without spills; keeps unchunked BM=128.
+        (
+            "gfx1201",
+            4096,
+            {"head_size": 256, "num_query_heads": 2, "window_size": (1023, 0)},
+            (128, 32, 8, 1, 0, 1, False),
+        ),
+        # Non-pow2 num_queries_per_kv keeps forward Q blocks to avoid overlap.
+        (
+            "gfx1151",
+            64,
+            {"head_size": 512, "num_query_heads": 5, "window_size": (-1, -1)},
+            (64, 32, 8, 1, 64, 4, False),
+        ),
+        # Small head_size, decode, batch-invariant, or non-RDNA keep defaults.
+        ("gfx1151", 64, {"head_size": 128}, (16, 32, None, None, 0, 1, False)),
+        ("gfx1151", 1, {"head_size": 512}, (16, 16, None, None, 0, 1, False)),
+        (
+            "gfx1151",
+            64,
+            {"head_size": 512, "batch_invariant": True},
+            (16, 32, None, None, 0, 1, False),
+        ),
+        ("none", 64, {"head_size": 512}, (16, 32, None, None, 0, 1, False)),
+    ],
+)
+def test_rdna_large_head_launch_gate(
+    monkeypatch, arch, query_len, options, expected
+):
+    """RDNA large-head prefill enables D-chunking on spilling arch/head combos."""
+    options = options.copy()
+    monkeypatch.setattr(
+        attention, "is_batch_invariant", options.pop("batch_invariant", False)
+    )
+    monkeypatch.setattr(attention, "is_gfx1100", arch == "gfx1100")
+    monkeypatch.setattr(attention, "is_gfx1151", arch == "gfx1151")
+    monkeypatch.setattr(attention, "is_gfx1201", arch == "gfx1201")
+    platform = type(current_platform)
+    monkeypatch.setattr(platform, "is_cuda", lambda self: False)
+    monkeypatch.setattr(platform, "is_xpu", lambda self: False)
+    kernel, _ = _launch_kwargs(
+        monkeypatch, query_len, _scratch(2 * query_len), **options
+    )
+    actual = (
+        kernel["BLOCK_M"],
+        kernel["TILE_SIZE"],
+        kernel.get("num_warps"),
+        kernel.get("num_stages"),
+        kernel["Q_HEAD_CHUNK"],
+        kernel["V_HEAD_SPLITS"],
+        kernel["REVERSE_Q_BLOCKS"],
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "head_size,num_heads,block_size,sliding_window",
+    [
+        (512, (8, 1), 32, None),
+        (512, (5, 1), 32, None),
+        (384, (8, 2), 32, None),
+        (256, (8, 4), 16, 128),
+        (192, (8, 4), 16, 128),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_chunked_large_head(
+    monkeypatch,
+    head_size: int,
+    num_heads: tuple[int, int],
+    block_size: int,
+    sliding_window: int | None,
+) -> None:
+    """Verify chunked Q@K^T + split P@V large-head path against fp32 reference."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    monkeypatch.setattr(attention, "is_gfx1151", True)
+
+    num_query_heads, num_kv_heads = num_heads
+    query_lens = [137, 256, 65]
+    kv_lens = [265, 256, 193]
+    num_seqs = len(query_lens)
+    max_kv_len = max(kv_lens)
+    max_num_blocks = (max_kv_len + block_size - 1) // block_size
+    num_blocks = num_seqs * max_num_blocks + 8
+    scale = head_size**-0.5
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.bfloat16
+    )
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+    value_cache = torch.randn_like(key_cache)
+    cu_query_lens = torch.tensor(
+        [0, *torch.cumsum(torch.tensor(query_lens), 0).tolist()], dtype=torch.int32
+    )
+    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32)
+    perm = torch.randperm(num_blocks, dtype=torch.int32)
+    block_tables = perm[: num_seqs * max_num_blocks].view(num_seqs, max_num_blocks)
+
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens_t,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(sliding_window - 1, 0) if sliding_window else (-1, -1),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    ref_output = ref_paged_attn(
+        query=query.clone(),
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=1e-2)
