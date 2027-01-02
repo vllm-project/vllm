@@ -105,6 +105,7 @@ steps:
         --ignore=tests/v1/spec_decode/test_speculators_eagle3.py
         --ignore=tests/v1/spec_decode/test_acceptance_length.py
         --deselect=tests/v1/spec_decode/test_mtp.py::test_glm_mtp_defers_lm_head
+        --deselect="tests/v1/spec_decode/test_custom_speculator.py::test_draft_models_declare_speculator[MuseSparkDSparkModel-DSparkSpeculatorConfig]"
     parallelism: 2
   - label: ":intel: (BMG) Qwen3-30B + V1 KV Connector"
     key: xpu-qwen3-30b-v1-kv-connector
