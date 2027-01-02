@@ -3338,3 +3338,30 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+def test_get_default_config_scales_with_tokens_per_expert():
+    """Default Triton MoE tile/grouping sizes follow per-expert load (M*topk)/E."""
+    # (M, E, topk, dtype, (BM, BN, BK, GROUP_M, num_warps))
+    cases = [
+        (80, 64, 8, None, (16, 64, 128, 1, 4)),  # load=10.0
+        (81, 64, 8, None, (32, 64, 128, 1, 4)),  # load>10
+        (192, 64, 8, None, (32, 64, 128, 1, 4)),  # load=24.0
+        (193, 64, 8, None, (64, 128, 64, 1, 8)),  # load>24
+        (384, 64, 8, None, (64, 128, 64, 1, 8)),  # load=48.0
+        (385, 64, 8, None, (128, 128, 64, 1, 8)),  # load>48
+        (1023, 8, 2, None, (128, 128, 64, 1, 8)),  # coarse m_blocks<2
+        (1024, 8, 2, None, (128, 128, 64, 8, 8)),  # coarse m_blocks=2
+        (2047, 8, 2, None, (128, 128, 64, 8, 8)),  # coarse m_blocks<4
+        (2048, 8, 2, None, (128, 128, 64, 16, 8)),  # coarse m_blocks=4
+        (2048, 32, 4, None, (128, 128, 64, 8, 8)),  # E=32 boundary
+        (8191, 64, 8, None, (128, 128, 64, 1, 8)),  # fine m_blocks<8
+        (8192, 64, 8, None, (128, 128, 64, 16, 8)),  # fine m_blocks=8
+        (256, 64, 8, "fp8_w8a8", (64, 128, 128, 1, 8)),  # fp8 keeps BK=128
+        (0, 64, 8, None, (16, 64, 128, 1, 4)),  # M=0 guard
+        (8, 0, 2, None, (32, 64, 128, 1, 4)),  # E=0 guard
+    ]
+    keys = ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M", "num_warps")
+    for M, E, topk, dtype, expected in cases:
+        cfg = fused_moe_module.get_default_config(M, E, 1024, 2048, topk, dtype)
+        assert tuple(cfg[k] for k in keys) == expected
