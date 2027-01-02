@@ -617,7 +617,6 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
-
             warn_if_flashinfer_kernels_missing()
 
             # Set random seed.
@@ -2191,6 +2190,10 @@ def init_worker_distributed_environment(
         parallel_config.prefill_context_parallel_size,
         parallel_config.max_dcp_size,
     )
+    # Here, not in Worker.init_device, so the XPU and CPU workers arm it too.
+    from vllm.triton_utils import tp_synced_autotune
+
+    tp_synced_autotune.configure(parallel_config)
 
     # Init ec connector here before KV caches init
     # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode
