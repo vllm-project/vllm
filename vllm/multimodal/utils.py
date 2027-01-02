@@ -4,8 +4,9 @@
 import bisect
 import mimetypes
 from collections import defaultdict
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
@@ -289,6 +290,9 @@ def group_and_batch_mm_items(
     *,
     device: torch.types.Device = None,
     pin_memory: bool = False,
+    max_size_per_batch: int | None = None,
+    get_item_size: Callable[[MultiModalKwargsItem], int | None] | None = None,
+    max_items_per_batch: int | None = None,
 ) -> Generator[tuple[int, BatchedTensorInputs]]:
     """Group consecutive items (possibly from different requests) into batches.
 
@@ -301,6 +305,10 @@ def group_and_batch_mm_items(
         items: List of `MultiModalKwargsItem`.
         device: The device to place the grouped tensors on.
         pin_memory: Whether to pin memory for faster host-to-device transfer.
+        max_size_per_batch: Optional max sum of item sizes per batch.
+        get_item_size: Optional callable returning an item's encoder input size,
+            or `None` to skip size-based splitting for that item.
+        max_items_per_batch: Optional max items per batch.
 
     Yields:
         A tuple `(num_items, grouped_kwargs)`, where:
@@ -308,10 +316,32 @@ def group_and_batch_mm_items(
         - `num_items` is the corresponding number of items.
 
     """
-    start_idx = 0
+    item_sizes = (
+        [get_item_size(item) for item in items]
+        if max_size_per_batch is not None and get_item_size is not None
+        else None
+    )
+    start_idx = batch_size = 0
     for end_idx in range(1, len(items) + 1):
-        if end_idx < len(items) and _can_batch_mm_items(
-            items[end_idx - 1], items[end_idx]
+        cur_size = item_sizes[end_idx - 1] if item_sizes is not None else None
+        if cur_size is not None:
+            batch_size += cur_size
+        next_size = (
+            item_sizes[end_idx]
+            if item_sizes is not None and end_idx < len(items)
+            else None
+        )
+        if (
+            end_idx < len(items)
+            and (
+                max_items_per_batch is None or end_idx - start_idx < max_items_per_batch
+            )
+            and (
+                max_size_per_batch is None
+                or next_size is None
+                or batch_size + next_size <= max_size_per_batch
+            )
+            and _can_batch_mm_items(items[end_idx - 1], items[end_idx])
         ):
             continue
 
@@ -322,7 +352,7 @@ def group_and_batch_mm_items(
         )
 
         yield end_idx - start_idx, group_data
-        start_idx = end_idx
+        start_idx, batch_size = end_idx, 0
 
     assert start_idx == len(items)
 
@@ -332,6 +362,9 @@ def group_and_batch_mm_kwargs(
     *,
     device: torch.types.Device = None,
     pin_memory: bool = False,
+    max_size_per_batch: int | None = None,
+    get_item_size: Callable[[str, MultiModalKwargsItem], int | None] | None = None,
+    max_items_per_batch: int | None = None,
 ) -> Generator[tuple[str, int, BatchedTensorInputs], None, None]:
     """Group consecutive items (possibly from different requests) into batches.
 
@@ -347,6 +380,10 @@ def group_and_batch_mm_kwargs(
         mm_kwargs: List of `(modality, item)`.
         device: The device to place the grouped tensors on.
         pin_memory: Whether to pin memory for faster host-to-device transfer.
+        max_size_per_batch: Optional max sum of item sizes per batch.
+        get_item_size: Optional callable returning `(modality, item)` encoder
+            input size, or `None` to skip size-based splitting for that item.
+        max_items_per_batch: Optional max items per batch.
 
     Yields:
         A tuple `(modality, num_items, grouped_kwargs)`, where:
@@ -357,11 +394,17 @@ def group_and_batch_mm_kwargs(
     """
     for modality, group in groupby(mm_kwargs, key=lambda x: x[0]):
         items_lst = [item for _, item in group]
+        modality_size_fn = (
+            partial(get_item_size, modality) if get_item_size is not None else None
+        )
 
         for num_items, mm_kwargs_batch in group_and_batch_mm_items(
             items_lst,
             device=device,
             pin_memory=pin_memory,
+            max_size_per_batch=max_size_per_batch,
+            get_item_size=modality_size_fn,
+            max_items_per_batch=max_items_per_batch,
         ):
             yield modality, num_items, mm_kwargs_batch
 

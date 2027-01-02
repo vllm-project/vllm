@@ -435,6 +435,9 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum pre-merge encoder input length per micro-batch
+    /// (e.g., raw ViT patches `T * H * W` or audio frames).
+    pub mm_encoder_max_input_size: Option<NonZeroUsize>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.

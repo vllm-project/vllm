@@ -19,7 +19,7 @@ mod unsupported;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -260,6 +260,10 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum pre-merge encoder input length per micro-batch
+    /// (e.g., raw ViT patches `T * H * W` or audio frames).
+    #[arg(long, value_name = "SIZE")]
+    mm_encoder_max_input_size: Option<NonZeroUsize>,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -312,6 +316,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            mm_encoder_max_input_size: self.mm_encoder_max_input_size,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,
@@ -519,6 +524,12 @@ pub struct ServerArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+
+    /// Maximum pre-merge encoder input length per micro-batch
+    /// (e.g., raw ViT patches `T * H * W` or audio frames).
+    #[arg(long, value_name = "SIZE")]
+    #[serde(default)]
+    pub mm_encoder_max_input_size: Option<NonZeroUsize>,
 
     /// Fraction of video tokens the engine prunes from each video; pruning is
     /// enabled when it is greater than 0. The Rust frontend's multimodal
@@ -995,6 +1006,7 @@ impl ServerArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            mm_encoder_max_input_size: self.mm_encoder_max_input_size,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
@@ -1524,6 +1536,12 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--default-mm-loras".to_string(), default_mm_loras]);
+        }
+        if let Some(max_input_size) = self.runtime.server.mm_encoder_max_input_size {
+            managed_engine.python_args.extend([
+                "--mm-encoder-max-input-size".to_string(),
+                max_input_size.to_string(),
+            ]);
         }
         managed_engine.into_config(
             self.runtime.server.model.id.clone(),

@@ -13,6 +13,7 @@
 
 use llm_multimodal::PreProcessorConfig;
 
+use super::chunk::ChunkSpec;
 use super::{MmModality, MultimodalOverrides, MultimodalRegistry};
 
 mod hy_v4_vl;
@@ -58,6 +59,16 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
             video_wrapper: Some(("vision_start_token_id", "vision_end_token_id")),
             ..Default::default()
         };
+    }
+
+    for model_type in ["glm53_flash", "glm5_next", "glm_loop"] {
+        registry.overrides_mut(model_type).chunk_specs.insert(
+            MmModality::Video,
+            ChunkSpec {
+                grid_key: "video_grid_thw",
+                sliced_keys: &[],
+            },
+        );
     }
 
     // The seconds each temporal grid of the clip spans, which scale Qwen2.5-VL's

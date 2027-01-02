@@ -692,6 +692,7 @@ class EngineArgs:
         MultiModalConfig, "mm_shm_cache_buffer_name"
     )
     mm_encoder_only: bool = MultiModalConfig.mm_encoder_only
+    mm_encoder_max_input_size: int | None = MultiModalConfig.mm_encoder_max_input_size
     mm_encoder_tp_mode: MMEncoderTPMode = MultiModalConfig.mm_encoder_tp_mode
     mm_encoder_attn_backend: AttentionBackendEnum | str | None = (
         MultiModalConfig.mm_encoder_attn_backend
@@ -1632,6 +1633,10 @@ class EngineArgs:
             "--mm-encoder-only", **multimodal_kwargs["mm_encoder_only"]
         )
         multimodal_group.add_argument(
+            "--mm-encoder-max-input-size",
+            **multimodal_kwargs["mm_encoder_max_input_size"],
+        )
+        multimodal_group.add_argument(
             "--mm-encoder-tp-mode", **multimodal_kwargs["mm_encoder_tp_mode"]
         )
         multimodal_group.add_argument(
@@ -2216,6 +2221,7 @@ class EngineArgs:
             mm_shm_cache_buffer_name=self.mm_shm_cache_buffer_name,
             mm_hasher_algorithm=self.mm_hasher_algorithm,
             mm_encoder_only=self.mm_encoder_only,
+            mm_encoder_max_input_size=self.mm_encoder_max_input_size,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,
             mm_encoder_attn_dtype=self.mm_encoder_attn_dtype,

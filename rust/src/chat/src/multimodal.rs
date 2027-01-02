@@ -48,6 +48,7 @@ use crate::request::{ChatContent, ChatContentPart, ChatRequest};
 
 mod audio;
 mod cache;
+mod chunk;
 mod expand;
 mod image;
 mod input;
@@ -60,6 +61,7 @@ mod timing;
 mod tracker;
 mod video;
 
+pub use self::chunk::ChunkSpec;
 use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
@@ -86,6 +88,7 @@ pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 pub struct MmCacheItem {
     pub data: MmKwargsItem,
     pub replacement: Arc<PromptReplacement>,
+    pub num_chunks: usize,
 }
 
 /// What the writer keeps beside an item's SHM payload.
@@ -93,6 +96,7 @@ pub struct MmCacheItem {
 pub struct MmCacheLocal {
     replacement: Arc<PromptReplacement>,
     cpu_fields: MmKwargsItem,
+    num_chunks: usize,
 }
 
 impl MmCacheEntry for MmCacheItem {
@@ -100,7 +104,13 @@ impl MmCacheEntry for MmCacheItem {
 }
 
 impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
-    fn from(MmCacheItem { data, replacement }: MmCacheItem) -> Self {
+    fn from(
+        MmCacheItem {
+            data,
+            replacement,
+            num_chunks,
+        }: MmCacheItem,
+    ) -> Self {
         let cpu_fields = data
             .iter()
             .filter(|(_, elem)| elem.field.keep_on_cpu())
@@ -111,6 +121,7 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
             MmCacheLocal {
                 replacement,
                 cpu_fields,
+                num_chunks,
             },
         )
     }
@@ -125,6 +136,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
         Self {
             data,
             replacement: local.replacement,
+            num_chunks: local.num_chunks,
         }
     }
 }
@@ -160,6 +172,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    mm_encoder_max_input_size: Option<usize>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -272,6 +285,7 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    chunk_spec: Option<ChunkSpec>,
     /// Metadata sent under another key than the processor's, on the CPU.
     renamed_metadata: HashMap<String, String>,
     /// Whether each item is preprocessed on its own rather than in one batch.
@@ -288,6 +302,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            chunk_spec: None,
             renamed_metadata: HashMap::new(),
             separate_items: false,
             expands_by_size: false,
@@ -543,12 +558,15 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
 struct PreparedMedia {
     modality: Modality,
     placeholder: ResolvedPlaceholder,
-    /// Per media item in request order, the tokens that stand for it in the
-    /// final prompt: marker expansion writes them in place of the item's
-    /// marker, and the placeholder check compares a caller's span to them.
+    /// Per engine item (or per chunk when split) in request order, the tokens
+    /// that stand for it in the final prompt: marker expansion writes them in
+    /// place of the item's marker, and the placeholder check compares a
+    /// caller's span to them.
     replacements: Vec<Arc<PromptReplacement>>,
-    /// One entry per media item, aligned with `replacements`.
+    /// One entry per engine item (or per chunk when split), aligned with `replacements`.
     items: Vec<PreparedItem>,
+    /// Chunk counts per original media item (empty when no item was split).
+    chunks_per_source: Vec<usize>,
 }
 
 impl PreparedMedia {
@@ -563,6 +581,7 @@ impl PreparedMedia {
             placeholder,
             replacements: replacements.into_iter().map(Arc::new).collect(),
             items,
+            chunks_per_source: Vec::new(),
         }
     }
 
@@ -822,7 +841,15 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            mm_encoder_max_input_size: None,
         }))
+    }
+
+    /// Maximum pre-merge encoder input length per micro-batch
+    /// (e.g., raw ViT patches `T * H * W` or audio frames).
+    pub fn with_mm_encoder_max_input_size(mut self, max_input_size: Option<usize>) -> Self {
+        self.mm_encoder_max_input_size = max_input_size;
+        self
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -907,6 +934,7 @@ impl MultimodalModelInfo {
                     )?
                     .map(|processor| VisionModalitySupport {
                         spec: ResolvedMultimodalSpec {
+                            chunk_spec: overrides.chunk_specs.get(&MmModality::Video).copied(),
                             renamed_metadata: overrides.renamed_video_metadata.clone(),
                             ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
                         },
@@ -1575,7 +1603,8 @@ impl MultimodalModelInfo {
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
-        let mut features = Vec::with_capacity(media_parts_len);
+        let expected_features: usize = prepared.iter().map(|media| media.items.len()).sum();
+        let mut features = Vec::with_capacity(expected_features.max(media_parts_len));
         for media in prepared {
             let media_ranges = ranges.remove(&media.modality).unwrap_or_default();
             features.extend(media.into_features(media_ranges)?);
@@ -1584,11 +1613,11 @@ impl MultimodalModelInfo {
         // ordered by their placeholder position in the prompt.
         features.sort_by_key(|feature| feature.mm_position.offset);
 
-        if features.len() != media_parts_len {
+        if features.len() != expected_features {
             bail_multimodal!(
-                "number of built multimodal features {} does not match number of media parts {}",
+                "number of built multimodal features {} does not match expected feature count {}",
                 features.len(),
-                media_parts_len
+                expected_features
             );
         }
         Ok(features)
