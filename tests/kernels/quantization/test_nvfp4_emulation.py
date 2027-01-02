@@ -524,6 +524,42 @@ def test_triton_nvfp4_quant_dequant(
     print(f"    speedup:   {speedup:.2f}x")
 
 
+@pytest.mark.parametrize("m,k", [(8, 128), (33, 256)])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_triton_nvfp4_quant_dequant_non_contiguous(
+    m: int, k: int, per_token: bool
+) -> None:
+    """Non-contiguous 2D slices and transposed views match contiguous inputs."""
+    block_size = 16
+    full = torch.randn(m, k * 2, dtype=torch.bfloat16, device="cuda")
+    # Poison inactive gap columns to detect row-stride bugs (e.g. qkv/gate_up slices)
+    full[:, k:] = 1000.0
+    x_row_slice = full[:, :k]
+    assert not x_row_slice.is_contiguous()
+
+    if per_token:
+        gs_full = torch.ones(m * 2, dtype=torch.float32, device="cuda")
+        gs_full[1::2] = 0.001
+        global_scale = gs_full[::2]
+        assert not global_scale.is_contiguous()
+    else:
+        global_scale = torch.tensor(0.5, dtype=torch.float32, device="cuda")
+
+    expected = ref_nvfp4_quant_dequant(
+        x_row_slice.contiguous(), global_scale.contiguous(), block_size
+    )
+    actual_slice = ref_nvfp4_quant_dequant(x_row_slice, global_scale, block_size)
+    torch.testing.assert_close(actual_slice, expected, atol=0, rtol=0)
+
+    x_col_strided = torch.randn(k, m, dtype=torch.bfloat16, device="cuda").t()
+    assert x_col_strided.stride(1) != 1
+    expected_col = ref_nvfp4_quant_dequant(
+        x_col_strided.contiguous(), global_scale.contiguous(), block_size
+    )
+    actual_col = ref_nvfp4_quant_dequant(x_col_strided, global_scale, block_size)
+    torch.testing.assert_close(actual_col, expected_col, atol=0, rtol=0)
+
+
 def _load_nvfp4_moe_weights(
     model_files: dict[str, str],
     model_id: str,
