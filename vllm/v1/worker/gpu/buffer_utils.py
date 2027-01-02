@@ -5,7 +5,7 @@ import contextvars
 import weakref
 from collections.abc import Collection, Sequence
 from contextlib import contextmanager
-from functools import partial
+from functools import partial, wraps
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -38,8 +38,16 @@ _COMPLETION_EVENTS_SUPPORTED = not current_platform.is_cpu()
 _CAPTURE_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
     "vllm_uva_pool_capture_depth", default=0
 )
-_POOL_REGISTRY: contextvars.ContextVar[weakref.WeakSet[Any] | None] = (
-    contextvars.ContextVar("vllm_uva_pool_registry", default=None)
+
+
+class _UvaPoolRegistry:
+    def __init__(self) -> None:
+        self.pools: weakref.WeakSet[Any] = weakref.WeakSet()
+        self.latest_completion: Any = None
+
+
+_ACTIVE_POOL_REGISTRY: contextvars.ContextVar[_UvaPoolRegistry | None] = (
+    contextvars.ContextVar("vllm_active_uva_pool_registry", default=None)
 )
 
 
@@ -77,17 +85,48 @@ class _SlotCompletion:
                 self.event.synchronize()
 
 
-_LATEST_COMPLETION: contextvars.ContextVar[_SlotCompletion | None] = (
-    contextvars.ContextVar("vllm_uva_latest_completion", default=None)
-)
-
-
-def _pool_registry() -> weakref.WeakSet[Any]:
-    registry = _POOL_REGISTRY.get()
+def _pool_registry() -> _UvaPoolRegistry:
+    registry = _ACTIVE_POOL_REGISTRY.get()
     if registry is None:
-        registry = weakref.WeakSet()
-        _POOL_REGISTRY.set(registry)
+        registry = _UvaPoolRegistry()
+        _ACTIVE_POOL_REGISTRY.set(registry)
     return registry
+
+
+@contextmanager
+def _use_pool_registry(registry: _UvaPoolRegistry):
+    token = _ACTIVE_POOL_REGISTRY.set(registry)
+    try:
+        yield
+    finally:
+        _ACTIVE_POOL_REGISTRY.reset(token)
+
+
+def initialize_uva_pool_registry(fn):
+    """Give a model runner an isolated UVA pool registry during construction."""
+
+    @wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        registry = _UvaPoolRegistry()
+        self._uva_pool_registry = registry
+        with _use_pool_registry(registry):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
+def with_uva_pool_registry(fn):
+    """Run a model-runner method against its own UVA pool registry."""
+
+    @wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        registry = getattr(self, "_uva_pool_registry", None)
+        if registry is None:
+            return fn(self, *args, **kwargs)
+        with _use_pool_registry(registry):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 def set_default_max_concurrency(n: int) -> None:
@@ -175,7 +214,7 @@ class UvaBufferPool:
         self._pending_slots: set[int] = set()
         # Keep old storage alive when a captured graph still points to it.
         self._retired_buffers: list[UvaBuffer | NonUvaBuffer] = []
-        _pool_registry().add(self)
+        _pool_registry().pools.add(self)
 
     def _retire_slot(self, idx: int) -> None:
         completion = self._slot_completions[idx]
@@ -208,7 +247,7 @@ class UvaBufferPool:
         # the slot when that slot is about to be reused. This avoids walking
         # every pool on the step tail while still protecting read-only pools
         # whose current slot was consumed without a host write in this step.
-        completion = _LATEST_COMPLETION.get()
+        completion = _pool_registry().latest_completion
         if completion is not None:
             self._slot_completions[idx] = completion
         self._retire_slot(idx)
@@ -269,21 +308,22 @@ class UvaBackedTensor:
 def record_uva_pool_step_completion(stream: torch.Stream | None = None) -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
-    registry = _POOL_REGISTRY.get()
-    if not registry:
+    registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None or not registry.pools:
         return
-    _LATEST_COMPLETION.set(_SlotCompletion(stream))
+    registry.latest_completion = _SlotCompletion(stream)
 
 
 def synchronize_uva_pool_completions() -> None:
     if not _COMPLETION_EVENTS_SUPPORTED or _is_capturing():
         return
-    completion = _LATEST_COMPLETION.get()
+    registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None:
+        return
+    completion = registry.latest_completion
     if completion is not None:
         completion.wait()
-    registry = _POOL_REGISTRY.get()
-    pools = list(registry) if registry else []
-    for pool in pools:
+    for pool in list(registry.pools):
         pool._retire_all()
 
 
@@ -294,9 +334,10 @@ def clear_uva_pool_retired_buffers() -> None:
     still contain their UVA address. Callers must invoke this only after all
     graphs that could reference the old storage have been released.
     """
-    registry = _POOL_REGISTRY.get()
-    pools = list(registry) if registry else []
-    for pool in pools:
+    registry = _ACTIVE_POOL_REGISTRY.get()
+    if registry is None:
+        return
+    for pool in list(registry.pools):
         pool._retired_buffers.clear()
 
 

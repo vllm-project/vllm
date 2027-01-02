@@ -28,6 +28,7 @@ from vllm.v1.worker.gpu.buffer_utils import (
     record_uva_pool_step_completion,
     synchronize_uva_pool_completions,
     uva_pool_capture_guard,
+    with_uva_pool_registry,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
@@ -79,6 +80,7 @@ class MMEncoderModelRunner(GPUModelRunner):
         return {}
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def capture_model(self, *, profile_only: bool = False) -> int:
         encoder_runner = self.model_state.encoder_runner
         if not encoder_runner.has_cudagraph():
@@ -126,6 +128,7 @@ class MMEncoderModelRunner(GPUModelRunner):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",

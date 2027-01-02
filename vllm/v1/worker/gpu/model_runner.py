@@ -127,10 +127,12 @@ from vllm.v1.worker.gpu.attn_utils import (
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import (
     clear_uva_pool_retired_buffers,
+    initialize_uva_pool_registry,
     record_uva_pool_step_completion,
     set_default_max_concurrency,
     synchronize_uva_pool_completions,
     uva_pool_capture_guard,
+    with_uva_pool_registry,
 )
 from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
@@ -229,6 +231,7 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    @initialize_uva_pool_registry
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -1192,6 +1195,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         record_uva_pool_step_completion()
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def profile_run(self, randomize_inputs: bool = False) -> None:
         attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
@@ -1250,6 +1254,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
 
+    @with_uva_pool_registry
     def release_graphs(self) -> None:
         """Release graphs owned by the runner and its components.
 
@@ -1278,6 +1283,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
         capture_encoder = (
@@ -1990,6 +1996,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -2458,6 +2465,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @with_uva_pool_registry
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
@@ -2721,6 +2729,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @with_uva_pool_registry
     def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
