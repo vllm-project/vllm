@@ -816,8 +816,8 @@ def qsa_sparse_paged_attention(
     `indices` holds `[rows, block_topk]` compressed block IDs (-1 padded,
     valid entries first) and `positions` holds each row's query position; the
     kernels attend those blocks' tokens plus the open group's causal tail (see
-    qsa_indexer.qsa_selected_tokens). Blackwell FP8 batches use the kernel in
-    qsa_fp8.
+    qsa_indexer.qsa_selected_tokens). FP8 batches on Blackwell and Hopper use
+    the kernel in qsa_fp8.
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -1029,7 +1029,7 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
 ) -> tuple[tuple[int | str, ...], ...]:
-    """Warm split-K/merge, or the Blackwell FP8 kernel where it runs."""
+    """Warm split-K/merge, or the FP8 decode kernel on Blackwell and Hopper."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
