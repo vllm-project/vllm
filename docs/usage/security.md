@@ -393,7 +393,15 @@ this option on an endpoint exposed to untrusted clients.
 
 The Rust frontend's gRPC `GenerateRequest` accepts `media_io_kwargs` without
 this option, because the [gRPC interface](#grpc-interface) serves only trusted
-callers. It supports only `video.fps`, and the per-video frame cap still applies.
+callers. For raw video, it accepts `video.fps` from 0.2 to 5 and
+a positive integer `video.num_frames` for fixed-budget loaders, including
+those with a subsequent FPS pass. Startup `--media-io-kwargs` sets the frame
+budget, which otherwise defaults to the loader's value. Requests can lower
+this budget but cannot exceed it. An FPS-only request retains the budget.
+A frame-count-only request clears the startup FPS. An absent or empty
+override keeps both startup settings. The `num_frames` profiling option in
+`--limit-mm-per-prompt` does not change sampling. These options cannot
+change expanded or preprocessed media.
 
 ### P2P KV-Offload Peer Session Limits
 

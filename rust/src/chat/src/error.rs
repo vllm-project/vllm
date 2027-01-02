@@ -69,6 +69,8 @@ pub enum Error {
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
     UnsupportedMultimodalContent(&'static str),
+    #[error("video.num_frames ({requested}) exceeds the effective frame limit ({max})")]
+    VideoFrameBudgetExceeded { requested: usize, max: usize },
     #[error("`{0}` content parts are not supported by this chat renderer")]
     UnsupportedContentPart(&'static str),
     #[error("`{modality}` input is not supported by this model")]
@@ -215,6 +217,9 @@ impl Error {
         match self {
             Self::Text(error) => error.kind(),
             Self::MediaAfterPreprocessed { source, .. } => source.kind(),
+            Self::VideoFrameBudgetExceeded { .. } => {
+                ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
+            }
             Self::EmptyMessages
             | Self::UnsupportedChatRole { .. }
             | Self::ToolReferenceNotFound { .. }

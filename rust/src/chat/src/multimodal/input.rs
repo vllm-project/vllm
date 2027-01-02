@@ -57,6 +57,7 @@ pub struct MultimodalInput {
     pub preprocessed: MmFeatures,
     /// Raw media to preprocess, which may accompany `preprocessed`.
     pub raw: RawMedia,
+    pub media_io_kwargs: super::MediaIoKwargs,
 }
 
 impl MultimodalInput {

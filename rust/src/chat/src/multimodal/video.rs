@@ -67,7 +67,12 @@ impl MultimodalModelInfo {
                             .await?;
                         let clip =
                             self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        // For explicit loader rates the tracker uses its own
+                        // identity; SMG's config-aware identity is private.
+                        debug_assert!(
+                            cfg.loader_fps.is_some()
+                                || key.strip_prefix("content:").is_none_or(|h| clip.hash == h)
+                        );
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))

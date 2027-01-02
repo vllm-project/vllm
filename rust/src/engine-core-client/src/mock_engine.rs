@@ -88,6 +88,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         is_kv_consumer: false,
         writes_aux_objects: false,
         max_mm_embeds_per_request: None,
+        max_mm_embeds_per_item: None,
         device_type: None,
         kv_connectors: Vec::new(),
         kv_cache_metrics: false,
