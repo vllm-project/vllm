@@ -805,6 +805,44 @@ async def test_beam_search_completion(client: openai.AsyncOpenAI):
     assert usage.prompt_tokens == len(choices[0]["prompt_token_ids"])
     assert usage.completion_tokens == sum(map(len, beams))
     assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", [(MODEL_NAME, None)], indirect=True)
+@pytest.mark.parametrize(
+    "default_server_args",
+    [
+        [
+            "--enforce-eager",
+            "--max-model-len",
+            "512",
+            "--enable-prefix-caching",
+            "--enable-prompt-tokens-details",
+            "--block-size",
+            "16",
+        ]
+    ],
+    scope="module",
+)
+async def test_beam_search_prompt_cache_usage(
+    client: openai.AsyncOpenAI,
+):
+    """Beam search reports cache hits for the original prompt."""
+    for expected in (0, 32):
+        completion = await client.completions.create(
+            model=MODEL_NAME,
+            prompt=list(range(100, 133)),
+            n=2,
+            max_tokens=3,
+            temperature=0.0,
+            extra_body={"use_beam_search": True},
+        )
+
+        details = completion.usage.prompt_tokens_details
+        assert details is not None
+        assert details.cached_tokens == expected
 
 
 @pytest.mark.asyncio
