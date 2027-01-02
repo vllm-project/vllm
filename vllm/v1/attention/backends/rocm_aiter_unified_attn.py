@@ -2,20 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
+from dataclasses import dataclass, fields
 from typing import ClassVar
 
 import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
 )
-from vllm.platforms.rocm import on_gfx1250
+from vllm.platforms.rocm import on_gfx942, on_gfx1250
 from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,
@@ -28,7 +29,10 @@ from vllm.v1.attention.backends.rocm_attn import (
     RocmAttentionMetadata,
     RocmAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import set_triton_ptr_range
+from vllm.v1.attention.backends.utils import (
+    set_triton_ptr_range,
+    split_decodes_and_prefills,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -48,12 +52,66 @@ def _kv_connector_enabled() -> bool:
     return kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
 
 
+@dataclass
+class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
+    # A mixed batch (decode rows first, then prefill rows) split for two
+    # unified_attention calls; 0 when the batch is not split.
+    num_decodes: int = 0
+    num_decode_tokens: int = 0
+    max_decode_query_len: int = 0
+
+
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
 
-    def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
-        pass
+    def update_draft_decode_metadata(self, metadata: RocmAttentionMetadata) -> None:
+        # Draft decode steps run one token per sequence: never split.
+        if isinstance(metadata, RocmAiterUnifiedAttentionMetadata):
+            metadata.num_decodes = 0
+            metadata.num_decode_tokens = 0
+            metadata.max_decode_query_len = 0
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        spec = vllm_config.speculative_config
+        self.decode_threshold = 1 + (spec.num_speculative_tokens if spec else 0)
+        # With a prefill row in the batch, one unified_attention call runs
+        # every row on AITER's 2d kernel, whose grid has no KV split: each
+        # decode row (1, or 1 + K tokens with speculative decoding) reads its
+        # whole context with one program per KV head and query block. On
+        # gfx942 at head size >= 512 the decode rows run as their own call,
+        # on the split-KV 3d kernel.
+        self.split_mixed = on_gfx942() and kv_cache_spec.head_size >= 512
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> RocmAiterUnifiedAttentionMetadata:
+        md = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        num_decodes = num_decode_tokens = max_decode_query_len = 0
+        if self.split_mixed and md.max_query_len > self.decode_threshold:
+            # the batch is ordered decode rows first
+            num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
+                common_attn_metadata, decode_threshold=self.decode_threshold
+            )
+            if num_decodes:
+                qsl = common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+                max_decode_query_len = int((qsl[1:] - qsl[:-1]).max())
+        return RocmAiterUnifiedAttentionMetadata(
+            **{f.name: getattr(md, f.name) for f in fields(md)},
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            max_decode_query_len=max_decode_query_len,
+        )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
@@ -62,6 +120,10 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
         attn_metadata.seq_lens.fill_(1)
+        # A captured graph replays batches of any composition: never split.
+        attn_metadata.num_decodes = 0
+        attn_metadata.num_decode_tokens = 0
+        attn_metadata.max_decode_query_len = 0
         return attn_metadata
 
 
@@ -314,7 +376,49 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        if attn_metadata.causal:
+        num_decodes = getattr(attn_metadata, "num_decodes", 0)
+        if (
+            attn_metadata.causal
+            and num_decodes
+            and self.sinks is None
+            and output_scale is None
+            and not self._use_shuffle_kv
+        ):
+            # a split mixed batch: the decode rows (short queries, the 3d
+            # kernel), then the prefill rows
+            num_decode_tokens = attn_metadata.num_decode_tokens
+            kw = dict(
+                k=key_cache,
+                v=value_cache,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=softmax_scale,
+                causal=True,
+                alibi_slopes=self.alibi_slopes,
+                window_size=self.sliding_window,
+                softcap=self.logits_soft_cap,
+                q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
+                k_descale=layer._k_scale,
+                v_descale=layer._v_scale,
+            )
+            self.unified_attention(
+                q=query[:num_decode_tokens],
+                out=output[:num_decode_tokens],
+                cu_seqlens_q=cu_seqlens_q[: num_decodes + 1],
+                max_seqlen_q=attn_metadata.max_decode_query_len,
+                seqused_k=seqused_k[:num_decodes],
+                block_table=block_table[:num_decodes],
+                **kw,
+            )
+            self.unified_attention(
+                q=query[num_decode_tokens:num_actual_tokens],
+                out=output[num_decode_tokens:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seqused_k[num_decodes:],
+                block_table=block_table[num_decodes:],
+                **kw,
+            )
+        elif attn_metadata.causal:
             self.unified_attention(
                 q=query[:num_actual_tokens],
                 k=key_cache,
