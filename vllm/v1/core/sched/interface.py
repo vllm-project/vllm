@@ -219,7 +219,10 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(
+        self, pause_state: PauseState, drain_kv_loads: bool = False
+    ) -> None:
+        """`drain_kv_loads`: KV loads in flight count as unfinished in PAUSED_ALL."""
         raise NotImplementedError
 
     @abstractmethod
