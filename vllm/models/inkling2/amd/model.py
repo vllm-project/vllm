@@ -10,6 +10,7 @@ outputs of previous blocks of `n_layers_per_attn_res_block` layers plus the
 running partial block. Residual blocks are stored in bf16; mixes are fp32.
 """
 
+import fnmatch
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any
 
@@ -20,6 +21,7 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -57,6 +59,58 @@ from .ops.attn_res import attn_res
 from .ops.norm import rms_norm
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ConvState, Inkling2ShortConv
 from .vision import Inkling2VisionEncoder, VisionMetadata
+
+ExpertQuantConfig = Inkling2QuantConfig | QuarkConfig | None
+
+
+def _expert_format(quant_config: ExpertQuantConfig, layer_id: int) -> QuantFormat:
+    if not isinstance(quant_config, QuarkConfig):
+        if quant_config is not None and quant_config.is_mxfp8_layer(layer_id):
+            return "mxfp8"
+        return "nvfp4"
+
+    # Quark exports the native stacked expert tensors, not separate linears.
+    # Only the experts can be quantized: attention and the gate run in bf16.
+    config = quant_config.quant_config
+    if (
+        config["export"].get("weight_format") != "real_quantized"
+        or quant_config.kv_cache_group
+        or config.get("layer_quant_config")
+        or config.get("layer_type_quant_config")
+    ):
+        raise ValueError("Inkling2 needs a real-quantized, experts-only Quark export")
+    layer = f"model.llm.layers.{layer_id}"
+
+    def excluded(name: str) -> bool:
+        return any(
+            fnmatch.fnmatchcase(f"{layer}.{name}", p) for p in config.get("exclude", [])
+        )
+
+    if excluded("mlp.experts") or not (excluded("attn.wq_du") and excluded("mlp.gate")):
+        raise ValueError(f"Inkling2 expects only routed experts quantized in {layer}")
+
+    scheme = config.get("global_quant_config") or {}
+    if scheme.get("output_tensors") or scheme.get("bias"):
+        raise ValueError("Inkling2 does not support quantized outputs or biases")
+    for name, dtype, dynamic in (
+        ("weight", "fp4", False),
+        ("input_tensors", "fp8_e4m3", True),
+    ):
+        spec = scheme.get(name)
+        if not (
+            isinstance(spec, dict)
+            and spec.get("dtype") == dtype
+            and spec.get("is_dynamic") is dynamic
+            and spec.get("qscheme") == "per_group"
+            and spec.get("ch_axis") == -1
+            and spec.get("group_size") == 32
+            and spec.get("scale_format") == "e8m0"
+        ):
+            raise ValueError(
+                f"Inkling2 requires Quark MXFP4 weights and dynamic MXFP8 "
+                f"activations (E8M0 per 32); unsupported {name}: {spec}"
+            )
+    return "mxfp4"
 
 
 class Inkling2RMSNorm(nn.Module):
@@ -124,7 +178,7 @@ class Inkling2DecoderLayer(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
         num_passes: int = 1,
     ) -> None:
@@ -162,11 +216,7 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        expert_format: QuantFormat = (
-            "mxfp8"
-            if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
-            else "nvfp4"
-        )
+        expert_format = _expert_format(quant_config, layer_id)
         self.mlp = Inkling2MoE(config, expert_format, prefix=f"{prefix}.mlp")
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
@@ -200,7 +250,7 @@ class Inkling2Model(nn.Module):
     def __init__(
         self,
         config: Inkling2ModelConfig,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -227,7 +277,7 @@ class Inkling2Model(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> Inkling2DecoderLayer:
         return Inkling2DecoderLayer(config, layer_id, quant_config, prefix)
@@ -357,7 +407,7 @@ class Inkling2ForConditionalGeneration(
         super().__init__()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
+        assert isinstance(quant_config, ExpertQuantConfig)
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
         if not is_supported_rocm_arch():
             raise ValueError(
