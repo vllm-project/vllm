@@ -34,11 +34,15 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
 from vllm.v1.worker.gpu.spec_decode.autoregressive import (
     cudagraph_utils as spec_cudagraph_utils,
 )
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
+)
+from vllm.v1.worker.gpu.spec_decode.standalone_ar import (
+    speculator as standalone_ar_spec_module,
 )
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
     speculator as spec_module,
@@ -374,6 +378,7 @@ def test_capture_query_length_covers_replay_batches(
     full_cudagraph, max_query_len, expected_max_query_len
 ):
     """Mixed FULL graphs must capture prefill kernels as well as decode kernels."""
+    is_mixed_full_cudagraph = full_cudagraph and max_query_len is None
     num_tokens = num_reqs = 8
     buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
     block_tables = MagicMock()
@@ -397,11 +402,45 @@ def test_capture_query_length_covers_replay_batches(
         kv_cache_config,
         full_cudagraph=full_cudagraph,
         max_query_len=max_query_len,
+        is_mixed_full_cudagraph=is_mixed_full_cudagraph,
     )
 
     batch = model_state.prepare_attn.call_args.args[0]
     assert batch.num_scheduled_tokens.max() == 1
     assert batch.max_query_len == expected_max_query_len
+    assert batch.is_mixed_full_cudagraph is is_mixed_full_cudagraph
+
+
+@pytest.mark.parametrize(
+    (
+        "cg_mode,max_query_len,uniform_token_count,expected_max_query_len,"
+        "expected_mixed_full"
+    ),
+    [
+        (CUDAGraphMode.PIECEWISE, None, None, None, False),
+        (CUDAGraphMode.FULL, None, None, 8, True),
+        (CUDAGraphMode.FULL, 3, None, 3, False),
+        (CUDAGraphMode.FULL, None, 2, 2, False),
+        (CUDAGraphMode.PIECEWISE, None, 2, 2, False),
+    ],
+)
+def test_descriptor_preserves_full_graph_query_bound(
+    cg_mode,
+    max_query_len,
+    uniform_token_count,
+    expected_max_query_len,
+    expected_mixed_full,
+):
+    """Runtime metadata uses the same query bound as graph capture."""
+    desc = BatchExecutionDescriptor(
+        cg_mode=cg_mode,
+        num_tokens=8,
+        num_reqs=8,
+        uniform_token_count=uniform_token_count,
+        max_query_len=max_query_len,
+    )
+    assert desc.query_len_bound() == expected_max_query_len
+    assert desc.is_mixed_full_cudagraph() is expected_mixed_full
 
 
 @pytest.mark.parametrize(
@@ -1355,6 +1394,120 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         assert collective_calls == 1
         assert target_sync is not None
         assert target_sync.max_query_len == peer_query_len
+
+
+def test_standalone_ar_draft_prefill_replays_token_keyed_full_graph(monkeypatch):
+    """A 16-token standalone-AR prefill expands to 17 tokens once the
+    correction slot is added, so it replays the 32-token token-keyed FULL
+    draft graph. Its attention metadata must use the query bound and mixed
+    routine flag the graph was captured with (32), not the 17 expanded tokens.
+    """
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    manager = SpeculatorCudaGraphManager(
+        _create_decode_vllm_config(
+            capture_sizes=[8, 16, 32],
+            num_speculative_tokens=2,
+            decode_sizes=[1, 2, 4, 8],
+        ),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL,
+        decode_query_lens={4: 8},
+    )
+    manager._graphs_captured = True
+    run_fullgraph = MagicMock()
+    monkeypatch.setattr(manager, "run_fullgraph", run_fullgraph)
+
+    speculator = object.__new__(standalone_ar_spec_module.StandaloneARSpeculator)
+    speculator.__dict__.update(
+        model=object(),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024)),
+        num_speculative_steps=2,
+        dp_size=1,
+        dp_rank=0,
+        max_num_reqs=8,
+        draft_max_seq_len=1024,
+        dcp_size=1,
+        attn_groups=[],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+        input_buffers=InputBuffers(8, 64, torch.device("cpu")),
+        expanded_input_ids=torch.zeros(64, dtype=torch.int32),
+        expanded_positions=torch.zeros(64, dtype=torch.int64),
+        expanded_slot_mappings=torch.zeros(1, 64, dtype=torch.int64),
+        last_token_indices=torch.zeros(8, dtype=torch.int64),
+        idx_mapping=torch.zeros(8, dtype=torch.int64),
+        arange_np=np.arange(9, dtype=np.int32),
+        arange_gpu=torch.arange(9, dtype=torch.int32),
+        current_draft_step=torch.zeros((), dtype=torch.int64),
+        draft_tokens=torch.zeros(8, 3, dtype=torch.int64),
+        draft_is_prefilling=torch.zeros(8, dtype=torch.bool),
+        prefill_cudagraph_manager=manager,
+        block_tables=SimpleNamespace(
+            compute_slot_mappings=lambda *a, **kw: torch.zeros(
+                1, 32, dtype=torch.int64
+            ),
+            input_block_tables=[torch.zeros(8, 4, dtype=torch.int32)],
+            slot_mappings=torch.zeros(1, 64, dtype=torch.int64),
+            cp_size=1,
+            cp_rank=0,
+            cp_interleave=1,
+        ),
+    )
+    # 16 prompt tokens + one correction slot for the single request.
+    monkeypatch.setattr(
+        standalone_ar_spec_module, "prepare_prefill_inputs", lambda **kw: 17
+    )
+    speculator._copy_request_inputs = lambda *a, **kw: None
+    speculator._run_multi_step_decode = lambda *a, **kw: None
+
+    captured: dict[str, object] = {}
+
+    def fake_build_attn_metadata(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        base_spec_module, "build_attn_metadata", fake_build_attn_metadata
+    )
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=16,
+        num_scheduled_tokens=np.array([16], dtype=np.int32),
+        query_start_loc_np=np.array([0, 16], dtype=np.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([16], dtype=torch.int32),
+        idx_mapping=torch.zeros(1, dtype=torch.int64),
+        decode_graph_eligible=False,
+    )
+
+    speculator.propose(
+        batch,
+        {},
+        {},
+        None,
+        None,
+        num_sampled=None,
+        num_rejected=None,
+        last_sampled=None,
+        next_prefill_tokens=None,
+        temperature=None,
+        seeds=None,
+    )
+
+    desc = run_fullgraph.call_args.args[0]
+    assert desc == BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=8
+    )
+    assert captured["num_tokens"] == 32
+    assert captured["num_reqs"] == 8
+    assert captured["max_query_len"] == 32
+    assert captured["is_mixed_full_cudagraph"] is True
+    assert captured["query_start_loc_cpu"].tolist() == [0, 17] + [17] * 7
 
 
 @pytest.mark.parametrize(

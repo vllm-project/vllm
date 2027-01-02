@@ -143,6 +143,37 @@ def test_build_draft_attn_metadata_zeroes_padded_upper_bound_tail():
     assert torch.equal(bound, torch.tensor([1, 0], dtype=torch.int32))
 
 
+def test_build_draft_attn_metadata_preserves_mixed_full_graph_contract():
+    """A token-keyed FULL draft graph uses the same bound and mixed routine
+    flag as its capture metadata."""
+    fake = _make_fake_speculator()
+    batch_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=12,
+        num_reqs=4,
+    )
+    captured: dict[str, object] = {}
+
+    def fake_build_attn_metadata(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    with patch.object(base_speculator, "build_attn_metadata", fake_build_attn_metadata):
+        EagleSpeculator._build_attn_metadata(
+            fake,
+            num_reqs=3,
+            batch_desc=batch_desc,
+            query_start_loc_np=np.array([0, 2, 5, 5], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([2, 5, 5, 0]),
+            step=0,
+        )
+
+    assert captured["num_reqs"] == 4
+    assert captured["num_tokens"] == 12
+    assert captured["max_query_len"] == 12
+    assert captured["is_mixed_full_cudagraph"]
+
+
 def test_build_draft_attn_metadata_clamps_to_max_model_len():
     """The per-request upper bound (target bound + step) is clamped to the
     model length so it never exceeds the allocated KV range."""

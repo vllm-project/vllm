@@ -543,6 +543,7 @@ def build_attn_metadata(
     req_idx: np.ndarray | None = None,
     spec_tree_parents: torch.Tensor | None = None,
     pcp_partitioned: bool = False,
+    is_mixed_full_cudagraph: bool = False,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -607,6 +608,7 @@ def build_attn_metadata(
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             causal=group_causal,
+            is_mixed_full_cudagraph=is_mixed_full_cudagraph,
             pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
