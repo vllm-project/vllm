@@ -354,3 +354,176 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+WRITE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+            },
+        },
+    },
+]
+
+
+def _write_request(tool_format: str | None = None) -> ChatCompletionRequest:
+    chat_template_kwargs = (
+        {"tool_call_format": tool_format} if tool_format is not None else None
+    )
+    return ChatCompletionRequest(
+        model="k2-horizon",
+        messages=[{"role": "user", "content": "test"}],
+        tools=WRITE_TOOLS,
+        tool_choice="auto",
+        chat_template_kwargs=chat_template_kwargs,
+    )
+
+
+def _write_call(tool_format: str | None, path: str, text: str) -> str:
+    if tool_format == "json":
+        return _json_call("write_file", {"path": path, "text": text})
+    return _xml_call(
+        "write_file",
+        [("path", path), ("text", text)],
+        typed=tool_format == "xml_typed",
+    )
+
+
+@pytest.mark.parametrize("tool_format", [None, "xml_typed", "json"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the tool call ends with </ifm|tool_call>, so stop",
+        "the group ends with </ifm|tool_calls>",
+        'say "hi" </ifm|tool_call> and </ifm|tool_calls>',
+    ],
+)
+def test_literal_closing_tags_in_argument_value(tokenizer, tool_format, text):
+    request = _write_request(tool_format)
+    output = _group(_write_call(tool_format, "notes.txt", text), prefix="Saving. ")
+    expected = {"path": "notes.txt", "text": text}
+
+    result = K2HorizonToolParser(tokenizer, request.tools).extract_tool_calls(
+        output, request
+    )
+    assert result.tools_called
+    assert [json.loads(c.function.arguments) for c in result.tool_calls] == [expected]
+    assert result.content == "Saving. "
+
+    content, calls = _collect_stream(
+        K2HorizonToolParser(tokenizer, request.tools), request, output
+    )
+    assert calls == [("write_file", expected)]
+    assert content == "Saving. "
+
+
+@pytest.mark.parametrize("tool_format", [None, "json"])
+def test_literal_closing_tag_in_first_of_parallel_calls(tokenizer, tool_format):
+    request = _write_request(tool_format)
+    output = _group(
+        _write_call(tool_format, "a.txt", "</ifm|tool_call>"),
+        _write_call(tool_format, "b.txt", "plain"),
+    )
+    expected = [
+        ("write_file", {"path": "a.txt", "text": "</ifm|tool_call>"}),
+        ("write_file", {"path": "b.txt", "text": "plain"}),
+    ]
+
+    result = K2HorizonToolParser(tokenizer, request.tools).extract_tool_calls(
+        output, request
+    )
+    assert result.tools_called
+    assert [
+        (c.function.name, json.loads(c.function.arguments)) for c in result.tool_calls
+    ] == expected
+
+    content, calls = _collect_stream(
+        K2HorizonToolParser(tokenizer, request.tools), request, output
+    )
+    assert calls == expected
+    assert content == ""
+
+
+@pytest.mark.parametrize("tool_format", [None, "xml_typed"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_missing_arg_value_close_before_next_call_is_content(
+    tokenizer, tool_format, streaming
+):
+    # Reported on #77514: a call whose <ifm|arg_value> never closes, followed
+    # by another call, used to come back as one merged call with the second
+    # call's markup inside the first call's argument. Fail closed instead.
+    request = _write_request(tool_format)
+    output = _group(
+        "<ifm|tool_call>write_file\n"
+        "<ifm|arg_key>path</ifm|arg_key>\n"
+        "<ifm|arg_value>a</ifm|arg_value>\n"
+        "<ifm|arg_key>text</ifm|arg_key>\n"
+        "<ifm|arg_value>one\n"
+        "</ifm|tool_call>\n"
+        "<ifm|tool_call>run\n"
+        "<ifm|arg_key>command</ifm|arg_key>\n"
+        "<ifm|arg_value>ls</ifm|arg_value>\n"
+        "</ifm|tool_call>"
+    )
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output
+
+
+@pytest.mark.parametrize("tool_format", [None, "xml_typed"])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_tool_call_start_tag_in_argument_value_is_content(
+    tokenizer, tool_format, streaming
+):
+    # Without escape syntax, a closed value containing <ifm|tool_call> is the
+    # same text as a call missing its </ifm|arg_value> before the next call,
+    # so the XML formats treat it as malformed. Literal closing tags inside
+    # a closed value still parse, see test_literal_closing_tags_in_argument_value.
+    request = _write_request(tool_format)
+    output = _group(
+        _write_call(tool_format, "notes.txt", "starts with <ifm|tool_call>")
+    )
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output
+
+
+def test_json_missing_string_close_before_next_call_is_content(tokenizer):
+    # The JSON format has no arg_value element: an unterminated string can
+    # never be completed by the next call's markup, so the body fails to
+    # decode and the group stays content.
+    request = _write_request("json")
+    output = _group(
+        '<ifm|tool_call>{"name": "write_file", "arguments": '
+        '{"path": "a", "text": "one'
+        '<ifm|tool_call>{"name": "write_file", "arguments": '
+        '{"path": "b"}}</ifm|tool_call>'
+    )
+
+    result = K2HorizonToolParser(tokenizer, request.tools).extract_tool_calls(
+        output, request
+    )
+
+    assert not result.tools_called
+    assert result.content == output
