@@ -10,6 +10,7 @@ Driven against a stub OpenAI completions server: no GPU or model.
 import asyncio
 import json
 import time
+from typing import Any
 
 import pytest
 from aiohttp import web
@@ -93,7 +94,7 @@ def test_probe_interval_counts_from_probe_start(probe_delay: float):
 
 @pytest.mark.parametrize("probe_delay", [0.0, 0.2])
 def test_probe_shutdown_does_not_wait_for_next_interval(probe_delay: float):
-    async def _run() -> tuple[int, float]:
+    async def _run() -> tuple[int, float, dict[str, Any]]:
         arrivals: list[float] = []
         probe_seen = asyncio.Event()
 
