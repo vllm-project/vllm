@@ -1256,6 +1256,211 @@ def test_cpu_offload_hybrid_window_ids_shortened_prefix(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kind,local,shortened",
+    [("swa", 0, 80), ("swa", 16, 80), ("mamba", 0, 64)],
+)
+def test_cpu_offload_hybrid_shortened_fallback_uses_range_api(kind, local, shortened):
+    """Shortening a hybrid hit off its window/Mamba checkpoint must use the
+    range API so OffloadingConnector skips the stripped window group."""
+    cfg = _cpu_range_config({"endpoint": 64, "groups": [0]}, cpu_index=1)
+    cache = _range_cache(kind, num_blocks=64, sliding_window=32)
+    with _open_cpu_range(cfg, cache, cpu_index=1) as (multi, _, manager):
+        request = create_request(num_tokens=160)
+        n = 96 // 16
+        full_keys = [make_offload_key(h, 0) for h in request.block_hashes[:n]]
+        win_indices = [4, 5] if kind == "swa" else [5]
+        win_keys = [make_offload_key(request.block_hashes[i], 1) for i in win_indices]
+        _seed_offload_keys(
+            manager,
+            full_keys + win_keys,
+            [16 * (i + 1) for i in range(n)] + [16 * (i + 1) for i in win_indices],
+        )
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, local) == (
+            96 - local,
+            True,
+        )
+        assert multi.get_loaded_kv_cache_group_ids(request) == (0, 1)
+        assert multi.get_loaded_kv_cache_group_ids_for_prefix(request, shortened) == (
+            0,
+        )
+
+        n_short = shortened // 16
+        n_local = local // 16
+        full_ids = [10 + i for i in range(n_short)]
+        win_ids = [0] * (n_short - len(win_indices)) + [
+            20 + i for i in range(len(win_indices))
+        ]
+        blocks = KVCacheBlocks(
+            ([KVCacheBlock(i) for i in full_ids], [KVCacheBlock(i) for i in win_ids])
+        )
+        multi.update_state_after_alloc(request, blocks, shortened - local)
+
+        assert multi.sub_connectors[0].loads == [0]
+        cpu_meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[1]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((_, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [n_short - n_local, 0]
+        assert job.dst_spec.block_ids.tolist() == full_ids[n_local:]
+        assert multi.get_external_cache_hit_sources(request, shortened) == {
+            CacheHitSource.HOST: shortened - local
+        }
+        pinned = set(full_keys[n_local:n_short])
+        assert all(
+            manager.is_evictable(k) == (k not in pinned) for k in full_keys + win_keys
+        )
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_hybrid_shortened_scheduler_bounded_replay():
+    """End-to-end Scheduler.schedule() shortening via block_size alignment
+    must load only the full-attention blocks and then run bounded replay."""
+    cfg = _cpu_range_config({"endpoint": 32, "groups": [0]}, cpu_index=1)
+    cache = _range_cache("swa", num_blocks=64, sliding_window=32)
+    swa32 = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=32, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+        ),
+        sliding_window=32,
+        bounded_replay=True,
+    )
+    cache.kv_cache_groups.append(make_kv_cache_group(["swa32"], swa32))
+    scheduler = create_scheduler(
+        cfg,
+        num_blocks=64,
+        kv_cache_config=cache,
+        hash_block_size=16,
+        scheduler_block_size=32,
+    )
+    try:
+        assert isinstance(scheduler.connector, MultiConnector)
+        cpu = scheduler.connector.sub_connectors[1]
+        manager = cpu.scheduler.manager
+        request = create_request(num_tokens=160)
+        full_keys = [make_offload_key(h, 0) for h in request.block_hashes[:5]]
+        swa16_keys = [make_offload_key(request.block_hashes[i], 1) for i in (3, 4)]
+        _seed_offload_keys(
+            manager,
+            full_keys + swa16_keys,
+            [16, 32, 48, 64, 80, 64, 80],
+        )
+
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.num_computed_tokens == 64
+        assert scheduler.connector.sub_connectors[0].loads == [0]
+
+        assert output.kv_connector_metadata is not None
+        cpu_meta = output.kv_connector_metadata.metadata[1]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((load_id, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [4, 0]
+        assert len(job.dst_spec.block_ids) == 4
+
+        report = OffloadingWorkerMetadata()
+        report.mark_completed(load_id)
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [],
+                finished_recving={request.request_id},
+                kv_connector_worker_meta=MultiKVConnectorWorkerMetadata((None, report)),
+            ),
+        )
+        replay_output = scheduler.schedule()
+        assert request.status == RequestStatus.RUNNING
+        assert request.num_computed_tokens == 160
+        assert replay_output.num_scheduled_tokens == {request.request_id: 128}
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_hybrid_shortened_non_range_child_uses_legacy_api():
+    """When a child does not support load_range, stripping a window group
+    keeps loaded_group_ids filtered while still calling the legacy API."""
+    connector = MultiConnector(
+        _range_config(
+            [
+                {"endpoint": 64, "groups": [0]},
+                {
+                    "range": False,
+                    "endpoint": 96,
+                    "groups": [0, 1],
+                    "windows": {"96": [1]},
+                },
+            ]
+        ),
+        KVConnectorRole.SCHEDULER,
+        _range_cache("bounded"),
+    )
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 80) == (0,)
+    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 80)
+    assert _range_loads(connector) == [[0], [80]]
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_hybrid_shortened_3group_keeps_loadable_window():
+    """On a 3-group model (full + SWA + Mamba), shortening off Mamba's
+    checkpoint still loads full attention and the loadable SWA window."""
+    cache = _range_cache("swa", num_blocks=64, sliding_window=64)
+    mamba = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+    cache.kv_cache_groups.append(make_kv_cache_group(["mamba"], mamba))
+    cfg = _cpu_range_config({"endpoint": 32, "groups": [0]}, cpu_index=1)
+    with _open_cpu_range(cfg, cache, cpu_index=1) as (multi, _, manager):
+        request = create_request(num_tokens=160)
+        full_keys = [make_offload_key(h, 0) for h in request.block_hashes[:3]]
+        # sliding_window=64 at hit_end=48 keeps all SWA blocks [0, 1, 2], so
+        # end=32 still has SWA [0, 32) loadable while Mamba only exists at 48.
+        swa_keys = [make_offload_key(h, 1) for h in request.block_hashes[:3]]
+        mamba_keys = [make_offload_key(request.block_hashes[2], 2)]
+        _seed_offload_keys(
+            manager,
+            full_keys + swa_keys + mamba_keys,
+            [16 * (i + 1) for i in range(3)] * 2 + [48],
+        )
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, 0) == (48, True)
+        assert multi.get_loaded_kv_cache_group_ids(request) == (0, 1, 2)
+        assert multi.get_loaded_kv_cache_group_ids_for_prefix(request, 32) == (0, 1)
+
+        full_ids = [10, 11]
+        swa_ids = [20, 21]
+        mamba_ids = [0, 31]
+        blocks = KVCacheBlocks(
+            (
+                [KVCacheBlock(i) for i in full_ids],
+                [KVCacheBlock(i) for i in swa_ids],
+                [KVCacheBlock(i) for i in mamba_ids],
+            )
+        )
+        multi.update_state_after_alloc(request, blocks, 32)
+
+        assert multi.sub_connectors[0].loads == [0]
+        cpu_meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[1]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((_, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [2, 2, 0]
+        assert job.dst_spec.block_ids.tolist() == full_ids + swa_ids
+        pinned = set(full_keys[:2]) | set(swa_keys[:2])
+        assert all(
+            manager.is_evictable(k) == (k not in pinned)
+            for k in full_keys + swa_keys + mamba_keys
+        )
+
+
+@pytest.mark.cpu_test
 def test_cpu_offload_hybrid_misaligned_mamba_not_advertised():
     """A hit that SWA ends inside a Mamba chunk falls back to the previous state."""
     cache = _range_cache("swa", num_blocks=64)
