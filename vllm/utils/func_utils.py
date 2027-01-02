@@ -29,17 +29,19 @@ def identity(value: T, **kwargs) -> T:
 
 
 def run_once(f: Callable[P, None]) -> Callable[P, None]:
+    has_run = False
+    lock = threading.Lock()
+
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> None:
-        if wrapper.has_run:  # type: ignore[attr-defined]
+        nonlocal has_run
+        if has_run:
             return
 
-        with wrapper.lock:  # type: ignore[attr-defined]
-            if not wrapper.has_run:  # type: ignore[attr-defined]
-                wrapper.has_run = True  # type: ignore[attr-defined]
+        with lock:
+            if not has_run:
+                has_run = True
                 return f(*args, **kwargs)
 
-    wrapper.has_run = False  # type: ignore[attr-defined]
-    wrapper.lock = threading.Lock()  # type: ignore[attr-defined]
     return wrapper
 
 
@@ -109,10 +111,8 @@ def supports_kw(
     # Unwrap bound methods so that the lru_cache key is the underlying
     # function, not the instance. Caching bound methods pins the object
     # (and all its GPU tensors) for the lifetime of the cache.
-    if hasattr(callable, "__func__"):
-        callable = callable.__func__
     return _supports_kw(
-        callable,
+        getattr(callable, "__func__", callable),
         kw_name,
         requires_kw_only=requires_kw_only,
         allow_var_kwargs=allow_var_kwargs,
