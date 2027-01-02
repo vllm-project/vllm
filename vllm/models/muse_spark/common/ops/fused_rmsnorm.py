@@ -2,19 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton RMSNorm for Muse Spark, optionally fused with the gated residual add."""
 
+from functools import lru_cache
+
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
-try:
-    from flashinfer.norm import gated_residual_rmsnorm as postnorm_gated_residual
-    from flashinfer.norm import supports_gated_residual_rmsnorm
-except (ImportError, AttributeError):  # pragma: no cover - optional FlashInfer API
-    postnorm_gated_residual = None
 
-    def supports_gated_residual_rmsnorm(*_args: object, **_kwargs: object) -> bool:
-        return False
+@lru_cache(maxsize=1)
+def _get_flashinfer_gated_residual_rmsnorm():
+    try:
+        from flashinfer.norm import (
+            gated_residual_rmsnorm,
+            supports_gated_residual_rmsnorm,
+        )
+    except (
+        ImportError,
+        AttributeError,
+    ):  # pragma: no cover - optional FlashInfer API
+        return None, None
+    return gated_residual_rmsnorm, supports_gated_residual_rmsnorm
 
 
 @triton.jit
@@ -286,8 +294,8 @@ def fused_rmsnorm_fwd(
         per_channel = beta.numel() > 1
 
     if (
-        postnorm_gated_residual is not None
-        and residual_stream is not None
+        residual_stream is not None
+        and current_platform.is_cuda()
         and out is None
         and (out_dtype is None or out_dtype == torch.float32)
         and D == 8192
@@ -301,23 +309,30 @@ def fused_rmsnorm_fwd(
         and beta.numel() == D
         and ((w is None and not input_scale) or (w is not None and input_scale))
         and (w is None or w.dtype == torch.bfloat16)
+    ):
+        gated_residual_rmsnorm, supports_gated_residual_rmsnorm = (
+            _get_flashinfer_gated_residual_rmsnorm()
+        )
         # Cake's PDL programs read `branch` before griddepcontrol.wait and can
         # emit NaN; use CuTe until https://github.com/flashinfer-ai/flashinfer/issues/9343
         # is fixed.
-        and supports_gated_residual_rmsnorm(
-            x, residual_stream, w, alpha, beta, backend="cute"
-        )
-    ):
-        return postnorm_gated_residual(
-            x,
-            residual_stream,
-            w,
-            alpha,
-            beta,
-            eps,
-            gain_center,
-            backend="cute",
-        ).view(input_shape)
+        if (
+            gated_residual_rmsnorm is not None
+            and supports_gated_residual_rmsnorm is not None
+            and supports_gated_residual_rmsnorm(
+                x, residual_stream, w, alpha, beta, backend="cute"
+            )
+        ):
+            return gated_residual_rmsnorm(
+                x,
+                residual_stream,
+                w,
+                alpha,
+                beta,
+                eps,
+                gain_center,
+                backend="cute",
+            ).view(input_shape)
 
     if out is None:
         y = torch.empty_like(residual_stream if residual else x, dtype=out_dtype)

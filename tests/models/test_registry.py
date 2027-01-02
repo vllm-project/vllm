@@ -427,3 +427,40 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "vllm.model_executor.models.lilicorr",
+        "vllm.model_executor.models.qwen3_dflash2",
+        "vllm.models.muse_spark.common.omni",
+        "vllm.models.muse_spark.nvidia.model",
+    ],
+)
+def test_model_module_import_does_not_init_cuda(module_name: str):
+    """Importing these model modules must not pull in CUDA-initializing
+    modules (`vllm.compilation.backends` or `flashinfer`) or initialize CUDA."""
+    code = f"""
+import builtins
+import importlib
+import torch
+from vllm.utils.torch_utils import guard_cuda_initialization
+
+_orig_import = builtins.__import__
+
+def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if (
+        name == "vllm.compilation.backends"
+        or name == "flashinfer"
+        or name.startswith("flashinfer.")
+    ):
+        raise AssertionError(f"unexpected top-level import: {{name}}")
+    return _orig_import(name, globals, locals, fromlist, level)
+
+builtins.__import__ = _guarded_import
+with guard_cuda_initialization():
+    importlib.import_module({module_name!r})
+assert not torch.cuda.is_initialized()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
