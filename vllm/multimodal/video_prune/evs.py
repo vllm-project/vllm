@@ -14,11 +14,127 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import math
 import typing
 
 import torch
 
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
+_COSINE_EPS = 1e-8
+
+if HAS_TRITON:
+    from triton.language import math as tl_math
+
+    _HAS_TRITON_EVS_OPS = hasattr(tl_math, "sqrt_rn") and hasattr(tl_math, "div_rn")
+else:
+    tl_math = None
+    _HAS_TRITON_EVS_OPS = False
+
+if _HAS_TRITON_EVS_OPS:
+
+    @triton.jit
+    def _evs_temporal_dissimilarity_kernel(
+        embeds_ptr,
+        dissim_ptr,
+        tokens_per_frame,
+        hidden_size,
+        stride_t,
+        stride_n,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Compute `1 - cosine_similarity(x[t, n], x[t - 1, n])` in one FP32 pass."""
+        pid = tl.program_id(0).to(tl.int64)
+        t = 1 + pid // tokens_per_frame
+        n = pid % tokens_per_frame
+
+        p_cur = embeds_ptr + t * stride_t + n * stride_n
+        p_prev = embeds_ptr + (t - 1) * stride_t + n * stride_n
+
+        # Use scalar accumulators to keep live register pressure O(1) for large D.
+        dot = tl.zeros((), dtype=tl.float32)
+        norm_cur_sq = tl.zeros((), dtype=tl.float32)
+        norm_prev_sq = tl.zeros((), dtype=tl.float32)
+
+        for d in range(0, hidden_size, BLOCK_D):
+            offs = d + tl.arange(0, BLOCK_D)
+            mask = offs < hidden_size
+            x = tl.load(p_cur + offs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(p_prev + offs, mask=mask, other=0.0).to(tl.float32)
+            dot += tl.sum(x * y, axis=0)
+            norm_cur_sq += tl.sum(x * x, axis=0)
+            norm_prev_sq += tl.sum(y * y, axis=0)
+
+        # Match torch.nn.functional.cosine_similarity(eps=1e-8) per-vector norm clamp.
+        norm_cur = tl.maximum(tl_math.sqrt_rn(norm_cur_sq), EPS)
+        norm_prev = tl.maximum(tl_math.sqrt_rn(norm_prev_sq), EPS)
+        denom = norm_cur * norm_prev
+        tl.store(dissim_ptr + pid, 1.0 - tl_math.div_rn(dot, denom))
+
+
+def _compute_temporal_dissimilarity(
+    video_embeds_3d: torch.Tensor,
+) -> torch.Tensor:
+    """Compute flattened temporal dissimilarity for frames `1..T - 1`."""
+    num_frames, tokens_per_frame, hidden_size = video_embeds_3d.shape
+    num_pairs = (num_frames - 1) * tokens_per_frame
+    if hidden_size == 0:
+        return torch.ones(num_pairs, dtype=torch.float32, device=video_embeds_3d.device)
+
+    if (
+        _HAS_TRITON_EVS_OPS
+        and (video_embeds_3d.is_cuda or video_embeds_3d.is_xpu)
+        and video_embeds_3d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        x = (
+            video_embeds_3d
+            if video_embeds_3d.stride(-1) == 1
+            else video_embeds_3d.contiguous()
+        )
+        dissimilarity = torch.empty(
+            num_pairs, dtype=torch.float32, device=video_embeds_3d.device
+        )
+        block_d = min(1024, triton.next_power_of_2(max(hidden_size, 16)))
+        # Ensure eager Triton launches target x's device/stream in multi-GPU setups;
+        # under torch.compile, Inductor handles device binding for traced kernels.
+        device_ctx = (
+            contextlib.nullcontext()
+            if torch.compiler.is_compiling()
+            else torch.accelerator.device_index(x.device.index)
+        )
+        with device_ctx:
+            _evs_temporal_dissimilarity_kernel[(num_pairs,)](
+                x,
+                dissimilarity,
+                tokens_per_frame,
+                hidden_size,
+                x.stride(0),
+                x.stride(1),
+                EPS=_COSINE_EPS,
+                BLOCK_D=block_d,
+            )
+        return dissimilarity
+
+    # Portable PyTorch fallback: avoids explicitly constructing the
+    # (T - 1, tokens_per_frame, hidden_size) elementwise product tensor while
+    # matching F.cosine_similarity's per-vector eps=1e-8 norm clamp.
+    # Disable autocast so torch.bmm cannot silently downcast FP32 inputs.
+    with torch.autocast(device_type=video_embeds_3d.device.type, enabled=False):
+        x_f = (
+            video_embeds_3d
+            if video_embeds_3d.dtype == torch.float64
+            else video_embeds_3d.float()
+        )
+        norms = torch.linalg.vector_norm(x_f, dim=-1).clamp_min(_COSINE_EPS)
+        dot = torch.bmm(
+            x_f[1:].reshape(-1, 1, hidden_size),
+            x_f[:-1].reshape(-1, hidden_size, 1),
+        ).reshape(-1)
+        denom = norms[1:].reshape(-1) * norms[:-1].reshape(-1)
+        return 1.0 - dot / denom
 
 
 def compute_retained_tokens_count(
@@ -31,12 +147,14 @@ def compute_retained_tokens_count(
     Args:
         tokens_per_frame: The number of tokens per frame.
         num_frames: The total number of frames.
-        q: The pruning rate.
+        q: The pruning rate in `[0.0, 1.0]`.
 
     Returns:
         The number of retained tokens.
 
     """
+    if not math.isfinite(q) or q < 0.0 or q > 1.0:
+        raise ValueError(f"Expected pruning rate q in [0.0, 1.0], got {q}.")
     total_tokens = tokens_per_frame * num_frames
     evs_num_tokens = int(total_tokens * (1 - q))
     min_num_tokens = tokens_per_frame
@@ -51,52 +169,62 @@ def compute_retention_mask(
 ) -> torch.Tensor:
     """Computes the retention mask for input video embeddings.
 
+    Assumes finite, normally scaled vision encoder features whose intermediate
+    dot products and squared norms are representable in FP32. Dissimilarity is
+    accumulated and ranked in FP32 (FP64 for FP64 inputs), eliminating BF16/FP16
+    cosine quantization drift; the first frame is unconditionally retained per
+    the EVS specification. Pass a Python tuple or CPU tensor for
+    `video_size_thw` to avoid host-device synchronization on GPU.
+
     Args:
         video_embeds (`torch.Tensor`): The input video embeddings
             of shape `(T * H * W // spatial_merge_size ^ 2, hidden_size)`
         video_size_thw (`torch.LongTensor` of shape `(3)`):
             The temporal, height and width of video.
         spatial_merge_size: Size reduction for rows & cols dimensions.
-        q: (`float`): Pruning rate factor [0,1)
+        q: (`float`): Pruning rate factor in `[0.0, 1.0]`.
 
     Returns:
         `torch.Tensor`: The retention mask for the video embeddings of
             `(T * H * W // spatial_merge_size ^ 2)` shape.
 
     """
+    if video_embeds.ndim != 2:
+        raise ValueError(
+            f"Expected 2D video_embeds (total_tokens, hidden_size), "
+            f"got shape {tuple(video_embeds.shape)}."
+        )
+    if spatial_merge_size <= 0:
+        raise ValueError(f"Expected spatial_merge_size > 0, got {spatial_merge_size}.")
     T, H, W = map(int, video_size_thw)
-
-    # Use reshape instead of einops to avoid graph breaks
-    video_embeds = video_embeds.reshape(
-        T,
-        H // spatial_merge_size,
-        W // spatial_merge_size,
-        video_embeds.size(-1),
-    )
+    if T < 0 or H < 0 or W < 0:
+        raise ValueError(f"Expected non-negative video_size_thw, got ({T}, {H}, {W}).")
     tokens_per_frame = (H // spatial_merge_size) * (W // spatial_merge_size)
-    # Core EVS
-    similarity = torch.nn.functional.cosine_similarity(
-        video_embeds[1:, ...], video_embeds[:-1, ...], dim=-1
-    )
-    dissimilarity = 1 - similarity
-
-    # Always ensure we include all tokens from the first frame
-    dissimilarity = torch.cat(
-        [255 * torch.ones_like(video_embeds[:1, :, :, 0]), dissimilarity], dim=0
-    )
-
-    dissimilarity_flat = dissimilarity.view(-1)
-    order = torch.argsort(dissimilarity_flat, dim=-1, descending=True, stable=True)
+    total_tokens = T * tokens_per_frame
     retain_num_tokens = compute_retained_tokens_count(
         tokens_per_frame=tokens_per_frame, num_frames=T, q=q
     )
-    topk_indices = order[:retain_num_tokens]
+    if video_embeds.size(0) != total_tokens:
+        raise ValueError(
+            f"Expected video_embeds.size(0) == {total_tokens}, "
+            f"got {video_embeds.size(0)}."
+        )
+    if total_tokens == 0:
+        return torch.empty(0, dtype=torch.bool, device=video_embeds.device)
 
-    retention_mask = torch.zeros_like(dissimilarity_flat, dtype=torch.bool)
-    retention_mask.index_fill_(0, topk_indices, True)
-    retention_mask = retention_mask.reshape(dissimilarity.size())
+    if retain_num_tokens >= total_tokens:
+        return torch.ones(total_tokens, dtype=torch.bool, device=video_embeds.device)
 
-    mask = retention_mask.view(-1)  # "T H W -> (T H W)"
+    retain_after_first = retain_num_tokens - tokens_per_frame
+    mask = torch.zeros(total_tokens, dtype=torch.bool, device=video_embeds.device)
+    mask[:tokens_per_frame] = True
+    if retain_after_first <= 0:
+        return mask
+
+    video_embeds_3d = video_embeds.reshape(T, tokens_per_frame, video_embeds.size(-1))
+    dissimilarity_flat = _compute_temporal_dissimilarity(video_embeds_3d)
+    order = torch.argsort(dissimilarity_flat, dim=-1, descending=True, stable=True)
+    mask[tokens_per_frame:].index_fill_(0, order[:retain_after_first], True)
     return mask
 
 
