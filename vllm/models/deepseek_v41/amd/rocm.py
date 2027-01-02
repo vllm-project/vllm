@@ -81,6 +81,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_inverse_rope_mxfp8_rows,
     rocm_inverse_rope_rows_,
     rocm_mxfp8_wo_a_bmm,
+    rocm_mxfp8_wo_a_bmm_mxfp8,
     rocm_sparse_attn_decode,
     rocm_sparse_attn_prefill,
 )
@@ -1334,14 +1335,26 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 return self._wo_b_proj(z_quant)
             assert not self.akr.want_codes
         if isinstance(attn_out, QuantizedActivation):
-            z = rocm_mxfp8_wo_a_bmm(
+            wo_a_args = (
                 attn_out.data,
                 attn_out.scale,
                 self.wo_a,
                 self.n_local_groups,
                 self.o_lora_rank,
             )
-            return self._wo_b_after_wo_a(z)
+            # wo_a's MXFP8 epilogue instead of wo_b's own quantizer launch,
+            # unless wo_b runs the fp8-block path, which takes bf16
+            zq = (
+                rocm_mxfp8_wo_a_bmm_mxfp8(*wo_a_args)
+                if self._wo_b_scale is None
+                else None
+            )
+            if zq is not None:
+                z_quant = QuantizedActivation(
+                    zq[0], zq[1], attn_out.orig_dtype, zq[0].shape, kMxfp8Dynamic
+                )
+                return self._wo_b_proj(z_quant)
+            return self._wo_b_after_wo_a(rocm_mxfp8_wo_a_bmm(*wo_a_args))
         o = attn_out[:, : self.n_local_heads, :]
         # ROCm BF16 reference wo_a path (inverse RoPE + einsum) + wo_b.
         z = rocm_inv_rope_einsum(

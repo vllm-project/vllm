@@ -2535,6 +2535,103 @@ def rocm_mxfp8_wo_a_bmm(
     )
 
 
+def _rocm_mxfp8_wo_a_bmm_mxfp8_impl(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    weight_preshuffled: torch.Tensor,
+    weight_scale: torch.Tensor,
+    n_groups: int,
+    o_lora_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from aiter.ops.batched_gemm_op_a8w8 import (
+        batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+    )
+
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_block32_gemm import (
+        FLYDSL_MAX_BYTES,
+    )
+
+    t, k = a.shape[0], a.shape[1] // n_groups
+    n = n_groups * o_lora_rank
+    if t == 0:
+        return (
+            a.new_empty((0, n), dtype=torch.float8_e4m3fn),
+            a.new_empty((0, n // 32), dtype=torch.uint8),
+        )
+    w = weight_preshuffled.view(n_groups, o_lora_rank, k)
+    w_scale = weight_scale.view(n_groups, o_lora_rank // 32, k // 32)
+    a, a_scale = a.contiguous().view(t, n_groups, k), a_scale.contiguous()
+    a_scale = a_scale.view(t, n_groups, k // 32)
+    # The row chunks of `_aiter_wo_a_bmm`: the fused call runs the same kernel.
+    rows = FLYDSL_MAX_BYTES // max(n_groups * k, 2 * n)
+    codes, scales = [], []
+    for i in range(0, t, rows):
+        c, s = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
+            a[i : i + rows], w, a_scale[i : i + rows], w_scale
+        )
+        codes.append(c.view(-1, n))
+        scales.append(s.view(torch.uint8).view(-1, n // 32))
+    if len(codes) == 1:
+        return codes[0], scales[0]
+    return torch.cat(codes), torch.cat(scales)
+
+
+def _rocm_mxfp8_wo_a_bmm_mxfp8_fake(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    weight_preshuffled: torch.Tensor,
+    weight_scale: torch.Tensor,
+    n_groups: int,
+    o_lora_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = n_groups * o_lora_rank
+    return (
+        a.new_empty((a.shape[0], n), dtype=torch.float8_e4m3fn),
+        a.new_empty((a.shape[0], n // 32), dtype=torch.uint8),
+    )
+
+
+direct_register_custom_op(
+    op_name="rocm_dsv41_mxfp8_wo_a_bmm_mxfp8",
+    op_func=_rocm_mxfp8_wo_a_bmm_mxfp8_impl,
+    fake_impl=_rocm_mxfp8_wo_a_bmm_mxfp8_fake,
+)
+
+
+def rocm_mxfp8_wo_a_bmm_mxfp8(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    wo_a: torch.nn.Module,
+    n_groups: int,
+    o_lora_rank: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """`rocm_mxfp8_wo_a_bmm` with the group-32 MXFP8 quant of its output in
+    AITER's GEMM epilogue, for a wo_b that reads MXFP8 input.
+
+    Returns `(codes [T, G * R] e4m3, scales [T, G * R // 32] E8M0 bytes,
+    row-major)`. They are bit-identical to `mxfp8_e4m3_quantize` of
+    `rocm_mxfp8_wo_a_bmm`'s bf16 output, so wo_b's result is unchanged; the
+    bf16 store, the quantizer launch and its bf16 read are gone. Returns None,
+    having launched nothing, where AITER's GEMMs do not run this weight (no
+    preshuffled copy) or its fused epilogue does not read the weight's scale
+    block. Nothing here depends on the token count, so a compiled caller
+    freezes no row-count decision.
+    """
+    from aiter.ops.batched_gemm_op_a8w8 import (
+        batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported as supported,
+    )
+
+    wp = getattr(wo_a, "weight_preshuffled", None)
+    k = a.shape[1] // n_groups
+    # `_aiter_wo_a_bmm`'s view of the scales: 32x32 blocks per group
+    w_scale_shape = (n_groups, o_lora_rank // 32, k // 32)
+    if wp is None or not supported(w_scale_shape, o_lora_rank, k):
+        return None
+    return torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm_mxfp8(
+        a, a_scale, wp, wo_a.weight_scale, n_groups, o_lora_rank
+    )
+
+
 _DSV4_SPARSE_NOPE_DIM = 448
 _DSV4_SPARSE_ROPE_DIM = 64
 

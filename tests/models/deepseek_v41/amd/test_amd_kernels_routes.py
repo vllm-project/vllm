@@ -359,6 +359,25 @@ def test_wo_a_wo_b_chain_matches_stock(vllm_config, m):
     _check_replay(lambda: akr_mla.wo_a_wo_b(layer, qx), refill)
 
 
+@pytest.mark.parametrize("m", [1, 769, 4096])
+def test_wo_b_on_wo_a_mxfp8_epilogue_matches_bf16(vllm_config, m):
+    """The stock wo_b on wo_a's MXFP8 epilogue (the o_proj path amd_kernels
+    does not serve) equals wo_b on wo_a's bf16 output, bit for bit."""
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_mxfp8_wo_a_bmm,
+        rocm_mxfp8_wo_a_bmm_mxfp8,
+    )
+
+    _, wo_a, wo_b = _attn(vllm_config, 7)
+    qx = _codes(torch.randn(m, 8 * 4096, device="cuda", dtype=torch.bfloat16))
+    zq = rocm_mxfp8_wo_a_bmm_mxfp8(qx.data, qx.scale, wo_a, 8, 1024)
+    assert zq is not None
+    out, _ = wo_b(akr_routes.quant_activation(*zq, torch.bfloat16))
+    z = rocm_mxfp8_wo_a_bmm(qx.data, qx.scale, wo_a, 8, 1024)
+    ref, _ = wo_b(z.flatten(1).contiguous())
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("m", [16, 1024])
 def test_grouped_wo_a_matches_stock(vllm_config, m):
     """wo_a with the MXFP8 epilogue vs the stock grouped GEMM (bf16 out)."""

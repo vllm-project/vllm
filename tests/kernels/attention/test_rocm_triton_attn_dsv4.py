@@ -1737,6 +1737,59 @@ def test_rocm_mxfp8_wo_a_bmm(
 
 
 @requires_gfx950
+@pytest.mark.parametrize("num_tokens", [0, 1, 77, 1000, 4096, 15744])
+@torch.inference_mode()
+def test_rocm_mxfp8_wo_a_bmm_mxfp8_matches_quantized_bf16(num_tokens: int) -> None:
+    """The MXFP8 epilogue equals the bf16 GEMM followed by the quantizer wo_b
+    runs, byte for byte (DeepSeek-V4.1 wo_a: 8 groups, rank 1024, K 4096)."""
+    pytest.importorskip("aiter")
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        _as_block32_scale,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        _mxfp8_e4m3_quantize_torch,
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_mxfp8_wo_a_bmm,
+        rocm_mxfp8_wo_a_bmm_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(5)
+    n_groups, o_lora_rank, group_dim = 8, 1024, 4096
+    a, a_scale = _mxfp8_e4m3_quantize_torch(
+        torch.randn(max(num_tokens, 1), n_groups * group_dim, device=device)
+    )
+    a, a_scale = a[:num_tokens], a_scale[:num_tokens]
+    w, w_scale = _mxfp8_e4m3_quantize_torch(
+        torch.randn(n_groups * o_lora_rank, group_dim, device=device) * 0.05
+    )
+    w_scale = _as_block32_scale(w_scale[::32].repeat_interleave(32, dim=0))
+    wp = rocm_aiter_ops.shuffle_weight(w, (16, 16))
+    wo_a = SimpleNamespace(weight=wp, weight_scale=w_scale, weight_preshuffled=wp)
+
+    out = rocm_mxfp8_wo_a_bmm_mxfp8(a, a_scale, wo_a, n_groups, o_lora_rank)
+    assert out is not None
+    codes, scales = out
+    z = rocm_mxfp8_wo_a_bmm(a, a_scale, wo_a, n_groups, o_lora_rank)
+    if num_tokens == 0:  # the quantizer takes no empty input
+        want_codes = torch.empty_like(z, dtype=torch.float8_e4m3fn)
+        want_scales = z.new_empty((0, z.shape[1] // 32), dtype=torch.uint8)
+    else:
+        want_codes, want_scales = mxfp8_e4m3_quantize(z)
+    assert codes.dtype == want_codes.dtype and codes.shape == want_codes.shape
+    assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+    assert scales.shape == want_scales.shape
+    assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8))
+
+    # a weight AITER's GEMMs do not run (no preshuffled copy): nothing launched
+    stock = SimpleNamespace(weight=w, weight_scale=w_scale, weight_preshuffled=None)
+    assert rocm_mxfp8_wo_a_bmm_mxfp8(a, a_scale, stock, n_groups, o_lora_rank) is None
+
+
+@requires_gfx950
 @pytest.mark.parametrize("extra_len", [0, 1, 31, 32, 33, 63, 64, 65])
 @torch.inference_mode()
 def test_sparse_attn_decode_gfx950_outer64_boundaries(
