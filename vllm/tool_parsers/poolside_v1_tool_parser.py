@@ -360,13 +360,12 @@ class PoolsideV1ToolParser(ToolParser):
                     self._current_tool_name, key, request.tools
                 )
 
-                if allowed == {"string"}:
+                if (
+                    allowed == {"string"}
+                    and key not in self._seen_keys[self.current_tool_id]
+                ):
                     # String-only type: stream incrementally
                     self._buffer = self._buffer[len(self.arg_val_start) :]
-
-                    if key in self._seen_keys[self.current_tool_id]:
-                        self._pending_key = None
-                        continue
 
                     self._seen_keys[self.current_tool_id].add(key)
                     key_json = json.dumps(key, ensure_ascii=False)
@@ -384,6 +383,7 @@ class PoolsideV1ToolParser(ToolParser):
 
                 # Other types, including nullable strings: wait for the
                 # complete value, since e.g. "null" is not a string prefix.
+                # Duplicate keys take this path too so their value is consumed.
                 val_end = self._buffer.find(self.arg_val_end)
                 if val_end == -1:
                     break
