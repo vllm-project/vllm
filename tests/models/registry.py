@@ -655,6 +655,8 @@ _EMBEDDING_EXAMPLE_MODELS = {
         hf_overrides={"architectures": ["BertSpladeSparseEmbeddingModel"]},
     ),
     "BgeM3EmbeddingModel": _HfExamplesInfo("BAAI/bge-m3"),
+    "DebertaModel": _HfExamplesInfo("microsoft/deberta-base"),
+    "DebertaV2Model": _HfExamplesInfo("microsoft/deberta-v3-xsmall"),
     "DeepseekV3BidirectionalModel": _HfExamplesInfo(
         "ai-sage/Giga-Embeddings-instruct-10B-A1.8B-0826",
         trust_remote_code=True,
@@ -777,6 +779,7 @@ _REWARD_EXAMPLE_MODELS = {
 
 _TOKEN_CLASSIFICATION_EXAMPLE_MODELS = {
     "BertForTokenClassification": _HfExamplesInfo("vllm/NeuroBERT-NER"),
+    "Gliner2ForSchemaExtraction": _HfExamplesInfo("fastino/GLiNER2.5-Decide"),
     "ModernBertForTokenClassification": _HfExamplesInfo(
         "vllm/electrical-ner-ModernBERT-base"
     ),
@@ -803,6 +806,9 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
             "d3-lite": "vllm-sr/d3-lite",
         },
         max_model_len=4096,
+    ),
+    "DebertaV2ForSequenceClassification": _HfExamplesInfo(
+        "cross-encoder/nli-deberta-v3-base"
     ),
     "GPT2ForSequenceClassification": _HfExamplesInfo(
         "vllm/sentiment-polish-gpt2-small"
@@ -2046,6 +2052,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
 
 _TRANSFORMERS_BACKEND_MODELS = {
     "TransformersEmbeddingModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
+    "TransformersForTokenClassification": _HfExamplesInfo("fastino/GLiNER2.5-Decide"),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "vllm/xlm-roberta-base-language-detection",
     ),
