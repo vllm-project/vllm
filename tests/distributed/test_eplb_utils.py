@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,11 +14,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import vllm.config.parallel as parallel_config_module
+import vllm.distributed.eplb.async_worker as async_worker
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -30,9 +34,10 @@ from vllm.distributed.eplb.policy import (
 )
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
+    PackedTransfer,
     TransferMetadata,
 )
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import GroupCoordinator, get_world_group
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
@@ -515,6 +520,101 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
             rearrange_steps.append(step)
 
     assert rearrange_steps == [0, last_commit_step + interval]
+
+
+@pytest.mark.parametrize(
+    "layers, moved, commits",
+    [
+        pytest.param([3, 5], [], {1: (0, 3), 2: (1, 5)}, id="default-noop"),
+        pytest.param([5], [0, 1, 2, 4], {1: (0, 2), 10: (0, 5)}, id="late-rotation"),
+    ],
+)
+def test_packed_async_restart_after_last_commit(
+    dist_init, monkeypatch, layers, moved, commits
+):
+    release = threading.Semaphore(0)
+
+    class LocalPacked(TorchDistGlooStagedEplbCommunicator):
+        def __init__(self, group, backend, weights, buffer, **kwargs):
+            super().__init__(group.cpu_group)
+            self.buffer = buffer[0]
+
+        def prepare_packed(self, expert_weights, *, num_nodes):
+            self.supports_packed = num_nodes == 1
+
+        def execute_packed_plan(self, plan, expert_weights):
+            assert release.acquire(timeout=10)
+            for layer, src, peer, row in plan.sends:
+                assert peer == 0
+                self.buffer[row].copy_(expert_weights[layer][0][src])
+
+    class Rotate(AbstractEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            new = old_global_expert_indices.clone()
+            new[moved, :3] = new[moved, :3].roll(1, dims=1)
+            return new
+
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    ep_group = eplb_state_module.get_ep_group()
+    monkeypatch.setattr(ep_group, "device_group", ep_group.cpu_group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", get_world_group)
+    monkeypatch.setattr(async_worker, "get_eplb_group", get_world_group)
+    monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", LocalPacked)
+    config = EPLBConfig(window_size=13, step_interval=2, communicator="torch_gloo")
+    state = EplbState(ParallelConfig(eplb_config=config), torch.device("cpu"))
+    initial = torch.tensor([2, 0, 3, 1, 5, 4])
+    if moved:
+        state.policy = Rotate()
+    for count, model_config in zip(layers, _EPLB_TEST_MODEL_CONFIGS):
+        model = _EplbTestModel(6, 0)
+        model.num_local_physical_experts = 6
+        model.num_moe_layers = count
+        model.expert_weights = [[initial.clone()] for _ in range(count)]
+        state.add_model(model, model_config)
+        state.update_mapping(model_config, initial.repeat(count, 1))
+
+    models = list(state.model_states.values())
+    restart = max(commits)
+    history = torch.arange((restart + config.step_interval + 1) * 30).view(-1, 5, 6)
+    state.async_worker = threading.Thread(
+        target=async_worker.transfer_run_periodically, args=(state, None)
+    )
+    state.async_worker.start()
+    try:
+        for step, hits in enumerate(history):
+            if step in commits:
+                index, end = commits[step]
+                ms = models[index]
+                release.release()
+                deadline = time.monotonic() + 10
+                while ms.pending_result is None:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+                assert isinstance(ms.pending_result.transfer_metadata, PackedTransfer)
+                assert ms.pending_result.layer_idx == end - 1
+            for ms in models:
+                ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
+            state.step()
+            if step < restart:
+                assert state.expert_rearrangement_step == step
+            elif step < restart + config.step_interval:
+                assert state.expert_rearrangement_step == step - restart
+                assert not any(ms.rebalanced for ms in models)
+
+        assert all(ms.rebalanced for ms in models)
+        assert state.expert_load_window_step == len(history) % config.window_size
+        expected = history[-config.window_size :].sum(0)
+        for ms in models:
+            target = initial.repeat(ms.model.num_moe_layers, 1)
+            target[moved, :3] = torch.tensor([3, 2, 0])
+            weights = torch.stack([w[0] for w in ms.model.expert_weights])
+            assert torch.equal(weights, target)
+            assert torch.equal(ms.physical_to_logical_map, target)
+            assert torch.equal(ms.logical_to_physical_map[:, :, 0], target.argsort(1))
+            assert torch.equal(ms.last_expert_load, expected[: len(target)])
+    finally:
+        release.release()
+        state.stop_async_loop()
 
 
 def _overrun_warning_worker(rank: int, world_size: int, port: int):
