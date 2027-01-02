@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator
 from enum import Enum
+from itertools import islice
 
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
@@ -71,6 +72,15 @@ class RequestQueue(ABC):
     def __iter__(self) -> Iterator[Request]:
         """Iterate over the queue according to the policy."""
         pass
+
+    def first_n(self, n: int) -> list[Request]:
+        """Return up to the first `n` requests in queue order, without mutating.
+
+        The default walks the iterator, which is fine for deque-like queues.
+        Heap-backed queues override this so a bounded prefix never requires
+        copying or draining the whole heap. `n` is expected to be small.
+        """
+        return list(islice(iter(self), n))
 
 
 class FCFSRequestQueue(deque[Request], RequestQueue):
@@ -197,6 +207,10 @@ class PriorityRequestQueue(RequestQueue):
         while heap_copy:
             yield heapq.heappop(heap_copy)
 
+    def first_n(self, n: int) -> list[Request]:
+        """Return up to the first `n` requests in priority order."""
+        return heapq.nsmallest(n, self._heap)
+
 
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""
@@ -246,6 +260,9 @@ class TalliedRequestQueue(RequestQueue):
     def __iter__(self) -> Iterator[Request]:
         return iter(self._queue)
 
+    def first_n(self, n: int) -> list[Request]:
+        return self._queue.first_n(n)
+
 
 def create_request_queue(
     policy: SchedulingPolicy, tally: QueuedWorkloadTally | None = None
@@ -253,12 +270,12 @@ def create_request_queue(
     """Create request queue based on scheduling policy.
 
     With a tally, the queue reports the requests entering and leaving it.
+    The QueueSort policy selects the same FCFS deque or priority heap as before.
     """
-    queue: RequestQueue
-    if policy == SchedulingPolicy.PRIORITY:
-        queue = PriorityRequestQueue()
-    elif policy == SchedulingPolicy.FCFS:
-        queue = FCFSRequestQueue()
-    else:
+    if policy not in (SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY):
         raise ValueError(f"Unknown scheduling policy: {policy}")
+
+    from vllm.v1.core.sched.policies import create_queue_sort_policy
+
+    queue = create_queue_sort_policy(policy.value).create_request_queue()
     return queue if tally is None else TalliedRequestQueue(queue, tally)
