@@ -182,11 +182,25 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
     return JSONResponse(content={"message": "Weight transfer shut down"})
 
 
+async def _reject_if_sleeping(
+    raw_request: Request, action: str
+) -> JSONResponse | None:
+    engine = engine_client(raw_request)
+    if await engine.is_sleeping():
+        return JSONResponse(
+            content={"error": f"Cannot {action} while the engine is sleeping."},
+            status_code=HTTPStatus.BAD_REQUEST.value,
+        )
+    return None
+
+
 @router.post("/stage_weights")
 async def stage_weights(
     raw_request: Request,
     update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
 ):
+    if (response := await _reject_if_sleeping(raw_request, "stage weights")) is not None:
+        return response
     with weight_operation_metrics().record("stage"):
         await engine_client(raw_request).stage_weights(
             request=WeightTransferUpdateRequest(update_info=update_info)
@@ -196,6 +210,8 @@ async def stage_weights(
 
 @router.post("/start_weight_update")
 async def start_weight_update(raw_request: Request):
+    if (response := await _reject_if_sleeping(raw_request, "start weight update")) is not None:
+        return response
     with weight_operation_metrics().record("start"):
         await engine_client(raw_request).start_weight_update()
     return JSONResponse(content={"message": "Weight update started"})
@@ -203,6 +219,8 @@ async def start_weight_update(raw_request: Request):
 
 @router.post("/start_draft_weight_update")
 async def start_draft_weight_update(raw_request: Request):
+    if (response := await _reject_if_sleeping(raw_request, "start draft weight update")) is not None:
+        return response
     with weight_operation_metrics().record("start_draft"):
         await engine_client(raw_request).start_draft_weight_update()
     return JSONResponse(content={"message": "Draft weight update started"})
@@ -213,6 +231,8 @@ async def update_weights(
     raw_request: Request,
     update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
 ):
+    if (response := await _reject_if_sleeping(raw_request, "update weights")) is not None:
+        return response
     with weight_operation_metrics().record("update"):
         await engine_client(raw_request).update_weights(
             request=WeightTransferUpdateRequest(update_info=update_info)

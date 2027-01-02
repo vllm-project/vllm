@@ -1287,6 +1287,17 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        method_name = method if isinstance(method, str) else method.__name__
+        if self.model_executor.is_sleeping and method_name in (
+            "start_weight_update",
+            "start_draft_weight_update",
+            "update_weights",
+            "stage_weights",
+        ):
+            raise RuntimeError(
+                f"Cannot call {method_name} while the engine is sleeping. "
+                "Wake up the engine before updating weights."
+            )
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def set_weight_version(
