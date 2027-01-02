@@ -43,6 +43,10 @@ class SpanAttributes:
     GEN_AI_LATENCY_TIME_IN_MODEL_DECODE = "gen_ai.latency.time_in_model_decode"
     GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE = "gen_ai.latency.time_in_model_inference"
 
+    # Phase child spans of llm_request
+    VLLM_PREEMPTED = "vllm.preempted"
+    VLLM_PREFILL_RECOMPUTE = "vllm.prefill.recompute"
+
 
 class LoadingSpanAttributes:
     """Custom attributes for code-level tracing (file, line number)."""

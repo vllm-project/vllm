@@ -30,6 +30,7 @@ from vllm.tracing import (
     extract_trace_context,
     instrument_manual,
 )
+from vllm.tracing.request_phases import new_phase_events, trace_request_phases
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import (
@@ -766,6 +767,8 @@ class OutputProcessor:
             collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
         )
+        if self.tracing_enabled and req_state.stats is not None:
+            req_state.stats.phase_events = new_phase_events()
         self.request_states[request_id] = req_state
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
@@ -863,6 +866,7 @@ class OutputProcessor:
                         engine_core_output,
                         FinishReason.ERROR,
                         iteration_stats,
+                        engine_core_timestamp,
                     )
                 continue
 
@@ -985,7 +989,11 @@ class OutputProcessor:
                         reqs_to_abort.append(req_id)
 
                     self._record_finished(
-                        req_state, engine_core_output, finish_reason, iteration_stats
+                        req_state,
+                        engine_core_output,
+                        finish_reason,
+                        iteration_stats,
+                        engine_core_timestamp,
                     )
 
         return OutputProcessorOutput(
@@ -1035,11 +1043,14 @@ class OutputProcessor:
         engine_core_output: EngineCoreOutput,
         finish_reason: FinishReason,
         iteration_stats: IterationStats | None,
+        engine_core_timestamp: float | None,
     ) -> None:
         """Record the per-request stats and trace of a finished request."""
         self._update_stats_from_finished(req_state, finish_reason, iteration_stats)
         if self.tracing_enabled:
-            self.do_tracing(engine_core_output, req_state, iteration_stats)
+            self.do_tracing(
+                engine_core_output, req_state, iteration_stats, engine_core_timestamp
+            )
 
     def _update_admission_stats(self) -> None:
         if self.admission_stats is not None:
@@ -1053,12 +1064,19 @@ class OutputProcessor:
         engine_core_output: EngineCoreOutput,
         req_state: RequestState,
         iteration_stats: IterationStats | None,
+        engine_core_timestamp: float | None,
     ) -> None:
         assert req_state.stats is not None
         assert iteration_stats is not None
+        assert engine_core_timestamp is not None
 
         metrics = req_state.stats
         arrival_time_ns = int(metrics.arrival_time * 1e9)
+        clock_offset = iteration_stats.iteration_timestamp - engine_core_timestamp
+        if metrics.phase_events:
+            # Earlier input chunks of a streaming session precede this arrival.
+            first_phase_ns = int((metrics.phase_events[0][1] + clock_offset) * 1e9)
+            arrival_time_ns = min(arrival_time_ns, first_phase_ns)
         trace_context = extract_trace_context(engine_core_output.trace_headers)
         prompt_length = length_from_prompt_token_ids_or_embeds(
             req_state.prompt_token_ids, req_state.prompt_embeds
@@ -1102,13 +1120,20 @@ class OutputProcessor:
         if req_state.n:
             attributes[SpanAttributes.GEN_AI_REQUEST_N] = req_state.n
 
-        instrument_manual(
+        context = instrument_manual(
             span_name="llm_request",
             start_time=arrival_time_ns,
             attributes=attributes,
             context=trace_context,
             kind=SpanKind.SERVER,
         )
+        if context is not None and metrics.phase_events:
+            trace_request_phases(
+                context,
+                metrics.phase_events,
+                metrics.last_token_ts,
+                clock_offset,
+            )
 
     def _update_stats_from_output(
         self,

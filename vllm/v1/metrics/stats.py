@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import enum
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -271,6 +272,16 @@ class SchedulerStats:
     perf_stats: PerfStats | None = None
 
 
+class RequestPhaseEvent(enum.IntEnum):
+    QUEUED = 1
+    SCHEDULED = 2
+    PREEMPTED = 3
+    # First output after SCHEDULED: the end of a (re)prefill.
+    FIRST_OUTPUT = 4
+    # Last output of the request, or of one input chunk of a streaming session.
+    FINISHED = 5
+
+
 @dataclass(slots=True)
 class RequestStateStats:
     """Stats that need to be tracked across delta updates."""
@@ -289,6 +300,9 @@ class RequestStateStats:
 
     # first token latency
     first_token_latency: float = 0.0
+
+    # (event, engine core timestamp) in order, recorded only when tracing.
+    phase_events: list[tuple[RequestPhaseEvent, float]] | None = None
 
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
@@ -581,6 +595,15 @@ class IterationStats:
                 lora_name,
             )
 
+        phase_events = req_stats.phase_events
+        if phase_events:
+            if phase_events[-1][0] == RequestPhaseEvent.SCHEDULED:
+                phase_events.append(
+                    (RequestPhaseEvent.FIRST_OUTPUT, engine_core_timestamp)
+                )
+            if output.finish_reason is not None:
+                phase_events.append((RequestPhaseEvent.FINISHED, engine_core_timestamp))
+
         # Process the batch-level "new tokens" engine core event
         if is_prefilling:
             req_stats.first_token_ts = engine_core_timestamp
@@ -602,17 +625,25 @@ class IterationStats:
         # Avoid circular dependency
         from vllm.v1.engine import EngineCoreEventType
 
+        phase_events = req_stats.phase_events
         for event in events:
             if event.type == EngineCoreEventType.QUEUED:
+                phase = RequestPhaseEvent.QUEUED
                 req_stats.queued_ts = event.timestamp
                 lora_states.request_waiting(req_id, lora_name)
             elif event.type == EngineCoreEventType.SCHEDULED:
+                phase = RequestPhaseEvent.SCHEDULED
                 if req_stats.scheduled_ts == 0.0:  # ignore preemptions
                     req_stats.scheduled_ts = event.timestamp
                 lora_states.request_running(req_id, lora_name)
             elif event.type == EngineCoreEventType.PREEMPTED:
+                phase = RequestPhaseEvent.PREEMPTED
                 req_stats.num_preemptions += 1
                 lora_states.request_waiting(req_id, lora_name)
+            else:
+                continue
+            if phase_events is not None:
+                phase_events.append((phase, event.timestamp))
 
     def update_from_finished_request(
         self,

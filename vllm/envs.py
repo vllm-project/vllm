@@ -320,6 +320,7 @@ if TYPE_CHECKING:
     VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY: bool = False
     VLLM_CUSTOM_SCOPES_FOR_PROFILING: bool = False
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
+    VLLM_TRACE_MAX_PHASE_SPANS: int = 128
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str | None = None
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
@@ -2290,6 +2291,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Add optional nvtx scopes for profiling, disable to avoid overheads
     "VLLM_NVTX_SCOPES_FOR_PROFILING": lambda: bool(
         int(os.getenv("VLLM_NVTX_SCOPES_FOR_PROFILING", "0"))
+    ),
+    # Maximum number of phase spans (vllm.queue, vllm.prefill, vllm.decode)
+    # traced per request. A long streaming-input session has its phases past
+    # this limit merged into one last span. 0 turns phase spans off.
+    "VLLM_TRACE_MAX_PHASE_SPANS": lambda: int(
+        os.getenv("VLLM_TRACE_MAX_PHASE_SPANS", "128")
     ),
     # Represent block hashes in KV cache events as 64-bit integers instead of
     # raw bytes. Defaults to True for backward compatibility.
