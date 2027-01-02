@@ -257,6 +257,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def _supports_batch_invariance():
         return True
 
+    @classmethod
+    def _supports_asymmetric_block_shape(cls) -> bool:
+        return cls is TritonExperts
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -474,6 +478,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             )
             if self.quant_config.use_fp8_w8a8
             and self.block_shape == [128, 128]
+            and self.w2_block_shape == [128, 128]
             and not get_config()
             else None
         )
@@ -586,6 +591,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
             and self.block_shape == [128, 128]
+            and self.w2_block_shape == [128, 128]
             and lora is None
             and not is_deep_gemm_e8m0_used()
         ):
@@ -641,14 +647,27 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 a2_quant_scale,
                 self.quant_dtype,
                 self.per_act_token_quant,
-                self.block_shape,
+                self.w2_block_shape,
                 quantization_emulation=self.quantization_emulation,
             )
 
+        w2_block_shape = self.w2_block_shape
         if use_sorted_a:
             assert tma_down_config is not None
             down_config = {
                 **tma_down_config,
+                "BLOCK_SIZE_M": config["BLOCK_SIZE_M"],
+            }
+        elif w2_block_shape != self.block_shape:
+            down_config = {
+                **try_get_optimal_moe_config(
+                    w1.size(),
+                    w2.size(),
+                    top_k_num,
+                    self.quant_config.config_name(hidden_states.dtype),
+                    num_tokens,
+                    block_shape=w2_block_shape,
+                ),
                 "BLOCK_SIZE_M": config["BLOCK_SIZE_M"],
             }
         else:
@@ -674,7 +693,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             use_int4_w4a16=self.quant_config.use_int4_w4a16,
             per_channel_quant=self.per_act_token_quant,
             per_out_ch_quant=self.per_out_ch_quant,
-            block_shape=self.block_shape,
+            block_shape=w2_block_shape,
             B_bias=self.w2_bias,
             A_is_sorted=use_sorted_a,
         )
