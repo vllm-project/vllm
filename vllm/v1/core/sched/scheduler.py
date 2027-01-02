@@ -116,6 +116,13 @@ class Scheduler(SchedulerInterface):
         collect_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
+        self._replayssm_history = None
+        extra = vllm_config.additional_config
+        if isinstance(extra, dict) and extra.get("auto_replayssm") is True:
+            from vllm.v1.core.replayssm_layout import LoadHistory, profile_path
+
+            if path := profile_path(vllm_config):
+                self._replayssm_history = LoadHistory(path)
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
@@ -1007,6 +1014,20 @@ class Scheduler(SchedulerInterface):
                     if (
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
+                    ):
+                        break
+
+                    # The pending verification may finish this request. Wait
+                    # before preempting another request for an extra slot.
+                    if (
+                        request.num_output_placeholders > 0
+                        and self.num_spec_tokens == 1
+                        and not request.resumable
+                        and self.vllm_config.cache_config.replayssm_groups
+                        and request.num_computed_tokens
+                        + num_new_tokens
+                        + self.num_lookahead_tokens
+                        > request.num_prompt_tokens + request.max_tokens
                     ):
                         break
 
@@ -3585,6 +3606,8 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if history := self._replayssm_history:
+                history.peak = max(history.peak, len(self.requests))
             if self.spec_decode_metrics_level != "none":
                 request.pending_spec_decode_steps = []
             if self.connector is not None:
@@ -3730,6 +3753,20 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self._free_request_blocks(request)
         del self.requests[request.request_id]
+        if history := self._replayssm_history:
+            if (
+                request.status
+                in (
+                    RequestStatus.FINISHED_STOPPED,
+                    RequestStatus.FINISHED_LENGTH_CAPPED,
+                )
+                and request.num_output_tokens
+            ):
+                history.samples.append(
+                    (request.num_prompt_tokens, request.num_output_tokens, history.peak)
+                )
+            if not self.requests:
+                history.peak = 0
         self._kv_transfer_req_ids.discard(request.request_id)
 
     @property
@@ -4052,6 +4089,8 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if history := self._replayssm_history:
+            history.save()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.ec_event_publisher:

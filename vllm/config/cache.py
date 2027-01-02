@@ -208,6 +208,10 @@ class CacheConfig:
     Accepts None (meaning "use default"). After construction, always int."""
     user_specified_block_size: bool = field(default=False, init=False)
     """Whether block_size was explicitly provided. Derived automatically."""
+
+    replayssm_groups: int = field(default=0, init=False)
+    """State groups selected by the ReplaySSM planner. Zero uses default grouping."""
+
     kv_cache_layout: str | None = field(default=None, init=False)
     """Resolved physical KV cache layout name (a `KVCacheLayout` member).
 
@@ -492,6 +496,7 @@ class CacheConfig:
             "skip_page_size_padded",
             "user_specified_block_size",
             "resolved_kv_cache_dtype_per_layer",
+            "replayssm_groups",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
