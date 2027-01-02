@@ -281,6 +281,8 @@ steps:
   - tests/distributed/
   - tests/v1/shutdown
   - tests/v1/worker/test_worker_memory_snapshot.py
+  - vllm/v1/conf_compute_utils.py
+  - tests/v1/worker/test_conf_compute_streams.py
   - vllm/entrypoints/rl/
   - vllm/config/weight_transfer.py
   - vllm/model_executor/model_loader/reload/
@@ -292,6 +294,7 @@ steps:
   - TP_SIZE=2 torchrun --nproc-per-node=2 tests/distributed/test_torchrun_inproc_weight_transfer.py
   - CUDA_VISIBLE_DEVICES=0,1 pytest -v -s tests/v1/shutdown
   - pytest -v -s tests/v1/worker/test_worker_memory_snapshot.py
+  - pytest -v -s tests/v1/worker/test_conf_compute_streams.py -m 'distributed(num_gpus=2)'
   mirror:
     amd:
       automatic_shard: true
