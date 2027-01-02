@@ -171,17 +171,21 @@ class SdsaPagesMetadata(AttentionMetadata):
     caches' kernel pages have different ids: vLLM maps each cache's table to
     its own kernel pages, its builder derives the slots from that table
     (`kernel_page_slots`), and the core maps the indexer's selected keys to
-    its slots with its own pages."""
+    its slots with its own pages. `common` is the batch it was built for:
+    draft decode steps advance its lengths in place
+    (`update_draft_decode_metadata`)."""
 
     num_actual_tokens: int
     max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    common: CommonAttentionMetadata
 
 
 class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
     # CUDA graphs for pure-decode steps, speculative ones included.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update = True
 
     # AttentionMetadataBuilder declares __init__ abstract.
     def __init__(
@@ -283,7 +287,12 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=self.kernel_page_slots(common_attn_metadata),
+            common=common_attn_metadata,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        # Its slots are a view of self.slots, which this rewrites.
+        self.kernel_page_slots(metadata.common)
 
 
 @dataclass
@@ -364,6 +373,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # Not under DCP, nor with the fused decode selector, whose builds draw
+        # new sample offsets on the host.
+        self.supports_draft_decode_metadata_update = (
+            self.dcp_world == 1 and self.sdsa_config.fused("decode") is False
+        )
         # The step's prefill core serves every SDSA layer, an MTP head's too:
         # if any core is NVFP4, the token core, the one NVFP4 takes.
         core_dtypes = sdsa_core_cache_dtypes(config)
@@ -491,6 +505,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[table_rows],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             num_decodes=num_decodes,
             decode_rows=rows,
             table_rows=table_rows,
@@ -506,6 +521,26 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             sample_offsets=self.sample_offsets,
             prefill=prefill,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        """Redo build()'s device writes for the batch's advanced lengths: with
+        no request on the fused selector, `dense_lens` are the lengths."""
+        assert isinstance(metadata, SdsaIndexerMetadata)
+        # The speculator calls this only when supported, on its uniform draft
+        # decode steps.
+        assert (
+            self.supports_draft_decode_metadata_update
+            and metadata.prefill is None
+            and isinstance(metadata.table_rows, slice)
+        ), (
+            "SDSA updates draft decode metadata in place only for decodes of "
+            "equal lengths on the dense selector"
+        )
+        super().update_draft_decode_metadata(metadata)
+        assert metadata.dense_lens is not None
+        metadata.dense_lens.copy_(metadata.common.seq_lens[: metadata.num_decodes])
+        tokens = metadata.token_requests
+        torch.arange(len(tokens), out=tokens).floor_divide_(metadata.decode_rows)
 
     def _dcp_row_lengths(self, lengths: torch.Tensor, rows: int) -> torch.Tensor:
         """Rows of `rows`-token requests of `lengths` keys: each row's local
@@ -633,6 +668,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             max_query_len=common.max_query_len,
             block_table=common.block_table_tensor[:num_reqs],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             table_rows=slice(None, num_reqs),
             num_decodes=groups,
             decode_rows=rows,

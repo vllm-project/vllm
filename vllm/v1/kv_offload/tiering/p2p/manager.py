@@ -1503,7 +1503,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         _SHUTDOWN_DRAIN_TIMEOUT_S elapses: the engine is exiting, and a
         wedged peer must not hang shutdown.
         """
-        ids = [tid for s in self._sessions.values() for tid in s._server._inflight]
+        ids = [tid for s in self._sessions.values() for tid in s.inflight_transfer_ids]
         ids.extend(self._retained)
         if not ids:
             return

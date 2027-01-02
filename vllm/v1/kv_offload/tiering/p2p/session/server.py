@@ -608,14 +608,7 @@ class ServerRole:
                 req_id=f"p2p:{self._peer_id}:{kv_request_id}:fetch{self._lookup_id_counter}"
             )
             parent.on_new_request(fetch.ctx)
-            keys = list(rnd.demanded)
-        else:
-            keys = [
-                key for key in rnd.demanded if not parent.is_landing(key, fetch.ctx)
-            ]
-            if not keys:
-                return
-        claim = parent.claim_hits(keys, fetch.ctx)
+        claim = parent.claim_hits(list(rnd.demanded), fetch.ctx)
         job = claim.job
         if claim.missing_keys or claim.rejected_keys:
             if job is not None:
@@ -1037,6 +1030,11 @@ class ServerRole:
     def has_inflight_transfers(self) -> bool:
         """True if any outbound store transfer is still in flight."""
         return bool(self._inflight)
+
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        """Snapshot of transfer IDs currently in flight."""
+        return tuple(self._inflight)
 
     # ------------------------------------------------------------------
     # Internal — inflight bookkeeping
