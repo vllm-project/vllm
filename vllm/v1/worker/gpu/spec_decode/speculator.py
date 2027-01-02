@@ -3,6 +3,7 @@
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -64,6 +65,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.execution_observer import ExecutionObserverManager
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
@@ -111,6 +113,12 @@ class BaseSpeculator(ABC):
     # Per request state, how many of its draft slots hold a draft; None when
     # `propose` always drafts every slot.
     num_drafted_per_req: torch.Tensor | None = None
+    # Shared worker-side execution observer manager attached by GPUModelRunner.
+    execution_observer: "ExecutionObserverManager | None" = None
+
+    def _suppress_execution_observer(self) -> AbstractContextManager[None]:
+        observer = self.execution_observer
+        return observer.suppress() if observer is not None else nullcontext()
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:

@@ -422,6 +422,26 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
             )
+            observer = self.execution_observer
+            if not dummy_run and observer is not None and observer.enabled:
+                observer.emit_forward_begin(
+                    model_role="draft",
+                    mode=prefill_batch_desc.cg_mode,
+                    phase="draft_prefill",
+                    speculative_method=self.method,
+                    draft_step=0,
+                    num_reqs=num_reqs,
+                    valid_rows=total_expanded,
+                    total_rows=num_tokens,
+                    request_ids=tuple(input_batch.req_ids[:num_reqs]),
+                    input_ids=self.expanded_input_ids[:num_tokens],
+                    inputs_embeds=None,
+                    positions=self.expanded_positions[:num_tokens],
+                    seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
+                    query_offsets=self.input_buffers.query_start_loc[
+                        : num_reqs_padded + 1
+                    ],
+                )
             if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.prefill_cudagraph_manager is not None
                 self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
@@ -449,6 +469,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             draft_seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run=dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]

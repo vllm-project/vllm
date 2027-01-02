@@ -198,6 +198,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def capture(self) -> None:
+        with self._suppress_execution_observer():
+            self._capture()
+
+    def _capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)
         # Padded sample rows must not scatter into a live request during capture.
         self.sample_indices.zero_()
@@ -784,6 +788,28 @@ class DFlashSpeculator(DraftModelSpeculator):
         # DFlash processes all speculative tokens in one forward pass,
         # so the real token count is num_query_tokens.
         self._prepare_eplb_forward(num_query_tokens)
+
+        observer = self.execution_observer
+        if not dummy_run and observer is not None and observer.enabled:
+            num_reqs_padded = batch_desc.num_reqs or num_reqs
+            observer.emit_forward_begin(
+                model_role="draft",
+                mode=batch_desc.cg_mode,
+                phase="draft_query",
+                speculative_method=self.method,
+                draft_step=None,
+                num_reqs=num_reqs,
+                valid_rows=num_query_tokens,
+                total_rows=num_tokens_padded,
+                request_ids=tuple(input_batch.req_ids[:num_reqs]),
+                input_ids=self.input_buffers.input_ids[:num_tokens_padded],
+                inputs_embeds=None,
+                positions=self.input_buffers.positions[:num_tokens_padded],
+                seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
+                query_offsets=self.input_buffers.query_start_loc[: num_reqs_padded + 1],
+                is_padding=self.input_buffers.is_padding[:num_tokens_padded],
+                num_draft_steps=self.num_speculative_steps,
+            )
 
         if is_full_cudagraph:
             assert self.cudagraph_manager is not None

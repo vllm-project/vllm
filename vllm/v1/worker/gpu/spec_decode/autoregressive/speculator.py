@@ -143,6 +143,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.decode_cudagraph_manager.release_graphs()
 
     def capture(self) -> None:
+        with self._suppress_execution_observer():
+            self._capture()
+
+    def _capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")
         self.last_token_indices.zero_()
         # As in dummy runs, -1 keeps draft steps from writing KV through a
@@ -200,6 +204,39 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
+    def _emit_decode_forward_begin(
+        self,
+        *,
+        num_reqs: int,
+        num_reqs_padded: int,
+        num_tokens_padded: int,
+        mode: CUDAGraphMode,
+        request_ids: tuple[str, ...],
+        draft_step: int | None,
+        phase: str = "draft_decode",
+        num_draft_steps: int | None = None,
+    ) -> None:
+        observer = self.execution_observer
+        if observer is None or not observer.enabled:
+            return
+        observer.emit_forward_begin(
+            model_role="draft",
+            mode=mode,
+            phase=phase,  # type: ignore[arg-type]
+            speculative_method=self.method,
+            draft_step=draft_step,
+            num_reqs=num_reqs,
+            valid_rows=num_reqs,
+            total_rows=num_tokens_padded,
+            request_ids=request_ids,
+            input_ids=self.input_buffers.input_ids[:num_tokens_padded],
+            inputs_embeds=None,
+            positions=self.input_buffers.positions[:num_tokens_padded],
+            seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
+            query_offsets=self.input_buffers.query_start_loc[: num_reqs_padded + 1],
+            num_draft_steps=num_draft_steps,
+        )
+
     def _run_multi_step_decode(
         self,
         input_batch: InputBatch,
@@ -210,6 +247,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor,
         is_profile: bool,
         num_speculative_steps: int,
+        *,
+        dummy_run: bool = False,
     ) -> None:
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
@@ -247,6 +286,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         if self.early_exit is not None:
             self.early_exit.begin_propose(num_speculative_steps)
         self.on_multi_step_decode_begin(num_reqs)
+        observer = self.execution_observer
+        request_ids = (
+            tuple(input_batch.req_ids[:num_reqs])
+            if not dummy_run and observer is not None and observer.enabled
+            else None
+        )
         multi_step_decode_fn = (
             self._run_fused_multi_step_decode
             if self.supports_decode_metadata_update
@@ -259,6 +304,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             num_tokens_across_dp,
             seq_lens_cpu_upper_bound,
             num_speculative_steps,
+            request_ids=request_ids,
         )
         self.on_multi_step_decode_end(num_reqs)
 
@@ -270,6 +316,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         seq_lens_cpu_upper_bound: torch.Tensor,
         num_speculative_steps: int,
+        *,
+        request_ids: tuple[str, ...] | None = None,
     ) -> None:
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -297,6 +345,15 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 )
 
             self.current_draft_step.fill_(step)
+            if request_ids is not None:
+                self._emit_decode_forward_begin(
+                    num_reqs=num_reqs,
+                    num_reqs_padded=batch_desc.num_reqs or num_reqs,
+                    num_tokens_padded=batch_desc.num_tokens,
+                    mode=batch_desc.cg_mode,
+                    request_ids=request_ids,
+                    draft_step=step,
+                )
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.decode_cudagraph_manager is not None
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
@@ -319,10 +376,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         seq_lens_cpu_upper_bound: torch.Tensor,
         num_speculative_steps: int,
+        *,
+        request_ids: tuple[str, ...] | None = None,
     ) -> None:
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             self._map_kernel_block_tables()
             assert self.decode_cudagraph_manager is not None
+            if request_ids is not None:
+                self._emit_decode_forward_begin(
+                    num_reqs=num_reqs,
+                    num_reqs_padded=batch_desc.num_reqs or num_reqs,
+                    num_tokens_padded=batch_desc.num_tokens,
+                    mode=batch_desc.cg_mode,
+                    request_ids=request_ids,
+                    draft_step=None,
+                    phase="draft_decode_fused",
+                    num_draft_steps=max(num_speculative_steps - 1, 0),
+                )
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
 
@@ -354,6 +424,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             num_tokens_across_dp,
             batch_desc.cg_mode,
             num_speculative_steps,
+            request_ids=request_ids,
+            num_reqs_padded=batch_desc.num_reqs or num_reqs,
         )
 
     def _fused_multi_step_decode(
@@ -365,6 +437,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
+        *,
+        request_ids: tuple[str, ...] | None = None,
+        num_reqs_padded: int | None = None,
     ) -> None:
         if self.early_exit is not None and torch.cuda.is_current_stream_capturing():
             # Draft early exit requires draft steps that advance their positions,
@@ -401,6 +476,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 num_speculative_steps,
                 update_metadata=self.advance_draft_positions or step == 1,
                 step=step,
+                request_ids=request_ids,
+                num_reqs_padded=num_reqs_padded,
             )
 
     def _fused_decode_step(
@@ -414,6 +491,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_speculative_steps: int,
         update_metadata: bool,
         step: int | None = None,
+        *,
+        request_ids: tuple[str, ...] | None = None,
+        num_reqs_padded: int | None = None,
     ) -> None:
         """One draft step of the fused decode for the whole batch.
 
@@ -433,6 +513,15 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         if step is not None:
             self.current_draft_step.fill_(step)
+        if request_ids is not None:
+            self._emit_decode_forward_begin(
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded or num_reqs,
+                num_tokens_padded=num_tokens_padded,
+                mode=cudagraph_runtime_mode,
+                request_ids=request_ids,
+                draft_step=step,
+            )
         self._decode(
             num_reqs,
             num_tokens_padded,

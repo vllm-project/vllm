@@ -142,6 +142,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.execution_observer import (
+    NULL_EXECUTION_OBSERVER,
+    ExecutionObserver,
+    ExecutionObserverHandle,
+    ExecutionObserverManager,
+)
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -223,6 +229,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    execution_observer: ExecutionObserverManager = NULL_EXECUTION_OBSERVER
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -329,6 +337,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             use_dense_all_token_ids=use_dense_all_token_ids,
         )
 
+        # Optional worker-side execution metadata observer (zero-overhead when idle).
+        self.execution_observer = ExecutionObserverManager()
+
         # Speculative decoding.
         self.speculator = None
         self.use_aux_hidden_state_outputs = False
@@ -337,6 +348,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator = init_speculator(
                     self.vllm_config, self.device, self.req_states
                 )
+                self.speculator.execution_observer = self.execution_observer
 
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
@@ -651,6 +663,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not isinstance(speculator, DraftModelSpeculator):
             return None
         return speculator.model
+
+    def register_execution_observer(
+        self, observer: ExecutionObserver
+    ) -> ExecutionObserverHandle:
+        """Register an observer for target and draft execution metadata."""
+        if self.execution_observer is NULL_EXECUTION_OBSERVER:
+            self.execution_observer = ExecutionObserverManager()
+            speculator = getattr(self, "speculator", None)
+            if speculator is not None:
+                speculator.execution_observer = self.execution_observer
+        return self.execution_observer.register(observer)
+
+    def unregister_execution_observer(
+        self, observer_or_handle: ExecutionObserver | ExecutionObserverHandle
+    ) -> bool:
+        """Unregister a previously registered execution observer or handle."""
+        if self.execution_observer is NULL_EXECUTION_OBSERVER:
+            return False
+        return self.execution_observer.unregister(observer_or_handle)
 
     @contextmanager
     def draft_context(self) -> Generator[None]:
@@ -1047,12 +1078,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras = (
                 self.lora_config.max_loras if self.lora_config is not None else 0
             )
-        with self.maybe_dummy_run_with_lora(
-            self.lora_config,
-            num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
-            num_sampled_tokens=None,
-            remove_lora=True,
-            num_active_loras=num_active_loras,
+        with (
+            self.execution_observer.suppress(),
+            self.maybe_dummy_run_with_lora(
+                self.lora_config,
+                num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
+                num_sampled_tokens=None,
+                remove_lora=True,
+                num_active_loras=num_active_loras,
+            ),
         ):
             # Execute the model.
             self.execute_model(
@@ -1115,7 +1149,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
-            with self.draft_context():
+            with self.execution_observer.suppress(), self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
                     attn_metadata=attn_metadata,
@@ -1283,7 +1317,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
-        with freeze_gc_for_cudagraph_capture():
+        with self.execution_observer.suppress(), freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -1383,6 +1417,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.prompt_logprobs_worker is not None:
             self.prompt_logprobs_worker.remove_request(req_id)
         self.lora_state.remove_request(req_id)
+        if self.execution_observer.has_pending_proposals:
+            self.execution_observer.on_request_removed(req_id)
         return True
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -2323,6 +2359,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        if not dummy_run and self.execution_observer.enabled:
+            self.execution_observer.emit_target_forward_begin(
+                input_batch=input_batch,
+                model_inputs=model_inputs,
+                mode=batch_desc.cg_mode,
+                speculative_method=(
+                    self.speculative_config.method
+                    if self.speculative_config is not None
+                    else None
+                ),
+            )
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2491,6 +2539,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if (
+            self.execution_observer.enabled
+            and input_batch.num_draft_tokens > 0
+            and self.rejection_sampler is not None
+        ):
+            self.execution_observer.emit_verification_end(
+                input_batch=input_batch,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
+                speculative_method=(
+                    self.speculative_config.method
+                    if self.speculative_config is not None
+                    else None
+                ),
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2635,6 +2699,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.draft_early_exit.record_num_drafted(
                     input_batch.idx_mapping, num_spec_tokens
                 )
+            if (
+                self.execution_observer.enabled
+                and num_spec_tokens > 0
+                and not getattr(self.speculator, "context_kv_only", False)
+            ):
+                self.execution_observer.emit_proposal_end(
+                    input_batch=input_batch,
+                    draft_tokens=draft_tokens[:, :num_spec_tokens],
+                    num_drafted_per_req=self.speculator.num_drafted_per_req,
+                    speculative_method=(
+                        self.speculative_config.method
+                        if self.speculative_config is not None
+                        else None
+                    ),
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
@@ -2760,6 +2839,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             BreakableCUDAGraphWrapper.clear_all_graphs()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
+        self.execution_observer.clear()
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None

@@ -124,6 +124,10 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         )
 
     def capture(self) -> None:
+        with self._suppress_execution_observer():
+            self._capture()
+
+    def _capture(self) -> None:
         logger.info("Capturing model for multi-module MTP speculator...")
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
@@ -262,8 +266,38 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
 
         self._prepare_eplb_forward(num_tokens)
 
+        observer = self.execution_observer
+        observe = not dummy_run and observer is not None and observer.enabled
+        request_ids = tuple(input_batch.req_ids[:num_reqs]) if observe else None
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert self.cudagraph_manager is not None
+            if observe:
+                assert observer is not None
+                observer.emit_forward_begin(
+                    model_role="draft",
+                    mode=batch_desc.cg_mode,
+                    phase="draft_multi_step",
+                    speculative_method=self.method,
+                    draft_step=None,
+                    num_reqs=num_reqs,
+                    valid_rows=num_tokens,
+                    total_rows=batch_desc.num_tokens,
+                    request_ids=request_ids,
+                    input_ids=self.input_buffers.input_ids[: batch_desc.num_tokens],
+                    inputs_embeds=(
+                        self.inputs_embeds[: batch_desc.num_tokens]
+                        if self.inputs_embeds is not None
+                        else None
+                    ),
+                    positions=self.input_buffers.positions[: batch_desc.num_tokens],
+                    seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
+                    query_offsets=self.input_buffers.query_start_loc[
+                        : num_reqs_padded + 1
+                    ],
+                    num_draft_steps=self.num_speculative_steps,
+                )
             self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             self._generate_drafts(
@@ -273,6 +307,9 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
+                request_ids=request_ids,
+                num_valid_tokens=num_tokens,
+                num_reqs_padded=num_reqs_padded,
             )
         return self.draft_tokens[:num_reqs]
 
@@ -413,6 +450,10 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        *,
+        request_ids: tuple[str, ...] | None = None,
+        num_valid_tokens: int | None = None,
+        num_reqs_padded: int | None = None,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -443,6 +484,32 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         for step in range(self.num_speculative_steps):
             # Update the current draft step.
             self.current_draft_step.fill_(step)
+
+            observer = self.execution_observer
+            if request_ids is not None and observer is not None and observer.enabled:
+                reqs_padded = num_reqs_padded or num_reqs
+                observer.emit_forward_begin(
+                    model_role="draft",
+                    mode=cudagraph_runtime_mode,
+                    phase="draft_multi_step",
+                    speculative_method=self.method,
+                    draft_step=step,
+                    num_reqs=num_reqs,
+                    valid_rows=(
+                        num_valid_tokens if num_valid_tokens is not None else num_tokens
+                    ),
+                    total_rows=num_tokens,
+                    request_ids=request_ids,
+                    input_ids=self.input_buffers.input_ids[:num_tokens],
+                    inputs_embeds=(
+                        self.inputs_embeds[:num_tokens]
+                        if self.inputs_embeds is not None
+                        else None
+                    ),
+                    positions=self.input_buffers.positions[:num_tokens],
+                    seq_lens=self.input_buffers.seq_lens[:reqs_padded],
+                    query_offsets=self.input_buffers.query_start_loc[: reqs_padded + 1],
+                )
 
             # Run the model forward pass.
             last_hidden_states, hidden_states = self._run_model(
