@@ -138,6 +138,71 @@ def test_new_request_is_heartbeated_without_waiting_for_the_round():
     assert len(s.build_connector_meta(MagicMock()).heartbeat_by_engine) == 0
 
 
+def test_full_heartbeat_round_returns_detached_snapshot():
+    """Full-round heartbeat metadata must be detached from scheduler state.
+
+    Under in-process or async scheduling, the scheduler can process new
+    requests or stops before the worker finishes sending heartbeats from
+    a prior step's metadata.
+    """
+    s = _sched(kv_lease_duration=30)
+    r1 = _req(1)
+    r1.kv_transfer_params["remote_blocks_expiry_time"] = 100.0
+    r1.kv_transfer_params["remote_lease_extension"] = 20
+    s.on_new_request(r1)
+
+    s._last_heartbeat_time = time.perf_counter() - 10
+    meta = s.build_connector_meta(MagicMock())
+
+    # Mutate scheduler state across the same engine and a new engine.
+    r2 = _req(2)
+    r2.kv_transfer_params["remote_blocks_expiry_time"] = 200.0
+    r2.kv_transfer_params["remote_lease_extension"] = 20
+    s.on_new_request(r2)
+    r3 = _req(3)
+    r3.kv_transfer_params["remote_engine_id"] = "engine-b"
+    s.on_new_request(r3)
+    s._stop_heartbeat(r1.request_id)
+
+    # Prior step's metadata must still reflect only r1 on _ENGINE_A.
+    assert set(meta.heartbeat_by_engine) == {_ENGINE_A}
+    hb_info = meta.heartbeat_by_engine[_ENGINE_A]
+    assert hb_info.req_ids == {"prefill-1"}
+    assert hb_info.leases == {"prefill-1": (100.0, 20)}
+
+
+def test_full_heartbeat_snapshot_survives_mutation_during_iteration():
+    """Iterating a full-round heartbeat snapshot must not fail when the
+    scheduler mutates `_heartbeat_by_engine`, `req_ids`, or `leases`."""
+    s = _sched(kv_lease_duration=30)
+    r1 = _req(1)
+    r1.kv_transfer_params["remote_blocks_expiry_time"] = 100.0
+    r1.kv_transfer_params["remote_lease_extension"] = 20
+    s.on_new_request(r1)
+
+    s._last_heartbeat_time = time.perf_counter() - 10
+    meta = s.build_connector_meta(MagicMock())
+
+    seen_engines: list[str] = []
+    seen_reqs: list[str] = []
+    seen_leases: list[tuple[str, tuple[float, int]]] = []
+    for engine_id, hb_info in meta.heartbeat_by_engine.items():
+        seen_engines.append(engine_id)
+        # Trigger dict deletion and insertion on the scheduler mid-iteration.
+        s._stop_heartbeat(r1.request_id)
+        r_other = _req(2)
+        r_other.kv_transfer_params["remote_engine_id"] = "engine-b"
+        s.on_new_request(r_other)
+        for req_id in hb_info.req_ids:
+            seen_reqs.append(req_id)
+        for remote_req_id, lease in hb_info.leases.items():
+            seen_leases.append((remote_req_id, lease))
+
+    assert seen_engines == [_ENGINE_A]
+    assert seen_reqs == ["prefill-1"]
+    assert seen_leases == [("prefill-1", (100.0, 20))]
+
+
 # ===================================================================
 # Scheduler: cleanup paths (update_connector_output / request_finished)
 # ===================================================================
