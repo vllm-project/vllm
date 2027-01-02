@@ -16,6 +16,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.lora.ops.triton_ops.utils import LORA_DUAL_STREAM_MAX_TOKENS
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -201,9 +202,15 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             )
         return quant_method
 
-    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    def apply(
+        self, x: torch.Tensor | QuantizedActivation, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
         # is_forward_context_available for tower modules
-        if self._enable_aux_cuda_stream and is_forward_context_available():
+        if (
+            self._enable_aux_cuda_stream
+            and not isinstance(x, QuantizedActivation)
+            and is_forward_context_available()
+        ):
             output_size = sum(self.output_slices)
             return torch.ops.vllm.lora_linear_async(
                 self.layer_name, output_size, x, bias
@@ -212,7 +219,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             return self._apply_sync(x, bias)
 
     def _apply_sync(
-        self, x: torch.Tensor, bias: torch.Tensor | None = None
+        self, x: torch.Tensor | QuantizedActivation, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         apply = partial(self._get_quant_method().apply, self.base_layer, bias=bias)
         output = apply_flattened(apply, x)
@@ -224,15 +231,15 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         return self._apply_lora_to_output(x, output)
 
     def _apply_lora_to_output(
-        self, x: torch.Tensor, output: torch.Tensor
+        self, x: torch.Tensor | QuantizedActivation, output: torch.Tensor
     ) -> torch.Tensor:
         original_shape = output.shape if output.ndim == 3 else None
-
-        # In transformers backend, x and output have extra batch dimension like
-        # (1, seq_len, hidden_dim), while punica expects (seq_len, hidden_dim),
-        # therefore we need to flatten the batch dimensions.
-        if x.ndim == 3 and output.ndim == 3:
+        if original_shape is not None:
             output = output.flatten(0, 1)
+
+        if isinstance(x, QuantizedActivation):
+            x = x.flatten().to_unquantized(output.dtype)
+        elif x.ndim == 3:
             x = x.flatten(0, 1)
 
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
