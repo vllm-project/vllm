@@ -48,6 +48,7 @@ from vllm.model_executor.models.whisper import WhisperAttention, WhisperCrossAtt
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import MultiModalDataItems
@@ -503,6 +504,26 @@ class NemotronParseMultiModalProcessor(
             return BatchFeature({"pixel_values": pixel_values})
 
         return super()._call_hf_processor(hf_data, hf_kwargs)
+
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        # The model cannot encode embeddings and stops the engine on them
+        if "image_embeds" in item:
+            raise ValueError("image_embeds is not supported by this model")
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
 
     def _get_mm_fields_config(
         self,
