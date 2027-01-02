@@ -592,25 +592,82 @@ def test_abandon_pending_writer_releases_slot_and_reports_failure(
     assert mgr.wait_for_writers(timeout=0)
 
 
+def _reserve_stale_batch(producer, addr: str, key: str):
+    """Age one reservation before dispatching a two-item batch."""
+    cache = {
+        key: torch.zeros(SHAPE, dtype=torch.bfloat16),
+        "live": torch.ones(SHAPE, dtype=torch.bfloat16),
+    }
+    pushes = [ECMooncakePushSpec(k, NBYTES, SHAPE, "bfloat16", addr, k) for k in cache]
+    producer.start_save_caches(ECMooncakeConnectorMetadata(pushes=pushes), cache)
+    records = producer._producer_pushes._records
+    first, live = records[key], records["live"]
+    (stale,) = first.reservation_future.result(timeout=5)
+    live.reservation_future.result(timeout=5)
+    stale["_received_at"] -= worker_mod._RESERVATION_REFRESH_SECONDS
+    return first, live, cache["live"]
+
+
+def test_stale_refresh_preserves_promoted_follower_and_batch_mate(
+    live_consumer, monkeypatch, request
+):
+    """Refreshing a promoted follower keeps its lease and lets its batch mate write."""
+    c = live_consumer
+    mgr = c.worker._reservations
+    writer = c.client.request(c.addr, _reserve_payload("writer", "shared"))
+    producer = _make_producer(c.cfg, monkeypatch, request)
+    follower, live, expected = _reserve_stale_batch(producer, c.addr, "shared")
+    assert mgr.status("shared").writer_id == "writer"
+    assert mgr.complete("writer", writer["reservation_id"]) == (True, True)
+    deadline = time.monotonic() + config_mod._RESERVATION_TTL_SECONDS
+
+    producer.build_connector_worker_meta()
+    assert follower.batch_future is not None
+    assert live.batch_future is follower.batch_future
+    follower.batch_future.result(timeout=5)
+    assert follower.error is None and live.error is None
+    promoted = follower.reservations[0]
+    assert promoted["ready"] is True
+    assert promoted["write"] is False
+    assert promoted["cancelled"] is False
+    assert mgr.status("shared").expires_at >= deadline
+    assert mgr.take("shared", "shared") is mgr.take("writer", "shared")
+    assert torch.equal(mgr.take("live", "live").tensor, expected)
+
+
+def test_refresh_cancels_promoted_follower_invalidated_by_reset(live_consumer):
+    c = live_consumer
+    mgr = c.worker._reservations
+    writer = c.client.request(c.addr, _reserve_payload("writer", "shared"))
+    payload = _reserve_payload("follower", "shared")
+    follower = c.client.request(c.addr, payload)
+    assert mgr.complete("writer", writer["reservation_id"]) == (True, True)
+    assert mgr.status("follower").state is ConsumerReservationState.READY
+    c.worker.reset()
+
+    refresh = make_cancel_request(
+        "follower", follower["reservation_id"], abandon=True, refresh=True
+    )
+    assert c.client.request(c.addr, refresh) == {"cancelled": True}
+    assert mgr.status("follower") is None
+    _wait_for_transfer_state(c.sched, "follower", SchedulerTransferState.UNAVAILABLE)
+    req = _request("req-follower", ("shared", "follower"))
+    assert _wait_for_unavailable(c.sched, req) == {"req-follower"}
+
+    retry = c.client.request(c.addr, payload)
+    assert retry["cancelled"] is True
+    assert retry["ready"] is False
+    assert retry["write"] is False
+
+
 def test_late_refresh_of_cancelled_push_preserves_live_batch_mate(
     live_consumer, monkeypatch, request
 ):
+    """A cancelled reservation stays cancelled while its batch mate completes."""
     c = live_consumer
     mgr = c.worker._reservations
     producer = _make_producer(c.cfg, monkeypatch, request)
-    cache = {
-        "cancelled": torch.zeros(SHAPE, dtype=torch.bfloat16),
-        "live": torch.ones(SHAPE, dtype=torch.bfloat16),
-    }
-    pushes = [
-        ECMooncakePushSpec(key, NBYTES, SHAPE, "bfloat16", c.addr, key) for key in cache
-    ]
-    producer.start_save_caches(ECMooncakeConnectorMetadata(pushes=pushes), cache)
-    records = producer._producer_pushes._records
-    cancelled, live = records["cancelled"], records["live"]
-    (stale,) = cancelled.reservation_future.result(timeout=5)
-    live.reservation_future.result(timeout=5)
-    stale["_received_at"] -= worker_mod._RESERVATION_REFRESH_SECONDS
+    cancelled, live, expected = _reserve_stale_batch(producer, c.addr, "cancelled")
     assert mgr.cancel("cancelled", "")
     assert mgr.status("cancelled").state is ConsumerReservationState.CANCEL_PENDING
 
@@ -622,7 +679,7 @@ def test_late_refresh_of_cancelled_push_preserves_live_batch_mate(
     assert cancelled.error is None
     assert cancelled.reservations[0]["cancelled"] is True
     assert cancelled.reservations[0]["write"] is False
-    assert torch.equal(mgr.take("live", "live").tensor, cache["live"])
+    assert torch.equal(mgr.take("live", "live").tensor, expected)
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -775,6 +832,68 @@ def test_partial_tp_shard_failure_fails_fast_and_clears_ready_shards(
         tp2.sched._poll_pending_cancels()
         assert time.monotonic() < deadline
         time.sleep(0.005)
+
+
+@pytest.mark.parametrize("outcome", ["retry", "expire", "cancel"])
+def test_tp2_rollback_preserves_promoted_follower(
+    live_tp2_consumer, monkeypatch, request, outcome
+):
+    """A promoted shard survives pool-full retries until success or terminal cleanup."""
+    tp2 = live_tp2_consumer
+    mgr = tp2.shard0._reservations
+    writer = tp2.client.request(tp2.shard0_addr, _reserve_payload("writer", "h"))
+    _reserve_and_complete(tp2.client, tp2.shard1_addr, "block", "other")
+    producer = _make_producer(tp2.cfg, monkeypatch, request)
+    send = producer._control_client.request
+    promoted = False
+
+    def promote_before_rollback(addr, payload, **kwargs):
+        nonlocal promoted
+        if payload.get("refresh") and not promoted:
+            promoted = True
+            assert mgr.complete("writer", writer["reservation_id"]) == (True, True)
+        return send(addr, payload, **kwargs)
+
+    monkeypatch.setattr(producer._control_client, "request", promote_before_rollback)
+    spec = ECMooncakePushSpec("h", NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, "t", "p")
+    pushes = producer._producer_pushes
+    record, _ = pushes.reserve(spec, Future)
+    # Dequeue the retry at a deterministic time before the dispatcher can run.
+    with pushes._lock:
+        producer._reserve_batch([record])
+        assert isinstance(record.last_retry_error, worker_mod._RetryablePoolFullError)
+        retained = record.preserved_reservations[tp2.shard0_addr]
+        assert retained["ready"] is True
+        assert retained["write"] is False
+        assert retained["cancelled"] is False
+        assert mgr.status("t").reservation_id == retained["reservation_id"]
+        now = record.retry_deadline if outcome == "expire" else record.retry_at
+        _, expired = pushes.take_due_retries(now)
+
+    if outcome == "retry":
+        tp2.client.request(tp2.shard1_addr, make_cancel_request("block"))
+        producer._reserve_batch([record])
+        shard0, shard1 = record.reservation_future.result(timeout=5)
+        assert shard0 == retained and shard1["write"]
+        expected = torch.ones(SHAPE, dtype=torch.bfloat16)
+        producer.save_caches({"h": expected}, "h")
+        producer.build_connector_worker_meta()
+        assert record.batch_future is not None
+        record.batch_future.result(timeout=5)
+        assert mgr.take("t", "h") is mgr.take("writer", "h")
+        assert torch.equal(tp2.shard1._reservations.take("t", "h").tensor, expected)
+        return
+
+    if outcome == "expire":
+        producer._fail_expired_retries(expired)
+        with pytest.raises(worker_mod._RetryablePoolFullError):
+            record.reservation_future.result(timeout=5)
+    else:
+        producer.get_finished({"p"})
+        assert record.batch_future is not None
+        record.batch_future.result(timeout=5)
+    assert mgr.status("t") is None
+    assert tp2.client.request(tp2.shard0_addr, _reserve_payload("t", "h"))["cancelled"]
 
 
 def test_tp2_terminal_cancel_after_pool_full_rollback_blocks_retry(

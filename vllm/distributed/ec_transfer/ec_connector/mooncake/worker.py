@@ -507,6 +507,14 @@ class ECMooncakeWorker:
                 ),
                 timeout_s=timeout_s,
             )
+            if refresh and isinstance(result, dict) and result.get("ready"):
+                shard.update(
+                    ready=True,
+                    write=False,
+                    cancelled=False,
+                    _received_at=time.monotonic(),
+                )
+                return shard
             if not isinstance(result, dict) or not result.get("cancelled"):
                 raise RuntimeError(
                     f"Could not cancel EC reservation for mm_hash={spec.mm_hash}"
@@ -600,17 +608,18 @@ class ECMooncakeWorker:
                 )
             except _FanoutError as exc:
                 error = exc
-                next_pending: list[dict[str, Any]] = []
-                for index, shard in enumerate(pending):
-                    if exc.results[index] is None:
-                        next_pending.append(shard)
-                    else:
-                        shard["cancelled"] = True
-                pending = next_pending
-                continue
-            for shard in pending:
-                shard["cancelled"] = True
-            return
+                results = exc.results
+            else:
+                results = pending
+            next_pending: list[dict[str, Any]] = []
+            for shard, result in zip(pending, results):
+                if result is None:
+                    next_pending.append(shard)
+                elif not refresh or not shard.get("ready"):
+                    shard["cancelled"] = True
+            if not next_pending:
+                return
+            pending = next_pending
         assert error is not None
         raise error
 

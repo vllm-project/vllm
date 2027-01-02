@@ -14,6 +14,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Literal
 
 import torch
 
@@ -330,7 +331,12 @@ class ConsumerReservationManager:
         reservation_id: str,
         abandon: bool = False,
         refresh: bool = False,
-    ) -> bool:
+    ) -> bool | Literal["ready"]:
+        """Cancel a reservation or refresh it before a retry.
+
+        Return True if cancellation was accepted or already settled, False if
+        rejected, or "ready" if refresh renewed a usable READY reservation.
+        """
         with self._memory.lock:
             record = self._records.get(transfer_id)
             if (
@@ -363,9 +369,27 @@ class ConsumerReservationManager:
                 self._reap_tombstones(time.monotonic())
                 return True
             if refresh:
-                if abandon and record.state is ConsumerReservationState.EXPIRED:
+                if not abandon:
+                    return False
+                if reservation_id and record.state is ConsumerReservationState.READY:
+                    if record.lease is not None and record.lease.invalidated:
+                        if not self._shutting_down:
+                            self._events.append(
+                                ReservationEvent(
+                                    transfer_id=transfer_id,
+                                    ready=False,
+                                    mm_hash=record.mm_hash,
+                                    error="EC lease invalidated by cache reset",
+                                )
+                            )
+                        self._terminate(record, ConsumerReservationState.CANCELLED)
+                        self._reap_tombstones(time.monotonic())
+                        return True
+                    record.expires_at = time.monotonic() + self._lease_ttl
+                    return "ready"
+                if record.state is ConsumerReservationState.EXPIRED:
                     return True
-                if not abandon or record.state not in _WRITER_OWNED_STATES:
+                if record.state not in _WRITER_OWNED_STATES:
                     return False
                 terminal = ConsumerReservationState.EXPIRED
                 if record.state is ConsumerReservationState.CANCEL_PENDING:
