@@ -159,6 +159,37 @@ def test_synthetic_expert_ids_preserve_inactive_slots(keyword, dtype):
         assert torch.equal(routed, expected)
 
 
+@pytest.mark.parametrize("dp_size,ep_size,top_k", [(4, 4, 2), (2, 4, 3), (6, 6, 1)])
+def test_balanced_routing_across_dp_ranks(dist_init, dp_size, ep_size, top_k):
+    """Equal live prefixes across DP ranks should balance EP assignments."""
+    from vllm.config import get_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    device = torch.device(current_platform.device_type)
+    layer = torch.nn.Module()
+    gate = GateLinear(4, 2 * ep_size, params_dtype=torch.float32).to(device)
+    layer.add_module("gate", gate)
+    layer.top_k = top_k
+    hidden = torch.zeros(2, 4, device=device)
+    routes = []
+    for rank in range(dp_size):
+        fixture = RoutingFixture(
+            layer, 2, rank, dp_size, ep_size, 0, device, mode="balanced"
+        )
+        try:
+            with set_forward_context(None, get_current_vllm_config(), num_tokens=2):
+                logits, _ = gate(hidden)
+                routes.append(logits.topk(top_k).indices)
+        finally:
+            fixture.remove()
+
+    ids = torch.stack(routes)
+    for length in (1, 2):
+        counts = torch.bincount((ids[:, :length] // 2).flatten(), minlength=ep_size)
+        assert counts.max() - counts.min() <= 1, counts.tolist()
+
+
 def test_balanced_routing_restores_expert_bias(dist_init):
     """Fixture routes stay balanced despite selection bias, then restore it."""
     from vllm.config import get_current_vllm_config

@@ -37,16 +37,25 @@ _OTHER_LOGIT = -4.0
 
 
 def balanced_topk_ids(
-    num_tokens: int, num_experts: int, top_k: int, ep_size: int, rng
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    ep_size: int,
+    rng,
+    *,
+    dp_size: int = 1,
 ) -> np.ndarray:
-    """Expert IDs [num_tokens, top_k] giving every EP rank equal load.
+    """Generate distinct expert IDs per token for a DP-major fixture.
 
-    Each token's slots go round-robin over EP ranks, to distinct experts.
+    Equal live prefixes of the DP slices balance assignments across EP ranks.
     """
     assert num_experts % ep_size == 0
+    assert num_tokens % dp_size == 0
     local = num_experts // ep_size
-    slots = np.arange(num_tokens)[:, None] * top_k + np.arange(top_k)
-    ranks = slots % ep_size
+    # Space the starting ranks evenly, independent of each slice's padding.
+    starts = np.arange(dp_size) * ep_size // dp_size
+    slots = np.arange((num_tokens // dp_size) * top_k)
+    ranks = ((starts[:, None] + slots) % ep_size).reshape(num_tokens, top_k)
     # Slots of one token that land on the same rank take consecutive experts.
     repeat = np.zeros_like(ranks)
     for j in range(1, top_k):
@@ -148,7 +157,7 @@ class RoutingFixture:
                 ids = zipf_topk_ids(rows * dp_size, num_experts, top_k, rng)
             else:
                 ids = balanced_topk_ids(
-                    rows * dp_size, num_experts, top_k, ep_size, rng
+                    rows * dp_size, num_experts, top_k, ep_size, rng, dp_size=dp_size
                 )
             ids = ids[dp_rank * rows : (dp_rank + 1) * rows]
             logits = torch.full((rows, num_experts), _OTHER_LOGIT, dtype=torch.float32)
