@@ -1340,3 +1340,191 @@ def test_qwen3_nonstandard_block_size(
         op=op,
         interleave_v=interleave_v,
     )
+
+
+def _sinks_test_device() -> str:
+    if torch.accelerator.is_available():
+        return f"{current_platform.device_type}:0"
+    return "cpu"
+
+
+def _make_paged_sinks_batch(
+    *,
+    device: str,
+    num_heads: int = 8,
+    num_kv_heads: int = 2,
+    head_size: int = 16,
+    block_size: int = 16,
+    query_len: int = 4,
+    ctx_len: int = 8,
+    dtype: torch.dtype = torch.float16,
+) -> dict:
+    """Build a single-sequence paged batch for sinks validation tests."""
+    seq_len = ctx_len + query_len
+    x = 8
+    num_blocks = (seq_len + block_size - 1) // block_size
+
+    query = torch.empty(query_len, num_heads, head_size, dtype=dtype, device=device)
+    query.uniform_(-1e-1, 1e-1)
+    key = torch.empty(seq_len, num_kv_heads, head_size, dtype=dtype, device=device)
+    key.uniform_(-1e-1, 1e-1)
+    value = torch.empty(seq_len, num_kv_heads, head_size, dtype=dtype, device=device)
+    value.uniform_(-1e-1, 1e-1)
+    output = torch.full_like(query, float("nan"))
+
+    k_cache = torch.zeros(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype, device=device
+    )
+    v_cache = torch.zeros(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype, device=device
+    )
+    for tok in range(seq_len):
+        k_cache[tok // block_size, tok % block_size].copy_(key[tok])
+        v_cache[tok // block_size, tok % block_size].copy_(value[tok])
+    k_cache = (
+        k_cache.view(num_blocks, block_size, num_kv_heads, head_size // x, x)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+    )
+    v_cache = (
+        v_cache.view(num_blocks, block_size, num_kv_heads, head_size)
+        .permute(0, 2, 3, 1)
+        .contiguous()
+    )
+
+    return {
+        "query": query,
+        "key": key,
+        "value": value,
+        "output": output,
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "block_table": torch.arange(num_blocks, dtype=torch.int32, device=device).view(
+            1, num_blocks
+        ),
+        "b_start_loc": torch.tensor([0, query_len], dtype=torch.int32, device=device),
+        "b_seq_len": torch.tensor([seq_len], dtype=torch.int32, device=device),
+        "k_scale": torch.tensor(1.0, dtype=torch.float32, device=device),
+        "v_scale": torch.tensor(1.0, dtype=torch.float32, device=device),
+        "max_seq_len": seq_len,
+        "max_query_len": query_len,
+        "query_lens": [query_len],
+        "seq_lens": [seq_len],
+        "num_heads": num_heads,
+        "num_kv_heads": num_kv_heads,
+        "head_size": head_size,
+    }
+
+
+def _call_attn_op(op: Callable, batch: dict, sinks: torch.Tensor | None) -> None:
+    op(
+        batch["query"],
+        batch["key"][-batch["max_query_len"] :],
+        batch["value"][-batch["max_query_len"] :],
+        batch["output"],
+        "auto",
+        batch["k_cache"],
+        batch["v_cache"],
+        batch["block_table"],
+        batch["b_start_loc"],
+        batch["b_seq_len"],
+        batch["max_seq_len"],
+        batch["max_query_len"],
+        batch["k_scale"],
+        batch["v_scale"],
+        sinks=sinks,
+    )
+
+
+def _ref_attention_with_sinks(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    query_lens: list[int],
+    seq_lens: list[int],
+    sinks: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Causal attention with a per-head sink logit in the softmax denominator."""
+    num_heads = query.shape[1]
+    num_kv_heads = key.shape[1]
+    num_queries_per_kv = num_heads // num_kv_heads
+    outputs = []
+    q_start = 0
+    k_start = 0
+    for query_len, seq_len in zip(query_lens, seq_lens):
+        q = query[q_start : q_start + query_len].float()
+        k = key[k_start : k_start + seq_len]
+        v = value[k_start : k_start + seq_len]
+        k = (
+            k[:, :, None, :]
+            .expand(-1, num_kv_heads, num_queries_per_kv, -1)
+            .reshape(seq_len, num_heads, -1)
+            .float()
+        )
+        v = (
+            v[:, :, None, :]
+            .expand(-1, num_kv_heads, num_queries_per_kv, -1)
+            .reshape(seq_len, num_heads, -1)
+            .float()
+        )
+        scores = torch.einsum("qhd,khd->hqk", q, k) * scale
+        q_pos = torch.arange(seq_len - query_len, seq_len, device=query.device)
+        k_pos = torch.arange(seq_len, device=query.device)
+        causal = k_pos[None, :] <= q_pos[:, None]
+        scores = scores.masked_fill(~causal[None, :, :], float("-inf"))
+        sink = sinks.float()[:, None, None].expand(-1, query_len, 1)
+        probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
+        out = torch.einsum("hqk,khd->qhd", probs, v)
+        outputs.append(out.to(query.dtype))
+        q_start += query_len
+        k_start += seq_len
+    return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("sinks_len", [4, 9])
+@torch.inference_mode()
+def test_sinks_length_must_match_query_heads(
+    op: Callable, query_len: int, sinks_len: int
+) -> None:
+    """Short or otherwise mismatched sinks must fail before the kernel reads OOB."""
+    set_random_seed(0)
+    device = _sinks_test_device()
+    batch = _make_paged_sinks_batch(device=device, query_len=query_len)
+    sinks = torch.randn(sinks_len, dtype=torch.float32, device=device)
+
+    with pytest.raises(AssertionError, match="Sinks must be num_query_heads size"):
+        _call_attn_op(op, batch, sinks)
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(),
+    reason="Valid sinks kernels require a GPU",
+)
+@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("query_len", [1, 4])
+@torch.inference_mode()
+def test_valid_sinks_match_reference(op: Callable, query_len: int) -> None:
+    """Sinks of length num_query_heads must keep producing correct attention."""
+    set_random_seed(0)
+    device = _sinks_test_device()
+    torch.accelerator.set_device_index(device)
+    batch = _make_paged_sinks_batch(device=device, query_len=query_len)
+    sinks = torch.linspace(-1.0, 1.0, batch["num_heads"], device=device)
+
+    _call_attn_op(op, batch, sinks)
+    torch.accelerator.synchronize()
+
+    scale = float(1.0 / (batch["head_size"] ** 0.5))
+    output_ref = _ref_attention_with_sinks(
+        batch["query"],
+        batch["key"],
+        batch["value"],
+        batch["query_lens"],
+        batch["seq_lens"],
+        sinks,
+        scale,
+    )
+    torch.testing.assert_close(batch["output"], output_ref, atol=1e-3, rtol=1e-3)
