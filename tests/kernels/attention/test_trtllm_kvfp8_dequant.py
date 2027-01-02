@@ -41,6 +41,7 @@ def make_random_kv_cache(
     head_size,
     layout=KVCacheLayout.LBHNC,
     num_layers=None,
+    fp8_dtype=None,
 ):
     """Create a random fp8 KV cache mimicking the production allocation.
 
@@ -57,7 +58,7 @@ def make_random_kv_cache(
     inv_order = [layout.stride_order.index(i) for i in range(5)]
 
     raw_phys = torch.randn(*physical_5d, dtype=torch.bfloat16, device="cuda")
-    fp8_phys, scale = to_float8(raw_phys)
+    fp8_phys, scale = to_float8(raw_phys, dtype=fp8_dtype)
     fp8_4d = fp8_phys.permute(*inv_order)[0]
     kv_5d = fp8_4d.view(
         num_blocks,
@@ -103,6 +104,9 @@ def ref_dequant(kv_cache, block_tables, k_scale, v_scale, dequant_dtype):
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("num_pages_per_seq", [3, 8])
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
+@pytest.mark.parametrize(
+    "fp8_dtype", [FP8_DTYPE, torch.float8_e5m2], ids=["e4m3", "e5m2"]
+)
 @torch.inference_mode()
 def test_trtllm_kvfp8_dequant(
     num_kv_heads: int,
@@ -111,6 +115,7 @@ def test_trtllm_kvfp8_dequant(
     batch_size: int,
     num_pages_per_seq: int,
     layout: KVCacheLayout,
+    fp8_dtype: torch.dtype,
 ):
     from vllm.v1.attention.backends.flashinfer import (
         trtllm_prefill_attn_kvfp8_dequant,
@@ -124,6 +129,7 @@ def test_trtllm_kvfp8_dequant(
         block_size,
         head_size,
         layout=layout,
+        fp8_dtype=fp8_dtype,
     )
 
     k_scale = scale.clone()
@@ -237,8 +243,11 @@ def test_all_zero_block_tables():
     assert mock_block_table.shape == (2, 4)
 
 
+@pytest.mark.parametrize(
+    "fp8_dtype", [FP8_DTYPE, torch.float8_e5m2], ids=["e4m3", "e5m2"]
+)
 @torch.inference_mode()
-def test_different_k_v_scales():
+def test_different_k_v_scales(fp8_dtype: torch.dtype):
     """Verify K and V are dequantized with independent scales."""
     from vllm.v1.attention.backends.flashinfer import (
         trtllm_prefill_attn_kvfp8_dequant,
@@ -252,6 +261,7 @@ def test_different_k_v_scales():
         num_kv_heads,
         block_size,
         head_size,
+        fp8_dtype=fp8_dtype,
     )
     k_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
     v_scale = torch.tensor([2.0], dtype=torch.float32, device="cuda")

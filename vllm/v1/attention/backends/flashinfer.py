@@ -702,6 +702,11 @@ def _kernel_block_sizes(
         and (head_size is None or head_size in (64, 128, 256))
         # The fa2 mm-prefix wrapper cannot read these pages.
         and not _native_mm_prefix(vllm_config)
+        # Large pages require TRTLLM-GEN decode, which does not support
+        # fp8_e5m2 KV caches.
+        and _is_trtllm_api_kv_cache_dtype_supported(
+            _get_configured_cache_dtype(vllm_config)
+        )
     )
     if not use_large_pages:
         return [16, 32, 64]
@@ -793,7 +798,13 @@ class FlashInferBackend(AttentionBackend):
         if not current_platform.is_device_capability_family(100):
             return False
         vllm_config = get_current_vllm_config_or_none()
-        if vllm_config is None or vllm_config.model_config is None:
+        if vllm_config is None:
+            return True
+        if not _is_trtllm_api_kv_cache_dtype_supported(
+            _get_configured_cache_dtype(vllm_config)
+        ):
+            return False
+        if vllm_config.model_config is None:
             return True
         pc = vllm_config.parallel_config
         mc = vllm_config.model_config
@@ -863,6 +874,12 @@ class FlashInferBackend(AttentionBackend):
                 return "fa2 prefill misreads an NVFP4 KV cache at head_size 64"
             if has_sink:
                 return "the sink prefill wrapper cannot read an NVFP4 KV cache"
+        if (
+            has_sink
+            and kv_cache_dtype is not None
+            and not _is_trtllm_api_kv_cache_dtype_supported(kv_cache_dtype)
+        ):
+            return f"attention sinks are not supported with a {kv_cache_dtype} KV cache"
         if use_mm_prefix:
             if kv_cache_dtype not in _MM_PREFIX_KV_DTYPES:
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"
@@ -955,9 +972,15 @@ def _is_xqa_head_dim_supported(head_dim: int) -> bool:
     return 16 <= head_dim <= 256 and head_dim % 16 == 0
 
 
-def _is_xqa_kv_cache_dtype_supported(cache_dtype: str) -> bool:
-    # As of FlashInfer 0.7.6, XQA reads a 1-byte KV cache as e4m3 and any
-    # other dtype as the query's.
+def _get_configured_cache_dtype(vllm_config: VllmConfig | None) -> str | None:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return getattr(cache_config, "cache_dtype", None)
+
+
+def _is_trtllm_api_kv_cache_dtype_supported(cache_dtype: str | None) -> bool:
+    # Neither FlashInfer's XQA nor TRTLLM-GEN decode kernel supports an
+    # fp8_e5m2 KV cache (XQA reads a 1-byte cache as e4m3; TRTLLM-GEN only
+    # supports e4m3 FP8 KV caches).
     return cache_dtype != "fp8_e5m2"
 
 
@@ -1212,13 +1235,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             self.num_qo_heads, self.num_kv_heads, is_prefill=False
         ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
-        # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
-        # get_supported_kernel_block_sizes).
-        assert self.page_size <= 64 or (
-            current_platform.is_device_capability_family(100)
-            and can_use_xqa_or_trtllm_gen_decode
-            and self.num_qo_heads // self.num_kv_heads > 1
-        ), f"Unexpected FlashInfer page size {self.page_size} without trtllm-gen GQA"
         self.use_trtllm_decode_attention = can_use_xqa_or_trtllm_gen_decode
         self.flashinfer_trtllm_api_decode_kernel: FlashInferDecodeKernel | None = (
             self._get_flashinfer_trtllm_api_decode_kernel()
@@ -1243,14 +1259,22 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             self.use_trtllm_decode_attention = False
             self.flashinfer_trtllm_api_decode_kernel = None
         if (
-            self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
-            and not _is_xqa_kv_cache_dtype_supported(self.cache_dtype)
+            self.flashinfer_trtllm_api_decode_kernel is not None
+            and not _is_trtllm_api_kv_cache_dtype_supported(self.cache_dtype)
         ):
+            kernel_name = (
+                "XQA"
+                if self.flashinfer_trtllm_api_decode_kernel
+                == FlashInferDecodeKernel.XQA
+                else "TRTLLM-GEN"
+            )
             logger.warning_once(
-                "FlashInfer XQA decode cannot read a %s KV cache; reverting "
+                "FlashInfer %s decode cannot read a %s KV cache; reverting "
                 "to native FlashInfer decode. Use --kv-cache-dtype fp8 to "
-                "keep XQA decode.",
+                "keep %s decode.",
+                kernel_name,
                 self.cache_dtype,
+                kernel_name,
             )
             self.use_trtllm_decode_attention = False
             self.flashinfer_trtllm_api_decode_kernel = None
@@ -1265,6 +1289,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
             self.use_trtllm_decode_attention = False
             self.flashinfer_trtllm_api_decode_kernel = None
+        # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
+        # get_supported_kernel_block_sizes).
+        assert self.page_size <= 64 or (
+            current_platform.is_device_capability_family(100)
+            and self.flashinfer_trtllm_api_decode_kernel
+            == FlashInferDecodeKernel.TRTLLM_GEN
+            and self.num_qo_heads // self.num_kv_heads > 1
+        ), f"Unexpected FlashInfer page size {self.page_size} without trtllm-gen GQA"
         self.use_xqa = (
             self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
         )
@@ -1321,7 +1353,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
         self.has_sinks = self.global_hyperparameters.has_sinks
-        if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
+        if self.has_sinks and (
+            self.nvfp4_fa2
+            or not _is_trtllm_api_kv_cache_dtype_supported(self.cache_dtype)
+            or not FlashInferBackend.supports_sink()
+        ):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
                 "sinks, please use trtllm on blackwell or flash attention on "
@@ -1483,9 +1519,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # Architectures with only fa2 (e.g. SM89, SM120) cannot
             # consume FP8 queries, so keep the model dtype for Q there.
             # Queries are only ever quantized to e4m3.
-            if (
-                current_platform.is_device_capability(90) and cache_dtype != "fp8_e5m2"
-            ) or current_platform.is_device_capability_family(100):
+            if cache_dtype != "fp8_e5m2" and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            ):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
         if cache_dtype.startswith("nvfp4"):
@@ -1526,6 +1563,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             force_use_trtllm_attention() is not False
             and supports_trtllm_attention(is_prefill=False)
             and not (
+                kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
+                and not _is_trtllm_api_kv_cache_dtype_supported(
+                    _get_configured_cache_dtype(vllm_config)
+                )
+            )
+            and not (
                 is_xqa_arch
                 and (
                     (
@@ -1533,12 +1576,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         and not current_platform.is_device_capability_family(120)
                     )
                     or not _is_xqa_head_dim_supported(kv_cache_spec.head_size)
-                    or (
-                        kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
-                        and not _is_xqa_kv_cache_dtype_supported(
-                            vllm_config.cache_config.cache_dtype
-                        )
-                    )
                 )
             )
         )
@@ -2543,7 +2580,7 @@ class FlashInferImpl(AttentionImpl):
 
         self.supports_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             num_heads, num_kv_heads, is_prefill=False
-        )
+        ) and _is_trtllm_api_kv_cache_dtype_supported(self.kv_cache_dtype)
         vllm_config = get_current_vllm_config_or_none()
         self.supports_quant_query_input = (
             self.supports_xqa_or_trtllm_gen_decode
@@ -2618,8 +2655,10 @@ class FlashInferImpl(AttentionImpl):
                 "(FP8 -> BF16 -> o_proj quant); FP8-output fusion is unaffected."
             )
             return False
-        # XQA does not support FP8/NVFP4 output, so require trtllm-gen
-        # (SM100+) here. DCP prefill also cannot fuse output quantization.
+        # XQA does not support FP8/NVFP4 output, and neither XQA nor
+        # trtllm-gen decode supports fp8_e5m2 (already gated via
+        # supports_xqa_or_trtllm_gen_decode), so require trtllm-gen (SM100+)
+        # here. DCP prefill also cannot fuse output quantization.
         return (
             self.supports_xqa_or_trtllm_gen_decode
             and self.dcp_world_size == 1
