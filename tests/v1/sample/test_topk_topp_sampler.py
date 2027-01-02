@@ -852,7 +852,7 @@ class TestTritonTopkTopp:
 
     # Exact selection on every kernel path: the 32 to 256 logit tiers, the
     # histogram path with a shared gather or refinement (large k, huge nuclei,
-    # ties at the cut), and the radix last resort (heavy ties).
+    # ties at the cut), and the last resort for heavy ties (the tie cut, else radix).
 
     @pytest.mark.parametrize(
         "kind,batch,vocab,k,p",
@@ -878,6 +878,9 @@ class TestTritonTopkTopp:
             ("bf16", 4, 131072, 300, None),
             ("bf16", 4, 131072, None, 0.99),
             ("bf16", 64, 65536, "mixed", "mixed"),
+            ("flat", 4, 262144, None, 0.95),
+            ("flat", 16, 262144, None, "mixed"),
+            ("topk_ties", 4, 262144, 9000, 0.85),
             ("zeros", 8, 65536, 20, 0.5),
             ("neginf", 8, 32000, 200, 0.9),
             ("neginf", 8, 131072, 200, 0.9),
@@ -967,13 +970,15 @@ class TestTritonTopkTopp:
         _assert_exact_filter(source, actual, None, p)
 
     def test_cuda_graph_replay(self):
-        """Device k/p are read at replay time, and the grid barrier resets."""
+        """Device k/p are read at replay time, and the grid barrier resets. Row 0 is a
+        flat row of BF16 logits: its top-p-only replay takes the tie cut."""
         from vllm.v1.worker.gpu.sample.topk_topp_triton import (
             apply_top_k_top_p_triton,
         )
 
         batch, vocab = 4, 65536
         source = torch.randn(batch, vocab, generator=self.generator)
+        source[0] = (source[0] * 0.1 - 12).bfloat16().float()
         k = torch.tensor([1, 20, 2000, vocab], dtype=torch.int32)
         p = torch.tensor([0.1, 0.5, 0.8, 1.0])
         logits = source.clone()
@@ -1084,6 +1089,34 @@ class TestTritonTopkTopp:
         actual = apply_top_k_top_p_triton(source.clone(), k, p)
         _assert_exact_filter(source, actual, k, p)
 
+    def test_topp_ties_are_cut_without_radix_select(self):
+        """A top-p cut among more than 4096 exact ties (a flat row of BF16 logits) is
+        cut from the count and mass of the tied values. It fell back to one program's
+        radix select, about 12 ms per row at vocab 262k, which stalled the batch."""
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 32, 262144
+        p = torch.full((batch,), 0.95)
+        plain = torch.randn(batch, vocab, generator=self.generator)
+        tied = plain.clone()
+        tied[0] = _make_logits("flat", 1, vocab, self.generator)[0]
+        times = [
+            _median_ms(apply_top_k_top_p_triton, x, None, p) for x in (plain, tied)
+        ]
+        assert times[1] < 10 * times[0]
+
+    @pytest.mark.parametrize("values", [8, 9])
+    def test_exact_tie_cut_on_the_last_value(self, values: int):
+        """A top-p cut on the last of a few values 1e-16 apart (all in the cut bins):
+        the tie cut walks up to 8 of them, else it leaves the row to radix select."""
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 131072
+        source = (torch.arange(vocab) % values * -1e-16).repeat(2, 1)
+        p = torch.full((2,), 1 - 0.5 / values)
+        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
     @pytest.mark.parametrize("kind", ["grammar", "bias", "huge"])
     def test_large_k_is_cut_by_all_programs(self, kind: str):
         """Top-k above 256 with fewer finite logits than k (grammar masks) or the k-th
@@ -1155,6 +1188,11 @@ def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Ten
         return base[torch.rand(batch, vocab, generator=gen).argsort(dim=-1)]
     if kind == "zeros":
         return torch.zeros(batch, vocab)
+    if kind == "topk_ties":  # top-k cuts a tail, then top-p 6000 ties below a head
+        logits = torch.linspace(-0.01, -5.0, vocab).repeat(batch, 1)
+        logits[:, :2000] = torch.linspace(3.0, 1.0, 2000)
+        logits[:, 2000:8000] = 0.0
+        return logits[:, torch.randperm(vocab, generator=gen)]
     logits = torch.randn(batch, vocab, generator=gen)
     if kind == "tail":  # top-p 0.9995 cuts 16.7 nats below the max, past the 16
         logits[:, :4] = 18.0
@@ -1168,7 +1206,9 @@ def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Ten
         logits = logits.masked_fill(rank >= allowed, -float("inf"))
     if kind == "neginf":
         logits[:, 100:] = -float("inf")
-    return logits.bfloat16().float() if kind == "bf16" else logits
+    if kind == "flat":  # BF16 steps of 1/16 nat: over 4096 ties per value
+        logits -= 12
+    return logits.bfloat16().float() if kind in ("bf16", "flat") else logits
 
 
 def _median_ms(func, source: torch.Tensor, k, p) -> float:

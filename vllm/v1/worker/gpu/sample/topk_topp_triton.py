@@ -20,7 +20,8 @@
       on the sorted window masks the row. Else the row narrows its span to those bins
       for the next round (to the k cut first if the cuts lie apart, and to the range
       of the open bin's logits). A row left after the last round is cut by one
-      program, by an exact radix select.
+      program: a top-p cut among the few exact values of its cut bins (huge ties)
+      from their counts and masses, else by an exact radix select.
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
 Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
 whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
@@ -1090,6 +1091,8 @@ def _plan_row(
         if (flag == K_FIRST) & (p_row < 1.0) & (last == 0):  # its top-p: next round
             tl.atomic_add(next_rows, 1, sem="relaxed", scope="gpu")
     elif last:
+        tl.store(window_row, lo)  # its cut bins, for the tie cut
+        tl.store(window_row + 1, hi)
         tl.store(state_row, ALONE_C)
         tl.atomic_add(cut_rows, 1, sem="relaxed", scope="gpu")
     elif apart & (in_kb <= WINDOW):
@@ -1343,7 +1346,7 @@ def _resolve_row(
 ):
     """A gathered row: the exact cut among its window, which masks the row (after a
     top-k cut, the top-p cut is queued over the kept mass). Else one program cuts the
-    row by radix select."""
+    row: by the tie cut if top-p alone, else (or if it declines) by radix select."""
     row_max = tl.load(stats_row, volatile=True).to(tl.float32)
     row_sum = tl.load(stats_row + 1, volatile=True)
     flag = tl.load(span_row + 3, volatile=True)
@@ -1391,7 +1394,13 @@ def _resolve_row(
                 tl.store(state_row, HIST_C)
     else:
         k = tl.where(flag == P_AFTER_K, vocab, k)
-        _radix_row(row_ptr, vocab, k, p, k < vocab, p < 1.0, BLOCK // 4)
+        cut = (k >= vocab) & (p < 1.0)
+        if cut:
+            cut = _tie_cut(
+                row_ptr, span_row, window_row, row_max, p, vocab, BINS, BIN_SCALE, BLOCK
+            )
+        if not cut:
+            _radix_row(row_ptr, vocab, k, p, k < vocab, p < 1.0, BLOCK // 4)
         tl.store(state_row, SELF_C)
 
 
@@ -1441,8 +1450,93 @@ def _cut_window(
     return kept
 
 
+@triton.jit(noinline=True)
+def _tie_cut(
+    row_ptr,
+    span_row,
+    window_row,
+    row_max,
+    p,
+    vocab,
+    BINS: tl.constexpr,
+    BIN_SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """A top-p cut among the few exact values of the row's cut bins (window lo to hi),
+    such as huge BF16 ties: walk the values down from the top to t, where the mass
+    from the top reaches p of the row's mass. Keep the logits above t and the first
+    ties of t by index, the fewest that reach it. Returns False, with the row
+    untouched, if the cut is not among the window's 8 best values."""
+    top, floor, scale, _ = _span(span_row, row_max, False, BIN_SCALE)
+    lo = tl.load(window_row, volatile=True)
+    hi = tl.load(window_row + 1, volatile=True)
+    offs = tl.arange(0, BLOCK)
+    total = tl.zeros([BLOCK], tl.float64)
+    above = tl.zeros([BLOCK], tl.float64)
+    w_max = tl.full([BLOCK], -float("inf"), tl.float32)
+    w_min = tl.full([BLOCK], float("inf"), tl.float32)
+    count = tl.zeros([BLOCK], tl.int32)
+    x_next = tl.load(row_ptr + offs, mask=offs < vocab, other=-float("inf"))
+    for start in range(0, vocab, BLOCK):
+        x = x_next
+        x_next = tl.load(
+            row_ptr + start + BLOCK + offs,
+            mask=start + BLOCK + offs < vocab,
+            other=-float("inf"),
+        )
+        b = _span_bin(x, top, floor, scale, BINS)
+        weight = tl.exp(x - row_max).to(tl.float64)
+        total += weight
+        above += tl.where(b < lo, weight, 0.0)
+        inside = (b >= lo) & (b <= hi)
+        w_max = tl.maximum(w_max, tl.where(inside, x, -float("inf")))
+        w_min = tl.minimum(w_min, tl.where(inside, x, float("inf")))
+        count += inside.to(tl.int32)
+    # Bins are monotone in the logit: the window's values hold the cut in order, and
+    # the logits between two of them are in the window too.
+    t = tl.max(w_max)
+    low = tl.min(w_min)
+    left = tl.sum(count)  # window logits at or below t
+    ties = left
+    need = p.to(tl.float64) * tl.sum(total) - tl.sum(above)
+    steps = left * 0
+    walking = t > low
+    while walking:
+        n_t = tl.zeros([BLOCK], tl.int32)
+        below = tl.full([BLOCK], -float("inf"), tl.float32)
+        for start in range(0, vocab, BLOCK):
+            idx = start + offs
+            x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+            n_t += (x == t).to(tl.int32)
+            below = tl.maximum(below, tl.where(x < t, x, -float("inf")))
+        ties = tl.sum(n_t)
+        mass = ties.to(tl.float64) * tl.exp(t - row_max).to(tl.float64)
+        steps += 1
+        go = (mass < need) & (steps < 8)
+        need = tl.where(go, need - mass, need)
+        left = tl.where(go, left - ties, left)
+        t = tl.where(go, tl.max(below), t)
+        ties = tl.where(go, left, ties)  # the lowest value: the rest of the window
+        walking = go & (t > low)
+    w = tl.exp(t - row_max).to(tl.float64)
+    m = tl.minimum(need / w, ties + 1.0).to(tl.int32)  # min: finite if w underflows
+    m += (m.to(tl.float64) * w < need).to(tl.int32)
+    cut = (need > 0.0) & (m <= ties)
+    if cut:
+        seen = ties * 0
+        for start in range(0, vocab, BLOCK):
+            idx = start + offs
+            x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+            tie = x == t
+            rank = seen + tl.cumsum(tie.to(tl.int32), 0)
+            drop = (x < t) | (tie & (rank > m))
+            tl.store(row_ptr + idx, -float("inf"), mask=drop & (x > -float("inf")))
+            seen += tl.sum(tie.to(tl.int32))
+    return cut
+
+
 # Last resort (cut bins that still hold more than WINDOW logits after the last round,
-# e.g. huge exact ties): radix
+# e.g. huge exact ties at a top-k cut): radix
 # select over the 64-bit key (ordered logit, inverted index), 4 bits per pass, by one
 # program over the row. Slow, but exact.
 
