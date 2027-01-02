@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import multiprocessing
+from types import SimpleNamespace
 
 import pytest
-from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_TRACES_INSECURE
+from opentelemetry.sdk.environment_variables import (
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+    OTEL_EXPORTER_OTLP_TRACES_INSECURE,
+)
 
 from tests.tracing.conftest import FAKE_TRACE_SERVER_ADDRESS, FakeTraceService
+from vllm.config import ObservabilityConfig, WatchdogConfig
 from vllm.tracing import init_tracer, instrument, is_otel_available
+from vllm.v1.engine import core
+from vllm.v1.executor import multiproc_executor
 
 # Skip everything if OTel is missing
 pytestmark = pytest.mark.skipif(not is_otel_available(), reason="OTel required")
@@ -85,3 +93,52 @@ class TestInterProcessPropagation:
 
         assert span["trace_id"] == fake_trace_id
         assert span["parent_span_id"] == fake_parent_id
+
+    @pytest.mark.parametrize("process", ["engine_core", "worker"])
+    def test_startup_spans_without_a_tracer_in_the_parent(
+        self, monkeypatch, trace_service, process
+    ):
+        """The launcher of headless engines or of several API servers has no tracer,
+        so the engine and worker processes take the endpoint from their config."""
+        monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, raising=False)
+        monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
+        child = multiprocessing.get_context("spawn").Process(
+            target=_start_process, args=(process,)
+        )
+        child.start()
+        child.join()
+
+        assert trace_service.wait_for_spans(count=1)
+        assert [s["name"] for s in trace_service.get_all_spans()] == [process]
+
+
+def _start_process(process: str) -> None:
+    """Enter an engine core or worker process that ends after a start-up span."""
+
+    class Startup:
+        @instrument(span_name=process)
+        def __init__(self, *args, **kwargs):
+            raise SystemExit
+
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            numa_bind=False,
+            reconfigure_for_independent_dp_rank=lambda: None,
+            assigned_physical_gpu_ids=None,
+        ),
+        observability_config=ObservabilityConfig(
+            otlp_traces_endpoint=FAKE_TRACE_SERVER_ADDRESS
+        ),
+        kv_transfer_config=None,
+        watchdog_config=WatchdogConfig(),
+    )
+    if process == "engine_core":
+        run = core.EngineCoreProc.run_engine_core
+        core.EngineCoreProc = Startup
+        run(vllm_config=vllm_config)
+    else:
+        run = multiproc_executor.WorkerProc.worker_main
+        multiproc_executor.WorkerProc = Startup
+        _, ready_pipe = multiprocessing.Pipe(duplex=False)
+        run(vllm_config=vllm_config, ready_pipe=ready_pipe)

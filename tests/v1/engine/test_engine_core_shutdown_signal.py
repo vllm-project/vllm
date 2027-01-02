@@ -36,7 +36,7 @@ import queue
 import signal as signal_module
 from typing import Any
 
-from vllm.config import WatchdogConfig
+from vllm.config import ObservabilityConfig, WatchdogConfig
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -112,6 +112,7 @@ class _StubVllmConfig:
         self.parallel_config = _StubParallelConfig()
         self.model_config = _StubModelConfig()
         self.logging_config = None
+        self.observability_config = ObservabilityConfig()
         self.kv_transfer_config = None
         self.shutdown_timeout = 0
         # run_engine_core starts the watchdog from this field. The default

@@ -80,11 +80,12 @@ def maybe_init_worker_tracer(
     instrumenting_module_name: str,
     process_kind: str,
     process_name: str,
+    otlp_traces_endpoint: str | None = None,
 ):
     is_available, _, init_worker_tracer_fn, _, _ = _REGISTERED_TRACING_BACKENDS["otel"]
     if is_available():
         return init_worker_tracer_fn(
-            instrumenting_module_name, process_kind, process_name
+            instrumenting_module_name, process_kind, process_name, otlp_traces_endpoint
         )
 
 

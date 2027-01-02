@@ -282,6 +282,7 @@ def test_freeze_gc_after_clean_engine_core_shutdown(
         reconfigure_for_independent_dp_rank=lambda: None,
     )
     vllm_config.parallel_config = parallel_config
+    vllm_config.observability_config = SimpleNamespace(otlp_traces_endpoint=None)
 
     for name in (
         "maybe_register_config_serialize_by_value",

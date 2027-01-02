@@ -1749,7 +1749,12 @@ class EngineCoreProc(EngineCore):
             else:
                 process_title = "EngineCore"
             set_process_title(process_title)
-            maybe_init_worker_tracer("vllm.engine_core", "engine_core", process_title)
+            maybe_init_worker_tracer(
+                "vllm.engine_core",
+                "engine_core",
+                process_title,
+                vllm_config.observability_config.otlp_traces_endpoint,
+            )
             decorate_logs()
             if parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(process_title)
@@ -3230,6 +3235,7 @@ class EngineCoreActorMixin:
             instrumenting_module_name="vllm.engine_core",
             process_kind="engine_core",
             process_name=f"DPEngineCoreActor_DP{dp_rank}",
+            otlp_traces_endpoint=vllm_config.observability_config.otlp_traces_endpoint,
         )
 
         self.addresses = addresses
