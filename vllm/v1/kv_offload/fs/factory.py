@@ -23,8 +23,8 @@ class FSWorkerFactory:
     and set fs_backend_module_path in the config -- see get_worker_cls.
 
     Every backend is constructed as
-    cls(file_mapper=, blocks_per_file=, device=, kv_caches=, root_dir=,
-    extra_config=).
+    cls(file_mapper=, blocks_per_file=, min_file_size=, device=,
+    kv_caches=, root_dir=, extra_config=).
     """
 
     extra_config_keys = frozenset({"fs_backend", "fs_backend_module_path"})
@@ -97,6 +97,7 @@ class FSWorkerFactory:
         extra_config: Mapping[str, Any],
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -106,6 +107,7 @@ class FSWorkerFactory:
         return worker_cls(  # type: ignore[call-arg]
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,

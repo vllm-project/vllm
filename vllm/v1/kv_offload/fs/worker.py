@@ -98,10 +98,12 @@ class FSOffloadingWorker(OffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         kv_caches: CanonicalKVCaches,
     ):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
+        self._min_file_size = min_file_size
         self._kv_caches = kv_caches
         self._transfers: dict[int, _Transfer] = {}
         # A file is laid out like this worker's slot in a CPU row
@@ -136,7 +138,8 @@ class FSOffloadingWorker(OffloadingWorker):
         """Submit a batch of per-file I/O operations.
 
         Args:
-            file_ops: list of (file_path, ops) pairs.
+            file_ops: list of (file_path, ops) pairs. A stored file must be
+                at least `min_file_size` bytes long.
             is_store: True for device->file, False for file->device.
             ready_event: device data is not valid until this event
                 completes. Honor it with ready_event.synchronize() on an
@@ -325,6 +328,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         kv_caches: CanonicalKVCaches,
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
@@ -333,6 +337,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
             kv_caches=kv_caches,
         )
 
@@ -346,7 +351,13 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> int:
-        """Return the bytes written, or zero if the file was skipped."""
+        """Write device data to a file of at least `min_file_size` bytes. Raise
+        on a short write: in a padded file it reads back as zeros.
+
+        Returns:
+            The bytes written without padding, or zero if the file was skipped.
+
+        """
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -432,6 +443,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -440,6 +452,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
             kv_caches=kv_caches,
             device=device,
             max_io_threads=max_io_threads,
@@ -538,6 +551,8 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
             self._write(tmp_path, ops)
+            if os.path.getsize(tmp_path) < self._min_file_size:
+                os.truncate(tmp_path, self._min_file_size)
             try:
                 os.replace(tmp_path, file_path)
             except FileExistsError:

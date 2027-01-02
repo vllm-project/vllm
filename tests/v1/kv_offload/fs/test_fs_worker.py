@@ -81,7 +81,10 @@ class RecordingFSWorker(FSOffloadingWorker):
         )
         kv_caches = _make_kv_caches(pages, refs, first_group_refs)
         super().__init__(
-            file_mapper=mapper, blocks_per_file=blocks_per_file, kv_caches=kv_caches
+            file_mapper=mapper,
+            blocks_per_file=blocks_per_file,
+            min_file_size=0,
+            kv_caches=kv_caches,
         )
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
@@ -220,6 +223,7 @@ class PosixFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=self.mapper,
             blocks_per_file=2,
+            min_file_size=0,
             kv_caches=_make_kv_caches(),
             max_io_threads=1,
         )
@@ -350,7 +354,11 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
     mapper = MagicMock()
     mapper.get_file_name.side_effect = ["first", "second"]
     worker = ParallelFSWorker(
-        mapper, blocks_per_file=1, kv_caches=_make_kv_caches(), max_io_threads=2
+        mapper,
+        blocks_per_file=1,
+        min_file_size=0,
+        kv_caches=_make_kv_caches(),
+        max_io_threads=2,
     )
     ptrs = _make_device_ptrs(2, 1, 4, (0,))
     spec = FSLoadStoreSpec(_keys(2))
