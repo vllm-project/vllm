@@ -337,16 +337,14 @@ impl TextLlm {
         &self,
         PreparedTextRequest {
             text_request,
-            generate_request,
+            mut generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
-        // Like Python's `SamplingParams`, checked against the resolved
-        // temperature, after model generation-config defaults. Python raises a
-        // positive temperature below 0.01 to 0.01 first, so only zero is greedy.
         if n > NonZeroU32::MIN && generate_request.sampling_params.temperature == 0.0 {
             return Err(Error::GreedyParallelSampling { n: n.get() });
         }
+        apply_temperature_floor(&mut generate_request, n);
 
         let raw_streams = self.submit(generate_request, n).await?;
         let tokenizer = self.processor.tokenizer();
@@ -391,6 +389,15 @@ impl TextLlm {
     pub async fn shutdown(self) -> Result<()> {
         self.llm.shutdown().await?;
         Ok(())
+    }
+}
+
+/// Apply Python's floor before submission because each child omits `n` and
+/// 1e-5 rounds just below Python's greedy threshold in f32.
+fn apply_temperature_floor(request: &mut GenerateRequest, n: NonZeroU32) {
+    let t = request.sampling_params.temperature;
+    if t > 0.0 && t < 0.01 && (n > NonZeroU32::MIN || t >= 1e-5_f32) {
+        request.sampling_params.temperature = 0.01;
     }
 }
 

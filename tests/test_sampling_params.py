@@ -8,8 +8,26 @@ import pytest
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import SamplingType
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1e-6, 5e-6])
+def test_temperature_below_sampling_eps_is_greedy(temperature, caplog_vllm):
+    params = SamplingParams(temperature=temperature, top_p=0.9, top_k=5, min_p=0.1)
+    assert params.sampling_type == SamplingType.GREEDY
+    assert params.temperature == 0.0
+    assert (params.top_p, params.top_k, params.min_p) == (1.0, 0, 0.0)
+    assert "is less than 0.01" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize("temperature, n", [(1e-6, 2), (1e-5, 1), (0.009, 1)])
+def test_small_random_temperature_is_clamped(temperature, n, caplog_vllm):
+    params = SamplingParams(temperature=temperature, n=n)
+    assert params.sampling_type == SamplingType.RANDOM
+    assert params.temperature == 0.01
+    assert "is less than 0.01" in caplog_vllm.text
 
 
 @dataclass(slots=True)
