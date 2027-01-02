@@ -20,10 +20,12 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
+from vllm.logger import init_logger
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from .cutedsl.host import (
     stream,
+    supports_cluster,
     to_cute,
 )
 from .cutedsl.primitives import (
@@ -388,7 +390,9 @@ class _ProjectionKernel:
             )
 
 
+logger = init_logger(__name__)
 _compiled: dict = {}
+_fused_supported: dict = {}
 
 
 def _fused_layout(key: int, heads: int, gate: int) -> tuple[list[int], int]:
@@ -455,10 +459,45 @@ class IndexerProjection:
         _compiled[cache](*(to_cute(t, 16) for t in args), st)
         return key, weights, gate
 
-    def fused(self, x, q, norm, scale: float, padded: int, weights_dtype=torch.float32):
-        """(q_fp8 [M, padded, 128], scaled head weights [M, padded], normed key
-        [M, 128] BF16, kpool gate [M, 128] BF16), as `__call__` followed by
-        `indexer_query`."""
+    def _get_fused(self, args, scale: float, eps: float, m: int, k: int,
+                   padded: int, bf16: bool, dev, st):
+        rows = self.weight.shape[0]
+        cache = ("fused", rows, k, self.heads, padded, bf16, m, dev.index)
+        if cache not in _compiled:
+            kernel = _ProjectionKernel(
+                rows, k, self.key, self.heads, m, FUSED_WARPS, 1,
+                fused=(padded, self.slots.numel() // ROWS, self.first_head, bf16),
+            )  # fmt: skip
+            compiled = cute.compile(
+                kernel.fused_call, *(to_cute(t, 16) for t in args),
+                Float32(scale), Float32(eps), st,
+            )  # fmt: skip
+            ok = supports_cluster(
+                compiled,
+                dev.index,
+                grid=kernel.ctas,
+                threads=32 * FUSED_WARPS,
+                cluster=kernel.cluster,
+                smem=kernel.smem + kernel.fused_smem + 128,
+            )
+            _compiled[cache] = compiled
+            _fused_supported[cache] = ok
+            if not ok:
+                logger.info_once(
+                    "DSA fused indexer needs a %d-CTA cluster which is unsupported "
+                    "on device %d (tokens=%d); falling back to the 2-kernel CuTe "
+                    "indexer path",
+                    kernel.cluster,
+                    dev.index,
+                    m,
+                )
+        return _compiled[cache], _fused_supported[cache]
+
+    def try_fused(
+        self, x, q, norm, scale: float, padded: int, weights_dtype=torch.float32
+    ):
+        """Like `fused`, or None when this device cannot launch the fused
+        kernel's cluster width."""
         m, k = x.shape
         assert x.is_contiguous() and q.is_contiguous()
         dev = x.device
@@ -470,22 +509,28 @@ class IndexerProjection:
         args = (self.fused_weight, x, gate, q, words, w_out, key, norm.weight,
                 norm.bias, self.slots)  # fmt: skip
         st = stream(dev)
-        rows = self.weight.shape[0]
         bf16 = weights_dtype == torch.bfloat16
-        cache = ("fused", rows, k, self.heads, padded, bf16, m, dev.index)
-        if cache not in _compiled:
-            kernel = _ProjectionKernel(
-                rows, k, self.key, self.heads, m, FUSED_WARPS, 1,
-                fused=(padded, self.slots.numel() // ROWS, self.first_head, bf16),
-            )  # fmt: skip
-            _compiled[cache] = cute.compile(
-                kernel.fused_call, *(to_cute(t, 16) for t in args),
-                Float32(scale), Float32(norm.eps), st,
-            )  # fmt: skip
-        _compiled[cache](
+        compiled, ok = self._get_fused(
+            args, scale, norm.eps, m, k, padded, bf16, dev, st
+        )
+        if not ok:
+            return None
+        compiled(
             *(to_cute(t, 16) for t in args), Float32(scale), Float32(norm.eps), st
         )
         return q_out, w_out, key, gate
+
+    def fused(self, x, q, norm, scale: float, padded: int, weights_dtype=torch.float32):
+        """(q_fp8 [M, padded, 128], scaled head weights [M, padded], normed key
+        [M, 128] BF16, kpool gate [M, 128] BF16), as `__call__` followed by
+        `indexer_query`."""
+        result = self.try_fused(x, q, norm, scale, padded, weights_dtype)
+        if result is None:
+            raise RuntimeError(
+                f"DSA fused indexer requires a {self.key // ROWS}-CTA cluster, "
+                f"which is unsupported on device {x.device.index}"
+            )
+        return result
 
 
 class IndexerStage:
@@ -516,10 +561,15 @@ class IndexerStage:
         scale = ind.softmax_scale * ind.n_head**-0.5
         padded = max(ind.n_head, MQA_MIN_HEADS)
         dtype = self.weights_dtype
-        if _fuse(hidden_states.shape[0], ind.n_head):
-            q_fp8, weights, k, gate_score = self.projection.fused(
+        fused_out = (
+            self.projection.try_fused(
                 hidden_states, q, ind.k_norm, scale, padded, dtype
             )
+            if _fuse(hidden_states.shape[0], ind.n_head)
+            else None
+        )
+        if fused_out is not None:
+            q_fp8, weights, k, gate_score = fused_out
         else:
             k, weights, gate_score = self.projection(hidden_states)
             q_fp8, weights, k = indexer_query(

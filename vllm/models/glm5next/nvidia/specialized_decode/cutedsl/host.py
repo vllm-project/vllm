@@ -126,6 +126,50 @@ def check_residency(compiled, device_index: int, grid: int, threads: int, what: 
         )
 
 
+def supports_cluster(
+    compiled,
+    device_index: int,
+    grid: int,
+    threads: int,
+    cluster: int,
+    smem: int,
+) -> bool:
+    """Whether `device_index` can launch `compiled` with a 1D cluster of
+    `cluster` CTAs given `threads` per CTA and `smem` bytes of dynamic shared
+    memory."""
+    if cluster <= 1:
+        return True
+    _, function = resolve_kernel(compiled, device_index)
+    attribute = cuda.CUfunction_attribute
+    if cluster > 8:
+        (status,) = cuda.cuFuncSetAttribute(
+            function,
+            attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+            1,
+        )
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            return False
+    if smem > 0:
+        (status,) = cuda.cuFuncSetAttribute(
+            function,
+            attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            smem,
+        )
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            return False
+    config = cuda.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = grid, 1, 1
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
+    config.sharedMemBytes = smem
+    dim = cuda.CUlaunchAttribute()
+    dim.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+    dim.value.clusterDim.x = cluster
+    dim.value.clusterDim.y = dim.value.clusterDim.z = 1
+    config.attrs, config.numAttrs = [dim], 1
+    status, clusters = cuda.cuOccupancyMaxActiveClusters(function, config)
+    return status == cuda.CUresult.CUDA_SUCCESS and clusters > 0
+
+
 def prepare_shared_carveout(compiled, device_index: int, value: int):
     """Restore `value` (CuTe's launcher drops preferred_smem_carveout) as a driver
     function attribute; call once before capture."""
