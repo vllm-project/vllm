@@ -5,7 +5,9 @@
 import hashlib
 import math
 import os
+import struct
 import weakref
+from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1141,13 +1143,14 @@ def get_request_block_hasher(
     batches of new blocks are hashed on a lazily created pool of that many
     threads. The digests, and so the block hashes, are the same.
     """
+    int_width = struct.calcsize("i")
+    unpack_tokens = struct.Struct(f"{hash_block_size}i").unpack_from
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
         if start_token_idx + hash_block_size > num_tokens:
-            # Early stop when there no new full blocks created.
             return []
 
         curr_mm_idx = 0
@@ -1161,6 +1164,13 @@ def get_request_block_hasher(
                     start_token_idx + hash_block_size,
                 )
 
+        # Unpack TokenBuffer's native ints directly, but keep list-backed
+        # requests on the slice path.
+        tokens = request._all_token_ids
+        token_buffer = (
+            tokens if isinstance(tokens, array) and tokens.typecode == "i" else None
+        )
+
         if num_prompt_embeds_hash_threads > 1:
             _prehash_prompt_embeds_blocks(
                 request,
@@ -1171,19 +1181,38 @@ def get_request_block_hasher(
                 num_prompt_embeds_hash_threads,
             )
 
-        prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
-        )
-        new_block_hashes: list[BlockHash] = []
-        while True:
-            end_token_idx = start_token_idx + hash_block_size
-            if end_token_idx > num_tokens:
-                # We only hash full blocks
-                break
+        # Without MM or prompt embeddings, unsalted blocks share the same keys.
+        reuse_keys = not mm_features and request.prompt_embeds is None
+        common_keys: tuple[Any, ...] | None = None
+        if reuse_keys and request.lora_request:
+            common_keys = tuple(_gen_lora_extra_hash_keys(request))
 
-            # MM and LoRA requests need extra keys for block-hash computation.
-            if num_hash_lookahead_tokens:
-                hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
+        block_starts = range(
+            start_token_idx, num_tokens - hash_block_size + 1, hash_block_size
+        )
+        parent = request.block_hashes[-1] if request.block_hashes else None
+        new_block_hashes: list[BlockHash] = []
+        if (
+            token_buffer is not None
+            and reuse_keys
+            and not num_hash_lookahead_tokens
+            and not request.cache_salt
+        ):
+            # No position-dependent keys on the common text-only path.
+            for idx in block_starts:
+                block_tokens = unpack_tokens(token_buffer, idx * int_width)
+                parent = BlockHash(
+                    caching_hash_fn((parent or NONE_HASH, block_tokens, common_keys))
+                )
+                new_block_hashes.append(parent)
+            return new_block_hashes
+
+        for start_token_idx in block_starts:
+            end_token_idx = start_token_idx + hash_block_size
+            hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
+            if reuse_keys and (start_token_idx != 0 or not request.cache_salt):
+                extra_keys = common_keys
+            elif num_hash_lookahead_tokens:
                 extra_keys, curr_mm_idx = generate_lookahead_block_hash_extra_keys(
                     request,
                     start_token_idx,
@@ -1191,6 +1220,12 @@ def get_request_block_hasher(
                     hash_end_token_idx,
                     curr_mm_idx,
                 )
+            else:
+                extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
+                    request, start_token_idx, end_token_idx, curr_mm_idx
+                )
+
+            if num_hash_lookahead_tokens:
                 if num_hash_lookahead_tokens == 1:
                     extra_keys = (extra_keys, request.all_token_ids[end_token_idx])
                 else:
@@ -1198,22 +1233,16 @@ def get_request_block_hasher(
                         extra_keys,
                         *request.all_token_ids[end_token_idx:hash_end_token_idx],
                     )
-            else:
-                extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-                    request, start_token_idx, end_token_idx, curr_mm_idx
-                )
 
-            # Compute the hash of the current block.
-            block_tokens = token_slice(
-                request._all_token_ids, start_token_idx, end_token_idx
+            block_tokens = (
+                unpack_tokens(token_buffer, start_token_idx * int_width)
+                if token_buffer is not None
+                else token_slice(tokens, start_token_idx, end_token_idx)
             )
-            block_hash = hash_block_tokens(
-                caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
+            parent = hash_block_tokens(
+                caching_hash_fn, parent, block_tokens, extra_keys
             )
-
-            new_block_hashes.append(block_hash)
-            start_token_idx += hash_block_size
-            prev_block_hash_value = block_hash
+            new_block_hashes.append(parent)
 
         return new_block_hashes
 
