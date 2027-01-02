@@ -269,8 +269,6 @@ sequenceDiagram
 
 ### Configuration
 
-Bidirectional transfer requires `PP=1` on both P and D. A pipeline-parallel producer cannot receive KV from D on later turns, even with `kv_role="kv_producer"`. Keep `bidirectional_kv_xfer` disabled when P uses PP.
-
 Enable bidirectional KV transfer by setting `bidirectional_kv_xfer` in `kv_connector_extra_config` on **both** P and D instances:
 
 ```bash
@@ -449,8 +447,8 @@ For multi-host DP deployment, only need to provide the host/port of the head ins
 - **kv_consumer**: For decoder instances that consume KV caches from prefiller
 - **kv_both** (deprecated): Previously used as a catch-all when the role was not predetermined. This value is now deprecated for NixlConnector and will be removed in a future release.
 
-With `pipeline_parallel_size > 1`, both NIXL connectors require
-`kv_role="kv_producer"` and reject `kv_consumer` and `kv_both`.
+With `pipeline_parallel_size > 1`, `NixlPushConnector` requires
+`kv_role="kv_producer"`; the pull `NixlConnector` takes every role.
 See the [pipeline-parallel support restrictions](nixl_connector_compatibility.md#pipeline-parallelism)
 before selecting the cache layout and transfer mode.
 

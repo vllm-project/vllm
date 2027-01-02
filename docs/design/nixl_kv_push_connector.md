@@ -196,9 +196,9 @@ others write nothing and finish the request at once.
 A peer's KV regions do not line up with the local ones by index under
 pipeline parallelism (PP) or a hybrid (HMA) KV layout:
 
-* a PP-sharded prefiller (**P**) holds only a slice of the model's
-  layers while the `PP=1` decoder (**D**) holds them all, so region
-  counts differ;
+* a PP stage holds only a slice of the model's layers while a `PP=1`
+  peer holds them all, and the stages of two PP instances may split the
+  layers differently, so region counts differ;
 * with HMA, layers of several cache groups can share one region, and
   which layers share a region can differ between P and D.
 
@@ -253,9 +253,10 @@ Invariants enforced when pairing:
 * for push, the remote D must hold every layer of the local P stage; remote
   layers owned by other P stages are skipped;
 * for pull from a PP1 peer, the remote must hold every required local layer;
-* for pull from a PP producer, each remote stage holds a subset of the local
-  D's layers. `_add_remote_stage` checks that all stages together hold every
-  required local KV layer exactly once when all stages are known. A missing or
+* for pull from a PP producer, the remote stages hold the local layers between
+  them; a local PP stage skips the remote layers it does not hold.
+  `_add_remote_stage` checks that all stages together hold every required
+  local KV layer exactly once when all stages are known. A missing or
   duplicated layer fails the handshake instead of leaving stale KV;
 * a remote that does not advertise its layers fails the handshake
   instead of falling back to pairing by index;
@@ -267,9 +268,9 @@ Invariants enforced when pairing:
   (`NixlAgentMetadata.layer_group_ids`), so this is caught even when the
   layer's region is shared by several groups.
 
-Decode-side PP is unsupported because completions are counted per
-consumer TP rank. Both connectors therefore require `kv_role="kv_producer"`
-under PP and reject bidirectional transfer, which would make P a receiver.
+Push decode-side PP is unsupported: a push registration carries the
+decoder's TP size but not its PP size, so P would only know D's first stage.
+`NixlPushConnector` therefore requires `kv_role="kv_producer"` under PP.
 Every PP stage of a Mamba/SSM hybrid must hold an attention layer. DCP in push
 mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
@@ -278,12 +279,14 @@ across TP ranks, so producer TP1 to consumer TP2 is supported.
 
 ### Pull from pipeline stages
 
-The PP1 decoder handshakes with the source TP ranks it needs in every P stage.
-For each TP `ReadSpec`, it submits READs using that stage's region pairs,
-capacities, descriptor handle and agent. Thus the number of READs depends on
-the TP mapping and the groups with blocks to transfer; it is not always one
-READ per stage. A stage with no blocks to read still receives a completion
-notification, including on a full D prefix-cache hit.
+Every decoder worker, in each D PP stage, handshakes with the source TP ranks it
+needs in every P stage. For each TP `ReadSpec`, it submits READs using that
+stage's region pairs, capacities, descriptor handle and agent. Thus the number
+of READs depends on the TP mapping and the groups with blocks to transfer; it
+is not always one READ per stage. A stage with no blocks to read, or none of
+the local stage's layers, still receives a completion notification, including
+on a full D prefix-cache hit. Each notification carries the number of decoder
+workers that notify the P worker: the D TP ranks reading it times D's PP size.
 
 A notification completes the request on its P worker. The P scheduler releases
 the request's blocks only after completion is aggregated across all P TP and
