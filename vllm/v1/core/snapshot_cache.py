@@ -272,10 +272,8 @@ class SnapshotCache:
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
-        # Snapshots extended with the window and state blocks they would inherit.
+        # Copies of snapshots, extended in place with the blocks they would inherit.
         extended: dict[SnapshotNode, SnapshotNode] = {}
-        # Full-context blocks they would inherit, in chunks to avoid long copies.
-        prefixes: dict[SnapshotNode, list[list[KVCacheBlock]]] = {}
         shared = []
         successor: dict[SnapshotNode, SnapshotNode | None] = {}
         for key in islice(chain(self._evict_first, self.lru), limit):
@@ -290,29 +288,22 @@ class SnapshotCache:
             while child in successor:
                 child = successor[child]
             successor[node] = child
-            prefix = prefixes.pop(node, [])
-            node = extended.get(node, node)
+            node = extended.get(node) or replace(node, blocks=[*map(list, node.blocks)])
             if child is None:
-                yield from chain.from_iterable(chain(prefix, node.blocks))
+                yield from chain.from_iterable(node.blocks)
                 continue
 
-            blocks = extended.get(child, child).blocks.copy()
             for gid in self.block_sizes:
+                blocks = node.blocks[gid]
                 inherited = self._inherited_slice(node, child, gid)
-                if gid in self.full_context_ids:
-                    prefix.append(node.blocks[gid][inherited])
-                else:
-                    blocks[gid] = node.blocks[gid][inherited] + blocks[gid]
-                yield from node.blocks[gid][: inherited.start]
-                yield from node.blocks[gid][inherited.stop :]
-            extended[child] = replace(child, blocks=blocks)
-            prefix += prefixes.get(child, [])
-            prefixes[child] = prefix
+                yield from chain(blocks[: inherited.start], blocks[inherited.stop :])
+                del blocks[inherited.stop :], blocks[: inherited.start]
+                blocks += extended.get(child, child).blocks[gid]
+            extended[child] = replace(child, blocks=node.blocks)
 
         # A full drain eventually releases the shared prefixes as well.
         for node in islice(shared, max(0, limit - len(self.nodes))):
-            blocks = extended.get(node, node).blocks
-            yield from chain.from_iterable(chain(prefixes.get(node, []), blocks))
+            yield from chain.from_iterable(extended.get(node, node).blocks)
 
     def clear(self) -> None:
         for node in self.nodes.values():
