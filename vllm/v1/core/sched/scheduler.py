@@ -1489,7 +1489,8 @@ class Scheduler(SchedulerInterface):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
-                        break
+                        skip_request(request_queue)
+                        continue
                     take_async_kv = False
                     continue
 
@@ -2152,7 +2153,12 @@ class Scheduler(SchedulerInterface):
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        waiting_queue = (
+            self.async_kv_waiting
+            if self._uses_async_kv_waiting(request)
+            else self.waiting
+        )
+        waiting_queue.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -3278,19 +3284,23 @@ class Scheduler(SchedulerInterface):
         if self.queued_workload_tally is not None:
             self.queued_workload_tally.refresh(request)
 
+    def _uses_async_kv_waiting(self, request: Request) -> bool:
+        return (
+            self.connector is not None
+            and not request.skip_reading_external_kv
+            and bool(
+                self.scheduler_config.max_num_inflight_kv_loads
+                or self.scheduler_config.max_async_kv_loads_per_step
+            )
+            and self.connector.may_load_async(request)
+        )
+
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
         if self._holds_kv_blocks(request):
             self.kv_holding_waiting.add_request(request)
-        elif (
-            self.connector is not None
-            and (
-                self.scheduler_config.max_num_inflight_kv_loads
-                or self.scheduler_config.max_async_kv_loads_per_step
-            )
-            and self.connector.may_load_async(request)
-        ):
+        elif self._uses_async_kv_waiting(request):
             self.async_kv_waiting.add_request(request)
         else:
             self.waiting.add_request(request)

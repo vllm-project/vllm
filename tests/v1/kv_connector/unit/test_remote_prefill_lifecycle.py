@@ -264,6 +264,131 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert late.status == RequestStatus.WAITING
 
 
+@pytest.mark.parametrize("max_inflight, max_per_step", [(1, None), (None, 1), (8, 1)])
+def test_waiting_queue_async_kv_load_limits_do_not_block_local_requests(
+    monkeypatch, max_inflight, max_per_step
+):
+    """Throttled async loads in `waiting` don't hold back local requests."""
+    vllm_config = create_vllm_config(
+        max_num_seqs=2,
+        kv_connector="MockKVConnector",
+        kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
+    )
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = max_inflight
+    vllm_config.scheduler_config.max_async_kv_loads_per_step = max_per_step
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    remote = [
+        create_request(block_size=block_size, num_tokens=block_size * 3)
+        for _ in range(3)
+    ]
+    local = create_request(block_size=block_size, num_tokens=block_size)
+    remote_ids = {r.request_id for r in remote}
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda req, _: (
+            (block_size * 2, True) if req.request_id in remote_ids else (0, False)
+        ),
+    )
+    for request in (*remote, local):
+        scheduler.add_request(request)
+    assert len(scheduler.async_kv_waiting) == 0
+    assert list(scheduler.waiting) == [*remote, local]
+
+    scheduler.schedule()
+    assert remote[0].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.running == [local]
+    assert list(scheduler.waiting) == remote[1:]
+    assert set(remote[1:]) <= scheduler.deferred_waiting
+    assert not scheduler.prefill_capacity_bound
+
+
+def test_preempted_async_kv_request_does_not_starve_local_or_lose_load_order(
+    monkeypatch,
+):
+    """A preempted async-KV request neither blocks local requests behind it
+    while in-flight load slots are full nor loses background load priority."""
+    block_size = 16
+    vllm_config = create_vllm_config(
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        block_size=block_size,
+        kv_connector="MockKVConnector",
+        kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
+    )
+    vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    scheduler = create_scheduler(vllm_config, num_blocks=10)
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda req, _: (
+            (req.num_tokens - 1, True)
+            if (req.kv_transfer_params or {}).get("do_remote_prefill")
+            else (0, False)
+        ),
+    )
+
+    local_0 = create_request(1, block_size=block_size, num_tokens=block_size * 4)
+    r_preempt = create_request(
+        2, block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    inflight = create_request(
+        3, block_size=block_size, num_tokens=block_size + 8, do_remote_prefill=True
+    )
+    local_1 = create_request(4, block_size=block_size, num_tokens=block_size)
+    later_remote = create_request(
+        5, block_size=block_size, num_tokens=block_size + 8, do_remote_prefill=True
+    )
+
+    # Step 1: local_0 runs (4 blocks); r_preempt loads remote KV (2 blocks).
+    scheduler.add_request(local_0)
+    scheduler.add_request(r_preempt)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output([local_0], finished_recving={r_preempt.request_id}),
+    )
+
+    # Step 2: local_0 grows to 5 blocks, r_preempt runs (2 blocks), and inflight
+    # takes the sole async load slot and last 2 blocks (5 + 2 + 2 = 9 usable).
+    scheduler.add_request(inflight)
+    scheduler.add_request(local_1)
+    out = scheduler.schedule()
+    assert scheduler.running == [local_0, r_preempt]
+    assert inflight.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.update_from_output(out, create_model_runner_output([local_0, r_preempt]))
+
+    # Step 3: r_preempt needs a 3rd block with 0 free and is preempted,
+    # freeing 2 blocks while inflight still holds the sole async load slot.
+    out = scheduler.schedule()
+    assert r_preempt.status == RequestStatus.PREEMPTED
+    scheduler.update_from_output(out, create_model_runner_output([local_0]))
+
+    # Step 4: r_preempt is blocked on max_num_inflight_kv_loads=1, but local_1
+    # (1 block <= 2 free blocks) must be admitted rather than starved.
+    scheduler.add_request(later_remote)
+    out = scheduler.schedule()
+    assert local_1.request_id in out.num_scheduled_tokens
+    assert scheduler.running == [local_0, local_1]
+    assert r_preempt.status == RequestStatus.PREEMPTED
+
+    # Step 5: local_0 finishes and inflight finishes receiving + promotes,
+    # filling max_num_seqs=2 (loads_only=True); r_preempt reloads before later_remote.
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_0, local_1], finished_recving={inflight.request_id}
+        ),
+    )
+    scheduler.finish_requests(local_0.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.schedule()
+    assert scheduler.running == [local_1, inflight]
+    assert r_preempt.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert later_remote.status == RequestStatus.WAITING
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()
