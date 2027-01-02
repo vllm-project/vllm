@@ -414,6 +414,7 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         content_format: "ChatTemplateContentFormat",
         normalize_for_jinja: bool = True,
+        parse_tool_call_arguments: bool = True,
     ) -> tuple[
         list["ConversationMessage"],
         MultiModalDataDict | None,
@@ -434,6 +435,7 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_processor_kwargs=params.mm_processor_kwargs,
             normalize_for_jinja=normalize_for_jinja,
             mm_processor=self.mm_processor,
+            parse_tool_call_arguments=parse_tool_call_arguments,
         )
 
     async def _parse_chat_messages_async(
@@ -443,6 +445,7 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         content_format: "ChatTemplateContentFormat",
         normalize_for_jinja: bool = True,
+        parse_tool_call_arguments: bool = True,
     ) -> tuple[
         list["ConversationMessage"],
         MultiModalDataDict | None,
@@ -458,6 +461,7 @@ class BaseRenderer(ABC, Generic[_T]):
             mm_processor_kwargs=params.mm_processor_kwargs,
             normalize_for_jinja=normalize_for_jinja,
             mm_processor=self.mm_processor,
+            parse_tool_call_arguments=parse_tool_call_arguments,
         )
 
     @property
