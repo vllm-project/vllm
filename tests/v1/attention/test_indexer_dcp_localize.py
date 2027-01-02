@@ -1369,7 +1369,7 @@ def test_rocm_dcp_topk_merge_matches_global_topk(
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
 @pytest.mark.parametrize(
     "kv_dtype,num_heads",
-    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 128)],
+    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 64), ("fp8", 128)],
 )
 @pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
 @torch.inference_mode()
@@ -1489,6 +1489,7 @@ def test_rocm_sparse_mla_dcp_bf16_head_bucket(
 
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: gfx942)
     monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: False)
     seen_heads = []
 
     def mla_decode_fwd(q, kv, out, *args, **kwargs):
@@ -1534,6 +1535,28 @@ def test_rocm_sparse_mla_dcp_bf16_head_bucket(
     )
     assert seen_heads == [dispatched_heads]
     assert out.shape == (n, num_heads, impl.kv_lora_rank)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
+@pytest.mark.parametrize("need_lse", [False, True])
+def test_gfx1250_sparse_mla_dcp_lse_stays_on_aiter(monkeypatch, need_lse):
+    """gfx1250 sends BF16 rope rows to Triton, whose kernel returns no LSE."""
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        _use_rocm_sparse_triton,
+    )
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: True)
+    uses_triton = _use_rocm_sparse_triton(
+        kv_cache_dtype="auto",
+        head_size=576,
+        kv_lora_rank=512,
+        num_prefills=0,
+        num_decodes=2,
+        num_decode_tokens=2,
+        max_query_len=1,
+        need_lse=need_lse,
+    )
+    assert uses_triton is not need_lse
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")

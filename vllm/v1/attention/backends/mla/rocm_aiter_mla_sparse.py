@@ -270,18 +270,20 @@ def _use_rocm_sparse_triton(
     num_decodes: int,
     num_decode_tokens: int,
     max_query_len: int,
+    need_lse: bool = False,
 ) -> bool:
     """Select the rope-free BF16 path not supported by AITER sparse MLA.
 
     The ragged Triton kernel indexes metadata per query token, so multi-token
     speculative verification rows have the same capability requirements as
-    plain decode rows.
+    plain decode rows. It returns no LSE, so gfx1250 keeps rope rows that need
+    one (the DCP merge) on AITER.
     """
     from vllm.platforms.rocm import on_gfx1250
 
     return (
         not kv_cache_dtype.startswith("fp8")
-        and (head_size == kv_lora_rank or on_gfx1250())
+        and (head_size == kv_lora_rank or (on_gfx1250() and not need_lse))
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -947,14 +949,14 @@ class ROCMAiterMLASparseMetadataBuilder(
             else 0
         )
         attention_context = vllm_config.compilation_config.static_forward_context
-        # Sink decode must use AITER's nonpersistent path. In particular,
-        # gfx942 has no persistent+LSE kernel, and its metadata heuristic
-        # terminates for HY-V4's TP1 H64 shape. The Triton sparse MLA kernel
-        # never reads the persistent metadata either.
+        # Sink decode goes through the LSE op, not this builder's persistent
+        # metadata. In particular, gfx942 has no persistent+LSE kernel, and its
+        # metadata heuristic terminates for HY-V4's TP1 H64 shape. The Triton
+        # sparse MLA kernel never reads the persistent metadata either.
         # fp8_ds_mla never reads it either: its forward_mqa branch always
         # routes to aiter's Triton sparse_mla_fwd.
         # DCP attends each layer's local top-k slots, so the per-token KV
-        # lengths differ by layer and need the nonpersistent LSE path.
+        # lengths differ by layer and go through the LSE op instead.
         # HiSparse attends on the hot buffer through the Triton kernel too.
         self._use_persistent_metadata = (
             self.dcp_world_size == 1
@@ -1461,6 +1463,25 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             raise NotImplementedError(
                 "ROCm sparse DCP with indexer dcp_scores requires fp8_ds_mla"
             )
+        if self.dcp_world_size > 1 and self.kv_cache_dtype != "fp8_ds_mla":
+            # Fail at startup if AITER returns no LSE for the gathered heads.
+            dtype = (
+                current_platform.fp8_dtype()
+                if self.kv_cache_dtype.startswith("fp8")
+                else vllm_config.model_config.dtype
+            )
+            if rocm_aiter_ops.mla_decode_lse_needs_persistent_plan(
+                AiterMLAHelper.get_actual_mla_num_heads(
+                    num_heads * self.dcp_world_size
+                ),
+                1,
+                dtype,
+                dtype,
+            ):
+                logger.info_once(
+                    "ROCM_AITER_MLA_SPARSE: DCP decode plans AITER's persistent "
+                    "MLA kernel for its LSE."
+                )
         self.index_epoch: int = _index_epoch(
             self.topk_indices_buffer, self.owns_indexer
         )
@@ -1633,6 +1654,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         num_heads = num_heads or self.num_heads
         base_mla_num_heads = AiterMLAHelper.get_actual_mla_num_heads(num_heads)
         mla_num_heads = base_mla_num_heads
+        # Triton applies sinks itself, so only the caller's LSE rules it out.
+        caller_needs_lse = need_lse
         need_lse = need_lse or self.sinks is not None
         from vllm.platforms.rocm import on_gfx942
 
@@ -1668,6 +1691,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 num_decodes=attn_metadata.num_decodes,
                 num_decode_tokens=attn_metadata.num_decode_tokens,
                 max_query_len=attn_metadata.max_query_len,
+                need_lse=caller_needs_lse,
             )
         ):
             output = torch.empty(
