@@ -717,18 +717,24 @@ class OutputProcessor:
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
+                is_pooling = req_state.detokenizer is None
                 if req_state.queue is not None and (
                     request_output := req_state.make_request_output(
                         new_token_ids=[],
                         # Set pooling_output is not None to
                         # correctly enter the abort pooling branch
-                        pooling_output=EMPTY_CPU_TENSOR
-                        if req_state.detokenizer is None
-                        else None,
+                        pooling_output=EMPTY_CPU_TENSOR if is_pooling else None,
                         finish_reason=FinishReason.ABORT,
                         stop_reason=None,
                         kv_transfer_params=None,
                         ec_transfer_params=None,
+                        error=RequestError(
+                            code="request_aborted",
+                            message="The request was aborted.",
+                            retryable=True,
+                        )
+                        if is_pooling
+                        else None,
                     )
                 ):
                     req_state.queue.put(request_output)
