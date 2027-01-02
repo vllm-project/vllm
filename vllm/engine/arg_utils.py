@@ -633,6 +633,8 @@ class EngineArgs:
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
+    warm_prefill_reserve_tokens: int = SchedulerConfig.warm_prefill_reserve_tokens
+    warm_prefill_max_skips: int = SchedulerConfig.warm_prefill_max_skips
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
@@ -1900,6 +1902,14 @@ class EngineArgs:
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
         )
         scheduler_group.add_argument(
+            "--warm-prefill-reserve-tokens",
+            **scheduler_kwargs["warm_prefill_reserve_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--warm-prefill-max-skips",
+            **scheduler_kwargs["warm_prefill_max_skips"],
+        )
+        scheduler_group.add_argument(
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
         )
@@ -2927,6 +2937,8 @@ class EngineArgs:
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
+            warm_prefill_reserve_tokens=self.warm_prefill_reserve_tokens,
+            warm_prefill_max_skips=self.warm_prefill_max_skips,
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,

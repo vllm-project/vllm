@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, ClassVar
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -103,6 +103,7 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    _WARM_PREFILL_COOLDOWN_STEPS: ClassVar[int] = 4
 
     def __init__(
         self,
@@ -163,6 +164,14 @@ class Scheduler(SchedulerInterface):
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
+        self.warm_prefill_reserve_tokens = (
+            self.scheduler_config.warm_prefill_reserve_tokens
+            if self.scheduler_config.enable_chunked_prefill
+            else 0
+        )
+        self.warm_prefill_max_skips = self.scheduler_config.warm_prefill_max_skips
+        self._warm_prefill_miss_step = -self._WARM_PREFILL_COOLDOWN_STEPS
+        self._warm_prefill_skip_counts: dict[str, int] = {}
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -624,6 +633,15 @@ class Scheduler(SchedulerInterface):
                 "long_prefill_token_threshold must be above the prefill chunk "
                 f"alignment ({alignment})."
             )
+        if (
+            config.warm_prefill_reserve_tokens > 0
+            and self.max_num_scheduled_tokens - config.warm_prefill_reserve_tokens
+            <= alignment
+        ):
+            raise ValueError(
+                "max_num_batched_tokens - warm_prefill_reserve_tokens must be "
+                f"above the prefill chunk alignment ({alignment})."
+            )
         if config.disable_chunked_mm_input:
             raise ValueError(
                 "disable_chunked_mm_input is not supported with a prefill chunk "
@@ -802,6 +820,39 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
+    def _warm_prefill_running_reserve(
+        self, req_index: int, already_reserved: bool, reserve_for_waiting: bool
+    ) -> int:
+        """Token budget a multi-step running prefill leaves for other requests."""
+        reserve = self.warm_prefill_reserve_tokens
+        if reserve_for_waiting:
+            return reserve // 2 if already_reserved else reserve
+        # When not reserving a slice for waiting requests (no waiting work to
+        # admit, or waiting warm-slice is in cooldown), reserve only what
+        # trailing running requests need (capped at `reserve`) so running
+        # decodes or short prefills keep making progress without leaving unused
+        # token budget.
+        trailing_tokens = 0
+        for other_req in self.running[req_index + 1 :]:
+            trailing_tokens += max(
+                0,
+                other_req.num_tokens_with_spec
+                + other_req.num_output_placeholders
+                - other_req.num_computed_tokens,
+            )
+            if trailing_tokens >= reserve:
+                return reserve
+        return trailing_tokens
+
+    def _undo_warm_prefill_skips(self, skipped_reqs: list[Request]) -> None:
+        for req in skipped_reqs:
+            remaining = self._warm_prefill_skip_counts.get(req.request_id, 0)
+            if remaining <= 1:
+                self._warm_prefill_skip_counts.pop(req.request_id, None)
+            else:
+                self._warm_prefill_skip_counts[req.request_id] = remaining - 1
+        skipped_reqs.clear()
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -875,6 +926,27 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        can_admit_waiting = (
+            bool(self.waiting)
+            and len(self.running) + self.num_waiting_for_streaming_input
+            < self.max_num_active_reqs
+        )
+        warm_prefill_enabled = (
+            self.warm_prefill_reserve_tokens > 0
+            and not defer_prefills
+            and token_budget > self.warm_prefill_reserve_tokens
+        )
+        warm_slice_active = (
+            warm_prefill_enabled
+            and can_admit_waiting
+            and (self.current_step - self._warm_prefill_miss_step)
+            >= self._WARM_PREFILL_COOLDOWN_STEPS
+        )
+        warm_running_reserve_active = warm_prefill_enabled and (
+            warm_slice_active or len(self.running) > 1
+        )
+        reserved_from_running = False
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -914,6 +986,22 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if warm_running_reserve_active:
+                effective_budget = min(token_budget, input_budget - draft_slots)
+                if num_new_tokens > effective_budget:
+                    reserve_cur = self._warm_prefill_running_reserve(
+                        req_index, reserved_from_running, warm_slice_active
+                    )
+                    min_chunk = (
+                        max(self.prefill_chunk_alignment, self.block_size)
+                        if self.need_mamba_block_aligned_split
+                        else self.prefill_chunk_alignment
+                    )
+                    if reserve_cur > 0 and effective_budget - reserve_cur >= min_chunk:
+                        num_new_tokens = min(
+                            num_new_tokens, effective_budget - reserve_cur
+                        )
+                        reserved_from_running = True
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1214,6 +1302,13 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            can_skip_waiting_long_prefill = (
+                warm_slice_active
+                and can_admit_waiting
+                and self.warm_prefill_max_skips > 0
+                and (reserved_from_running or len(self.waiting) > 1)
+            )
+            warm_skipped_in_step: list[Request] = []
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1237,9 +1332,24 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.async_kv_waiting
                 else:
                     break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
+                if not request_queue:
+                    if (
+                        warm_skipped_in_step
+                        and not reserved_from_running
+                        and not scheduled_new_reqs
+                    ):
+                        # No running prefill reserved a slice and all scanned
+                        # waiting requests were long prefills. Restore them and
+                        # admit in queue order instead of emitting an idle step.
+                        self._undo_warm_prefill_skips(warm_skipped_in_step)
+                        self._warm_prefill_miss_step = self.current_step
+                        if step_skipped_waiting:
+                            self.waiting.prepend_requests(step_skipped_waiting)
+                            step_skipped_waiting.clear()
+                        can_skip_waiting_long_prefill = False
+                        continue
+                    break
+                if not loads_only and input_budget <= draft_slots:
                     break
 
                 request = request_queue.peek_request()
@@ -1506,6 +1616,22 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    if (
+                        can_skip_waiting_long_prefill
+                        and request_queue is self.waiting
+                        and (request.num_tokens - effective_computed_tokens)
+                        > request_token_budget
+                        and self._warm_prefill_skip_counts.get(request_id, 0)
+                        < self.warm_prefill_max_skips
+                    ):
+                        self._warm_prefill_skip_counts[request_id] = (
+                            self._warm_prefill_skip_counts.get(request_id, 0) + 1
+                        )
+                        warm_skipped_in_step.append(request)
+                        skip_request(request_queue)
+                        # Keep deferred long prefills counted as eligible work.
+                        self.deferred_waiting.discard(request)
+                        continue
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1796,6 +1922,8 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                if self._warm_prefill_skip_counts:
+                    self._warm_prefill_skip_counts.pop(request_id, None)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -1876,6 +2004,16 @@ class Scheduler(SchedulerInterface):
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+
+            if (
+                warm_slice_active
+                and bool(self.waiting)
+                and not scheduled_new_reqs
+                and token_budget > 0
+            ):
+                self._warm_prefill_miss_step = self.current_step
+            if self._warm_prefill_skip_counts and not self.waiting:
+                self._warm_prefill_skip_counts.clear()
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -3713,6 +3851,8 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        if self._warm_prefill_skip_counts:
+            self._warm_prefill_skip_counts.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:

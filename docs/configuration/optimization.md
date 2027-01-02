@@ -129,6 +129,16 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### Warm-Prefill Token Reservation
+
+In mixed workloads where long cold prompts share a server with short or prefix-cached turns (for example, multi-turn coding agents), a multi-step chunked prefill can occupy the entire `max_num_batched_tokens` budget for many consecutive steps and inflate TTFT for queued short turns.
+
+Enable token reservation with `--warm-prefill-reserve-tokens <N>` (default `0`, disabled; must be strictly less than `--max-num-batched-tokens`):
+
+- Running multi-step chunked prefills yield up to `N` tokens per step so queued requests whose uncached prompt length fits in the reserved slice can complete in the same step.
+- Waiting long prefills ahead of shorter requests are skipped up to `--warm-prefill-max-skips` consecutive steps (default `4`; set `0` to disable skipping) before being admitted unconditionally to prevent starvation.
+- When no queued short request fits in a reserved slice (all-long-prefill bursts), a short cooldown automatically restores full `max_num_batched_tokens` utilization.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.
