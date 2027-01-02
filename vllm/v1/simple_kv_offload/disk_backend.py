@@ -198,6 +198,26 @@ class DiskBackend:
         q = self._store_queue if is_store else self._load_queue
         q.put((src_blocks, dst_blocks, event_idx, events_list, wait_event))
 
+    def flush(self) -> None:
+        """Wait until all previously queued store and load copies are submitted."""
+        if self._shutdown:
+            return
+        barriers: list[tuple[threading.Event, threading.Thread]] = []
+        for q, thread in (
+            (self._store_queue, self._store_thread),
+            (self._load_queue, self._load_thread),
+        ):
+            if thread is not None and thread.is_alive():
+                done = threading.Event()
+                q.put(done)
+                barriers.append((done, thread))
+        for done, thread in barriers:
+            while not done.wait(timeout=0.05):
+                if self._shutdown:
+                    return
+                if not thread.is_alive():
+                    break
+
     def shutdown(self) -> None:
         if self._shutdown:
             return
@@ -243,6 +263,9 @@ class DiskBackend:
             item = self._store_queue.get()
             if item is None:
                 return
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
             (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
             if wait_event is not None:
                 stream.wait_event(wait_event)
@@ -277,6 +300,9 @@ class DiskBackend:
             item = self._load_queue.get()
             if item is None:
                 return
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
             (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
             if wait_event is not None:
                 stream.wait_event(wait_event)
