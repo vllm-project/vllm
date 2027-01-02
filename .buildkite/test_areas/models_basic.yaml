@@ -779,9 +779,14 @@ steps:
   - vllm/models/qwen3_5/
   - vllm/model_executor/models/qwen3_next.py
   - tests/models/qwen3_5/
+  - vllm/v1/attention/backends/gdn_attn.py
+  - tests/models/language/generation/test_hybrid.py
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s tests/models/qwen3_5/
+  - >-
+    pytest -v -s
+    tests/models/qwen3_5/
+    tests/models/language/generation/test_hybrid.py::test_qwen_gdn_varlen_full_graph_apc_and_wake
   mirror:
     amd:
       automatic_shard: true

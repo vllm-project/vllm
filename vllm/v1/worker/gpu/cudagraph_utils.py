@@ -383,7 +383,14 @@ class CudaGraphManager:
         """Yield the configured shapes before expanding microbatch variants."""
         compilation_config = self.compilation_config
         decode_mode = self.cudagraph_mode.decode_mode()
-        separate_decode = self.cudagraph_mode.separate_routine()
+        # Capture dedicated decode FULL graphs alongside token-keyed FULL graphs
+        # when the model has Mamba/SSM layers (e.g. Qwen GDN): pure decode steps
+        # keep their specialized recurrent decode kernel while prefill/mixed
+        # steps replay token-keyed varlen FULL graphs.
+        separate_decode = self.cudagraph_mode.separate_routine() or (
+            self.cudagraph_mode == CUDAGraphMode.FULL
+            and self.vllm_config.model_config.is_hybrid
+        )
         if separate_decode and self.varlen_decode:
             # Varlen decode graphs take any mix of 1..decode_query_len tokens per
             # request, worst case 1 token per request (or max_num_reqs).
@@ -902,6 +909,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 kv_cache_config,
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
+                uniform_token_count=desc.uniform_token_count,
                 pcp_manager=pcp_manager,
                 update_input_batch_hook=update_input_batch_hook,
             )
@@ -1005,16 +1013,25 @@ def prepare_inputs_to_capture(
     kv_cache_config: KVCacheConfig,
     full_cudagraph: bool,
     max_query_len: int | None = None,
+    uniform_token_count: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
     update_input_batch_hook: Callable[[InputBatch], None] | None = None,
 ) -> AttentionState:
+    is_token_keyed_full = (
+        full_cudagraph and max_query_len is None and uniform_token_count is None
+    )
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
         # even when the dummy batch distributes one token to each request.
         max_query_len = num_tokens
     input_batch = InputBatch.make_dummy(
-        num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
+        num_reqs,
+        num_tokens,
+        input_buffers,
+        max_query_len=max_query_len,
+        uniform_token_count=uniform_token_count,
+        is_prefill=is_token_keyed_full,
     )
     if pcp_manager is not None:
         input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)

@@ -105,6 +105,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     use_cdna3_launchers,
 )
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
@@ -114,13 +115,18 @@ from vllm.utils.torch_utils import (
     aux_stream,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+)
 from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionBackend,
     GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -566,6 +572,124 @@ def _log_gdn_backend_decision(
         )
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _zero_varlen_qkv_tail_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        cu_seqlens_ptr,
+        num_seqs,
+        num_tokens,
+        q_row_elems: tl.constexpr,
+        v_row_elems: tl.constexpr,
+        BLOCK_COLS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        valid_tokens = tl.load(cu_seqlens_ptr + num_seqs)
+        if row < valid_tokens or row >= num_tokens:
+            return
+        col = tl.program_id(1) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+        col_in_q = col < q_row_elems
+        zeros_q = tl.zeros((BLOCK_COLS,), dtype=q_ptr.dtype.element_ty)
+        tl.store(q_ptr + row * q_row_elems + col, zeros_q, mask=col_in_q)
+        tl.store(k_ptr + row * q_row_elems + col, zeros_q, mask=col_in_q)
+        col_in_v = col < v_row_elems
+        zeros_v = tl.zeros((BLOCK_COLS,), dtype=v_ptr.dtype.element_ty)
+        tl.store(v_ptr + row * v_row_elems + col, zeros_v, mask=col_in_v)
+
+    @triton.jit
+    def _zero_varlen_tensor_tail_kernel(
+        out_ptr,
+        cu_seqlens_ptr,
+        num_seqs,
+        num_tokens,
+        row_elems: tl.constexpr,
+        BLOCK_COLS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        valid_tokens = tl.load(cu_seqlens_ptr + num_seqs)
+        if row < valid_tokens or row >= num_tokens:
+            return
+        col = tl.program_id(1) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+        mask = col < row_elems
+        zeros = tl.zeros((BLOCK_COLS,), dtype=out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * row_elems + col, zeros, mask=mask)
+
+
+def _zero_varlen_qkv_tail(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> None:
+    """Zero unwritten bucket-tail rows `[cu_seqlens[-1]:]` of q, k, v in place."""
+    num_tokens = q.size(0)
+    num_seqs = cu_seqlens.size(0) - 1
+    if num_tokens == 0 or num_seqs < 0:
+        return
+    if (
+        HAS_TRITON
+        and q.is_cuda
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        q_row_elems = q.stride(0)
+        v_row_elems = v.stride(0)
+        block_cols = 512
+        grid = (num_tokens, triton.cdiv(max(q_row_elems, v_row_elems), block_cols))
+        _zero_varlen_qkv_tail_kernel[grid](
+            q,
+            k,
+            v,
+            cu_seqlens,
+            num_seqs,
+            num_tokens,
+            q_row_elems=q_row_elems,
+            v_row_elems=v_row_elems,
+            BLOCK_COLS=block_cols,
+        )
+        return
+    padding = (
+        torch.arange(num_tokens, device=q.device, dtype=cu_seqlens.dtype)
+        >= cu_seqlens[-1]
+    ).view(-1, 1, 1)
+    q.masked_fill_(padding, 0)
+    k.masked_fill_(padding, 0)
+    v.masked_fill_(padding, 0)
+
+
+def _zero_varlen_output_tail(
+    output: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> None:
+    """Zero unwritten bucket-tail rows `[cu_seqlens[-1]:]` of output in place."""
+    num_tokens = output.size(0)
+    num_seqs = cu_seqlens.size(0) - 1
+    if num_tokens == 0 or num_seqs < 0:
+        return
+    if HAS_TRITON and output.is_cuda and output.is_contiguous():
+        row_elems = output.stride(0)
+        block_cols = 512
+        grid = (num_tokens, triton.cdiv(row_elems, block_cols))
+        _zero_varlen_tensor_tail_kernel[grid](
+            output,
+            cu_seqlens,
+            num_seqs,
+            num_tokens,
+            row_elems=row_elems,
+            BLOCK_COLS=block_cols,
+        )
+        return
+    padding = (
+        torch.arange(num_tokens, device=output.device, dtype=cu_seqlens.dtype)
+        >= cu_seqlens[-1]
+    ).view(-1, 1, 1)
+    output.masked_fill_(padding, 0)
+
+
 def fi_chunk_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -584,11 +708,16 @@ def fi_chunk_gated_delta_rule(
     checkpoint_state_indices: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     output_state_indices: torch.Tensor | None = None,
+    padded_varlen: bool = False,
 ):
     """With `state_indices`, `initial_state` is the state pool: sequence `i`
     reads row `state_indices[i]` and writes its final state in place, to row
     `output_state_indices[i]` when given (then a read row of -1 is the zero
-    state)."""
+    state). Set `padded_varlen` when the QKV buffers span a graph bucket
+    and unused rows may be uninitialized; on SM90 this zeroes `q`, `k`, `v`
+    tail rows in place before calling FlashInfer and zeroes `output` tail
+    rows afterwards.
+    """
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
@@ -601,6 +730,14 @@ def fi_chunk_gated_delta_rule(
     q = q.squeeze(0).contiguous()
     k = k.squeeze(0).contiguous()
     v = v.squeeze(0).contiguous()
+
+    if padded_varlen and current_platform.is_device_capability(90):
+        assert cu_seqlens is not None
+        # SM90 loads whole QKV tiles, including rows the fused conv did not
+        # write. A NaN in those rows can contaminate live outputs and state.
+        # TODO(flashinfer#10900): remove once the upstream SM90 kernel fix is
+        # in the supported FlashInfer version and verified against padded tails.
+        _zero_varlen_qkv_tail(q, k, v, cu_seqlens)
 
     g = g.squeeze(0).contiguous()
     beta = beta.squeeze(0).contiguous()
@@ -636,11 +773,14 @@ def fi_chunk_gated_delta_rule(
     # FlashInfer returns (output, state) when output_final_state=True,
     # or just output when output_final_state=False.
     # Unsqueeze back to 4D (1, L, H, D) to match fla output format
-    if output_final_state:
-        output, final_state = result
-        return output.unsqueeze(0), final_state
-    else:
-        return result.unsqueeze(0), None
+    output, final_state = result if output_final_state else (result, None)
+    if padded_varlen:
+        assert cu_seqlens is not None
+        # Zero only unwritten bucket-tail rows [cu_seqlens[-1]:] so SM90's
+        # TMA store past cu_seqlens[-1] and SM100's uninitialized tail rows
+        # never contaminate downstream reductions (e.g. dynamic FP8 scales).
+        _zero_varlen_output_tail(output, cu_seqlens)
+    return output.unsqueeze(0), final_state
 
 
 def _register_fla_prefill_warmup(vllm_config: VllmConfig) -> None:
@@ -910,12 +1050,55 @@ class ChunkGatedDeltaRule(CustomOp):
         return o, final_state
 
 
+class QwenGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+    """Metadata builder for Qwen GDN supporting 1D varlen CUDAGraphMode.FULL."""
+
+    @classmethod
+    def _supports_update_block_table(cls) -> bool:
+        return cls is QwenGDNAttentionMetadataBuilder
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        hf_text_config = vllm_config.model_config.hf_text_config
+        if (
+            cls is QwenGDNAttentionMetadataBuilder
+            and current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            )
+            and hasattr(torch.ops._C, "gdn_prefill_conv")
+            and _resolve_gdn_prefill_backend(vllm_config)[1] == "flashinfer"
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and isinstance(kv_cache_spec, MambaSpec)
+            and kv_cache_spec.dtypes[0] == torch.bfloat16
+            and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+            and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+            and getattr(hf_text_config, "linear_conv_kernel_dim", None) == 4
+            and getattr(hf_text_config, "hidden_act", None) in ("silu", "swish")
+            and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config.speculative_config is None
+            and not vllm_config.cache_config.use_replayssm
+            and not vllm_config.cache_config.use_kda_recoverssm
+        ):
+            return AttentionCGSupport.ALWAYS
+        return AttentionCGSupport.UNIFORM_BATCH
+
+
 class QwenGDNAttentionBackend(GDNAttentionBackend):
     """GDN_ATTN for the Qwen layer, the only one made batch-invariant."""
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
         return current_platform.is_cuda()
+
+    @classmethod
+    def get_builder_cls(cls) -> type[GDNAttentionMetadataBuilder]:
+        return QwenGDNAttentionMetadataBuilder
 
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
@@ -2418,6 +2601,60 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
+        if attn_metadata.unified_varlen_full_cg:
+            conv_state = (
+                self.kv_cache[0]
+                if is_conv_state_dim_first()
+                else self.kv_cache[0].transpose(-1, -2)
+            )
+            ssm_state = self.kv_cache[1]
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            conv_weights = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
+            assert self.conv1d.bias is None
+            assert self.activation in ("silu", "swish")
+            assert gdn_prefill_conv_supported(
+                mixed_qkv[:num_actual_tokens],
+                conv_weights,
+                conv_state,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+            assert attn_metadata.prefill_query_start_loc is not None
+            assert attn_metadata.prefill_state_indices is not None
+            assert attn_metadata.prefill_has_initial_state is not None
+            raw_qkv = mixed_qkv[:num_actual_tokens]
+            q, k, v, g, beta = gdn_prefill_conv(
+                raw_qkv,
+                conv_weights,
+                conv_state,
+                query_start_loc=attn_metadata.prefill_query_start_loc,
+                cache_indices=attn_metadata.prefill_state_indices,
+                has_initial_state=attn_metadata.prefill_has_initial_state,
+                a=a[:num_actual_tokens],
+                b=b[:num_actual_tokens],
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                head_dim=self.head_k_dim,
+                output_g_exp=True,
+                beta_scale=self.beta_scale,
+            )
+            self._forward_flashinfer_prefill(
+                q.unsqueeze(0),
+                k.unsqueeze(0),
+                v.unsqueeze(0),
+                g.unsqueeze(0),
+                beta.unsqueeze(0),
+                attn_metadata,
+                ssm_state=ssm_state,
+                conv_state=conv_state,
+                conv_input=raw_qkv,
+                output=core_attn_out[:num_actual_tokens],
+            )
+            return
+
         if (
             (self.use_replayssm or self.enable_packed_recurrent_decode)
             and attn_metadata.spec_sequence_masks is None
@@ -3072,6 +3309,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # it runs depends on what shares the step, so batch invariance skips it.
         use_cp = (
             not envs.VLLM_BATCH_INVARIANT
+            and not attn_metadata.unified_varlen_full_cg
             and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
@@ -3095,7 +3333,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 state_indices == NULL_BLOCK_ID, -1
             )
         state_checkpoints = None
-        if plan is not None:
+        direct_pool_checkpoints = (
+            attn_metadata.unified_varlen_full_cg and plan is not None
+        )
+        if direct_pool_checkpoints:
+            # In-graph unified varlen FULL graphs write checkpoints directly
+            # into the `ssm_state` pool via `checkpoint_state_indices` (-1
+            # skips unused boundaries), avoiding workspace allocation.
+            state_checkpoints = ssm_state
+        elif plan is not None:
             (state_checkpoints,) = current_workspace_manager().get_simultaneous(
                 self._checkpoint_buffer_spec
             )
@@ -3118,6 +3364,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state_indices=None if plan is None else plan.slots,
             state_indices=read_indices,
             output_state_indices=write_indices,
+            padded_varlen=attn_metadata.unified_varlen_full_cg,
         )
         if use_cp:
             # The CP route writes every row in place, dummy rows included.
@@ -3131,10 +3378,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             attn_metadata.checkpoint,
             raw_qkv=conv_input,
             conv_state=conv_state,
-            recurrent_checkpoint=state_checkpoints,
-            recurrent_state=ssm_state,
+            recurrent_checkpoint=(
+                None if direct_pool_checkpoints else state_checkpoints
+            ),
+            recurrent_state=None if direct_pool_checkpoints else ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
-            recurrent_rows=plan.rows,
+            recurrent_rows=None if direct_pool_checkpoints else plan.rows,
             trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out
