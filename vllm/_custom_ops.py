@@ -3100,6 +3100,7 @@ def fused_gdn_decode_post_conv_mtp(
         norm_eps,
         output_gate_activation,
         enable_pdl,
+        envs.VLLM_BATCH_INVARIANT,
     )
     return out
 
