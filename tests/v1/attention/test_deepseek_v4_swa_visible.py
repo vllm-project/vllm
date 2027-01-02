@@ -19,6 +19,7 @@ from transformers import DeepseekV4Config
 from typing_extensions import TypedDict
 
 from tests.v1.attention.utils import create_vllm_config
+from vllm.config import SpeculativeConfig
 from vllm.models.deepseek_v4.common.ops.cache_utils import (
     build_flashinfer_mixed_sparse_indices,
     combine_topk_swa_indices,
@@ -542,6 +543,7 @@ def make_builder(
         DeepseekSparseSWAMetadataBuilder
     ] = DeepseekSparseSWAMetadataBuilder,
     deepseek_v4_config: bool = True,
+    num_dspark_tokens: int | None = None,
 ) -> DeepseekSparseSWAMetadataBuilder:
     vision_fields = dict(vision_n_layers=2, vision_max_n_token=max_image_tokens)
     vllm_config = create_vllm_config(
@@ -559,6 +561,13 @@ def make_builder(
             layer_types=["sliding_attention"],
             sliding_window=window,
             **vision_fields,
+        )
+    if num_dspark_tokens is not None:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="dspark",
+            num_speculative_tokens=num_dspark_tokens,
+            target_model_config=vllm_config.model_config,
+            target_parallel_config=vllm_config.parallel_config,
         )
     spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE,
@@ -859,10 +868,6 @@ def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     """A DSpark draft graph refreshes its non-causal SWA metadata in place
     instead of rebuilding it, so the refresh must match a fresh build. The ROCm
     builder also refreshes the ragged form its decode kernel reads."""
-    from vllm.v1.attention.backends.mla.compressor_utils import (
-        get_dspark_swa_index_width,
-    )
-
     if rocm and not _on_gfx950():
         pytest.skip("the ROCm builder updates draft metadata in place on gfx950")
     builder_cls = DeepseekSparseSWAMetadataBuilder
@@ -876,19 +881,12 @@ def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     query_lens = [num_spec] * 3
 
     def make_dspark_builder():
-        builder = make_builder(vision=False, builder_cls=builder_cls)
-        builder.is_dspark = True
-        builder.noncausal_index_width = get_dspark_swa_index_width(WINDOW, num_spec)
-        builder.decode_threshold = num_spec
-        if rocm and isinstance(builder, DeepseekV41ROCMAiterSparseSWAMetadataBuilder):
-            # Sized in __init__ from a DSpark spec config, which this config lacks.
-            max_tokens = builder.vllm_config.scheduler_config.max_num_batched_tokens
-            builder.decode_swa_ragged_indices_buffer = torch.empty(
-                max_tokens * builder.noncausal_index_width,
-                dtype=torch.int32,
-                device=builder.device,
-            )
-        return builder
+        return make_builder(
+            vision=False,
+            model_name="deepseek-ai/DeepSeek-V4.1-Flash",
+            builder_cls=builder_cls,
+            num_dspark_tokens=num_spec,
+        )
 
     def common_metadata(seq_lens):
         query_start_loc, seq_lens_t, _, slot_mapping, block_table = make_batch(
@@ -921,6 +919,7 @@ def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     captured.block_table_tensor.copy_(replay.block_table_tensor)
     builder.update_draft_decode_metadata(md)
 
+    assert md.num_decode_tokens == sum(query_lens)
     assert md.decode_swa_width == builder.noncausal_index_width
     torch.testing.assert_close(md.decode_swa_lens, expected.decode_swa_lens)
     torch.testing.assert_close(md.decode_swa_indices, expected.decode_swa_indices)

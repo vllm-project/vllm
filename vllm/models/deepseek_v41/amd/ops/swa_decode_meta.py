@@ -299,7 +299,7 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
         width = builder.noncausal_index_width
         if builder.decode_swa_indices_noncausal is None:
             builder.decode_swa_indices_noncausal = torch.zeros(
-                builder._max_tokens,
+                builder.max_decode_tokens,
                 1,
                 width,
                 dtype=torch.int32,
