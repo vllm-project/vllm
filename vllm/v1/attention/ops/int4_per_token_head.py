@@ -66,6 +66,50 @@ def unpack_int4_nibbles(packed):
 
 
 @triton.jit
+def _store_page_prefix(
+    key,
+    value,
+    slots,
+    prefix,
+    prefix_block_stride: tl.int64,
+    prefix_head_stride: tl.int64,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    PADDED_DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SINKS: tl.constexpr,
+):
+    """Freeze a causal two-sample mean per page, even across split appends."""
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    slot = tl.load(slots + token).to(tl.int64)
+    if slot < 0:
+        return
+    offset = slot % BLOCK
+    if (offset >= 2) & (offset >= SINKS):
+        return
+    page = prefix + slot // BLOCK * prefix_block_stride + head * prefix_head_stride
+    channels = tl.arange(0, PADDED_DIM)
+    valid = channels < DIM
+    start = (token * HEADS + head) * DIM
+    sample = tl.load(key + start + channels, valid, 0.0)
+    if offset == 0:
+        tl.store(page + channels, sample, valid)
+    if offset == 1:
+        previous = tl.load(slots + token - 1, token > 0, -1)
+        if previous == slot - 1:
+            first = tl.load(key + start - HEADS * DIM + channels, valid, 0.0)
+        else:
+            first = tl.load(page + channels, valid, 0.0)
+        mean = (first.to(tl.float32) + sample.to(tl.float32)) * 0.5
+        tl.store(page + DIM + channels, mean, valid)
+    if offset < SINKS:
+        sink = page + (2 + 2 * offset) * DIM + channels
+        tl.store(sink, sample, valid)
+        tl.store(sink + DIM, tl.load(value + start + channels, valid, 0.0), valid)
+
+
+@triton.jit
 def _reshape_cache_int4_kernel(
     key_ptr,
     value_ptr,
@@ -94,6 +138,9 @@ def _reshape_cache_int4_kernel(
     head_size: tl.constexpr,
     head_size_v: tl.constexpr,
     PACKED_HEAD_PADDED: tl.constexpr,
+    prefix_ptr=None,
+    prefix_block_stride: int | None = None,
+    prefix_head_stride: int | None = None,
 ):
     """INT4 asymmetric quantization with zero-point steganography."""
     tok = tl.program_id(0)
@@ -117,6 +164,11 @@ def _reshape_cache_int4_kernel(
 
     k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(tl.float32)
     k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(tl.float32)
+    if prefix_ptr is not None:
+        mean = prefix_ptr + blk * prefix_block_stride + head * prefix_head_stride
+        mean += tl.minimum(slot_in_blk, 1) * head_size
+        k_even -= tl.load(mean + even_offs, even_k_mask, 0.0).to(tl.float32)
+        k_odd -= tl.load(mean + odd_offs, odd_k_mask, 0.0).to(tl.float32)
 
     # V is loaded before K is stored so that both loads are in flight together.
     half_v = head_size_v // 2
@@ -229,6 +281,7 @@ def _run_reshape_kernel(
     v_scale_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     packing_factor: int,
+    prefix: torch.Tensor | None = None,
 ) -> None:
     """Launch the packed INT4 reshape kernel."""
     num_tokens, num_kv_heads, head_size = key.shape
@@ -243,6 +296,9 @@ def _run_reshape_kernel(
         num_warps = min(16, max(1, packed_padded // 32))
 
     kernel[(num_tokens, num_kv_heads)](
+        prefix_ptr=prefix,
+        prefix_block_stride=prefix.stride(0) if prefix is not None else None,
+        prefix_head_stride=prefix.stride(1) if prefix is not None else None,
         key_ptr=key,
         value_ptr=value,
         key_cache_ptr=key_cache,
@@ -351,6 +407,10 @@ def _attn_packed(
     v_cache_delta: tl.int64,
     K_ALIGN: tl.constexpr,
     V_ALIGN: tl.constexpr,
+    prefix_ptr=None,
+    prefix_block_stride: int | None = None,
+    prefix_head_stride: int | None = None,
+    SINK_TOKENS: tl.constexpr = 0,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -532,6 +592,40 @@ def _attn_packed(
         v_zp = (vs_bits & 0xF).to(tl.float32)
         v_token_head_scales = (vs_bits & -16).to(tl.float32, bitcast=True)
 
+        if prefix_ptr is not None:
+            page = prefix_ptr + physical_block_idx * prefix_block_stride
+            page += kv_head_idx * prefix_head_stride
+            mean = page + tl.minimum(slot_in_blk, 1) * HEAD_SIZE
+            valid = tile_mask[:, None] & packed_dim_mask[None, :]
+            mean_even = tl.load(mean[:, None] + offs_s0[None, :], valid, 0.0)
+            mean_odd = tl.load(mean[:, None] + offs_s1[None, :], valid, 0.0)
+            K_s0 = (K_s0 - k_zp[None, :]) * k_token_head_scales[None, :] + tl.trans(
+                mean_even
+            )
+            K_s1 = (K_s1 - k_zp[None, :]) * k_token_head_scales[None, :] + tl.trans(
+                mean_odd
+            )
+            if SINK_TOKENS > 0:
+                is_sink = seq_offset < SINK_TOKENS
+                keep = valid & is_sink[:, None]
+                sink = page + (2 + 2 * slot_in_blk) * HEAD_SIZE
+                even = sink[:, None] + offs_s0[None, :]
+                odd = sink[:, None] + offs_s1[None, :]
+                K_s0 = tl.where(
+                    is_sink[None, :], tl.trans(tl.load(even, keep, 0.0)), K_s0
+                )
+                K_s1 = tl.where(
+                    is_sink[None, :], tl.trans(tl.load(odd, keep, 0.0)), K_s1
+                )
+                V_s0 = tl.where(
+                    is_sink[:, None], tl.load(even + HEAD_SIZE, keep, 0.0), V_s0
+                )
+                V_s1 = tl.where(
+                    is_sink[:, None], tl.load(odd + HEAD_SIZE, keep, 0.0), V_s1
+                )
+                v_zp = tl.where(is_sink, 0.0, v_zp)
+                v_token_head_scales = tl.where(is_sink, 1.0, v_token_head_scales)
+
         query_abs_pos = context_len + query_pos[:, None]
         seq_mask = compute_kv_seq_mask(
             query_abs_pos,
@@ -549,9 +643,12 @@ def _attn_packed(
         # subtracts the ``zp * sum(Q)`` correction term.
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
         raw_dot = tl.dot(Q_s0, K_s0) + tl.dot(Q_s1, K_s1)
-        S += (raw_dot - Q_sum[:, None] * k_zp[None, :]) * (
-            scale * k_token_head_scales[None, :]
-        )
+        if prefix_ptr is not None:
+            S += raw_dot * scale
+        else:
+            S += (raw_dot - Q_sum[:, None] * k_zp[None, :]) * (
+                scale * k_token_head_scales[None, :]
+            )
 
         if USE_SOFTCAP:
             S = apply_softcap(S, softcap)
@@ -672,6 +769,7 @@ def _launch_packed_attn(
     softmax_segm_max,
     softmax_segm_expsum,
     packing_factor: int,
+    prefix: torch.Tensor | None = None,
 ):
     """Launch `_attn_packed` for one of the sub-byte modes.
 
@@ -743,6 +841,10 @@ def _launch_packed_attn(
     k_align, v_align, v_cache_delta = kv_tile_alignment(k_cache, v_cache)
 
     _attn_packed[grid](
+        prefix_ptr=prefix,
+        prefix_block_stride=prefix.stride(0) if prefix is not None else None,
+        prefix_head_stride=prefix.stride(1) if prefix is not None else None,
+        SINK_TOKENS=prefix.shape[2] // 2 - 1 if prefix is not None else 0,
         output_ptr=out,
         segm_output_ptr=segm_output_ptr,
         segm_max_ptr=segm_max_ptr,
@@ -846,12 +948,30 @@ def reshape_and_cache_int4(
     *,
     k_scale_cache: torch.Tensor,
     v_scale_cache: torch.Tensor,
+    prefix: torch.Tensor | None = None,
 ) -> None:
     """Pre-rotate (RHT), pack to INT4 and write into the paged cache."""
     key = single_rht(key.float()).to(key.dtype)
     value = single_rht(value.float()).to(value.dtype)
+    if prefix is not None:
+        tokens, heads, dim = key.shape
+        block_size = key_cache.shape[1]
+        _store_page_prefix[(tokens, heads)](
+            key.contiguous(),
+            value.contiguous(),
+            slot_mapping,
+            prefix,
+            prefix.stride(0),
+            prefix.stride(1),
+            HEADS=heads,
+            DIM=dim,
+            PADDED_DIM=triton.next_power_of_2(dim),
+            BLOCK=block_size,
+            SINKS=prefix.shape[2] // 2 - 1,
+        )
     _run_reshape_kernel(
         _reshape_cache_int4_kernel,
+        prefix=prefix,
         key=key,
         value=value,
         key_cache=key_cache,
@@ -890,8 +1010,13 @@ def unified_attention_int4(
     softmax_segm_output: torch.Tensor | None = None,
     softmax_segm_max: torch.Tensor | None = None,
     softmax_segm_expsum: torch.Tensor | None = None,
+    prefix: torch.Tensor | None = None,
 ) -> None:
     """Paged attention over the INT4 packed cache, writing into *out*.
+
+    With a protected page, adding its mean to dequantized K in FP32
+    folds the q·mean correction into QK before any logit soft cap.
+    Only logical sequence-prefix positions use the unquantized K/V.
 
     The forward RHT has norm `sqrt(b)` for `b` the largest power-of-two
     divisor of `head_size` (`b == head_size` for power-of-two sizes), so
@@ -904,6 +1029,7 @@ def unified_attention_int4(
     softmax_scale = softmax_scale / rht_norm
 
     _launch_packed_attn(
+        prefix=prefix,
         q=q,
         k_cache=k_cache,
         v_cache=v_cache,

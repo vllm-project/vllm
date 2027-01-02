@@ -859,6 +859,8 @@ class EngineArgs:
     kv_cache_dtype_skip_layers: list[str] = get_field(
         CacheConfig, "kv_cache_dtype_skip_layers"
     )
+    kv_cache_preset: str | None = CacheConfig.kv_cache_preset
+    num_sink_tokens: int = get_field(CacheConfig, "num_sink_tokens")
     kv_cache_dtype_per_layer: dict[CacheDType, str] = get_field(
         CacheConfig, "kv_cache_dtype_per_layer"
     )
@@ -1523,6 +1525,8 @@ class EngineArgs:
         cache_group.add_argument(
             "--kv-cache-dtype-skip-layers", **cache_kwargs["kv_cache_dtype_skip_layers"]
         )
+        cache_group.add_argument("--kv-cache-preset", **cache_kwargs["kv_cache_preset"])
+        cache_group.add_argument("--num-sink-tokens", **cache_kwargs["num_sink_tokens"])
         cache_group.add_argument(
             "--kv-cache-dtype-per-layer", **cache_kwargs["kv_cache_dtype_per_layer"]
         )
@@ -2536,6 +2540,8 @@ class EngineArgs:
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            kv_cache_preset=self.kv_cache_preset,
+            num_sink_tokens=self.num_sink_tokens,
             kv_cache_dtype_per_layer=self.kv_cache_dtype_per_layer,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
