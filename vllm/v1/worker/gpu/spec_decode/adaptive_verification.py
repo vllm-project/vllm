@@ -423,6 +423,8 @@ class AdaptiveVerificationManager:
         assign_draft_token_budget(
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
+        # Initialize the TP broadcast before the first binding draft budget.
+        get_tp_group().broadcast(capacities, src=0)
 
     def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
         """Serve a drafter that stops early: each step, hand it its stopping
