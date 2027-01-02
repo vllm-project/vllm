@@ -366,8 +366,9 @@ def _int8_quantize(
             # Static per-tensor: use the optimized CUDA kernel
             A, A_scale, _ = ops.scaled_int8_quant(A, scale=A_scale)
         elif A_scale is None:
-            # Dynamic per-tensor: compute scale then quantize via kernel
-            A_scale = torch.clamp(A.abs().max() / 127.0, min=1e-10)
+            # The CUDA kernel reads an FP32 scale. Promote before dividing so
+            # the scale floor also survives FP16 underflow.
+            A_scale = torch.clamp(A.abs().max().float() / 127.0, min=1e-10)
             A, A_scale, _ = ops.scaled_int8_quant(A, scale=A_scale)
     else:
         assert not per_act_token
