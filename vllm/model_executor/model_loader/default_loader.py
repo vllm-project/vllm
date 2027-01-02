@@ -16,7 +16,10 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    StackedColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
@@ -594,7 +597,10 @@ class DefaultModelLoader(BaseModelLoader):
         )
         if enable_weights_track:
             self.track_weights_loading(
-                model, loaded_weights, quantized=model_config.quantization is not None
+                model,
+                loaded_weights,
+                quantized=model_config.quantization is not None,
+                strict=self.enable_weights_track is True,
             )
 
     def track_weights_loading(
@@ -602,6 +608,7 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
         loaded_weights: set[str] | None,
         quantized: bool = False,
+        strict: bool = True,
     ) -> None:
         weights_to_load = {name for name, _ in model.named_parameters()}
         if loaded_weights is not None:
@@ -613,11 +620,11 @@ class DefaultModelLoader(BaseModelLoader):
                 # ignore online quantization scales
                 quant_method = getattr(module, "quant_method", None)
                 has_online_quant = getattr(quant_method, "uses_meta_device", False)
-                has_postprocess_quant = getattr(
-                    quant_method, "process_weights_after_loading", None
-                )
-                # ignore kv_cache scale and online quant scale,
-                # which can be missing in checkpoints
+                has_postprocess_quant = not isinstance(
+                    quant_method, UnquantizedLinearMethod
+                ) and getattr(quant_method, "process_weights_after_loading", None)
+                # Ignore only parameters that a checkpoint cannot carry.
+                # Unquantized linear weights still have to come from the checkpoint.
                 if has_online_quant or has_postprocess_quant:
                     for param_name, param in module.named_parameters():
                         # On a quantized model, every parameter has to come from
@@ -630,8 +637,8 @@ class DefaultModelLoader(BaseModelLoader):
                         # - empty placeholders hold no data, e.g. the qzeros
                         #   moe_wna16 registers for symmetric GPTQ;
                         # - _CONFIG_BUILT_PARAMS come from the quantization config.
-                        # Unquantized models, where this check runs by default,
-                        # keep the module-wide exemption.
+                        # Ordinary unquantized linear modules still have to load
+                        # their weight tensor, so do not exempt them here.
                         if (
                             quantized
                             and not has_online_quant
@@ -645,7 +652,14 @@ class DefaultModelLoader(BaseModelLoader):
                         loaded_weights.add(full_name)
             weights_not_loaded = weights_to_load - loaded_weights
             if weights_not_loaded:
-                raise ValueError(
-                    "Following weights were not initialized from "
-                    f"checkpoint: {weights_not_loaded}"
-                )
+                if not quantized and not strict:
+                    logger.warning(
+                        "Following weights were not initialized from checkpoint: %s. "
+                        "Set enable_weights_track=True to turn this into an error.",
+                        weights_not_loaded,
+                    )
+                else:
+                    raise ValueError(
+                        "Following weights were not initialized from "
+                        f"checkpoint: {weights_not_loaded}"
+                    )
