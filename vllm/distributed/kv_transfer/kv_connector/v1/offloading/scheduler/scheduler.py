@@ -727,18 +727,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
         results: dict[OffloadKey, LookupResult],
         *,
         probe: _LookupProbe,
-    ) -> None:
+    ) -> bool:
         """Probe the miss test and the full-hit guess.
 
         Stops early if the first uncomputed full-attention chunk missed: the
         complete-chunk prefix is then zero, and the cached miss makes the scan
         stop there without another manager call.
+
+        Returns False if that chunk has no answer yet: the request waits for it
+        before it asks for the rest.
         """
         max_hit_size_tokens = self._initial_max_hit_size_tokens(
             req_status, max_num_new_tokens
         )
         if not self._lookup_groups:
-            return
+            return True
 
         def scan_groups(cap: int) -> dict[int, _GroupScan]:
             return {
@@ -752,7 +755,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # reach the tail windows in the guess, so they still need this test.
         first_keys = scans[self._lookup_groups[0]].keys
         if not first_keys:
-            return
+            return True
         group_cap = scans[self._lookup_groups[0]].max_hit_size_tokens
 
         # Miss test: a miss on the first uncomputed full-attention chunk settles
@@ -772,7 +775,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 record_sync=probe.scheduling,
             )
             if results[first_keys[0]] is LookupResult.MISS:
-                return
+                return True
+            if results[first_keys[0]] is LookupResult.RETRY:
+                # Most prompts miss here, so do not have a lower tier check
+                # every chunk. A hit waits one more step.
+                return False
             stop_idx = next(
                 (i for i in samples if results[first_keys[i]] is LookupResult.MISS),
                 len(first_keys),
@@ -828,6 +835,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_context,
             record_sync=probe.scheduling,
         )
+        return True
 
     def _maximal_prefix_lookup(
         self,
@@ -1218,9 +1226,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Plan and walk one admission in at most seven manager calls."""
         req_context = req_status.make_req_context(probe.load_tier_filter)
         results: dict[OffloadKey, LookupResult] = {}
-        self._prefetch_lookup(
+        if not self._prefetch_lookup(
             req_status, max_num_new_tokens, req_context, results, probe=probe
-        )
+        ):
+            req_status.partial_tail_boundary = None
+            return None
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
             req_status,
             max_num_new_tokens,
