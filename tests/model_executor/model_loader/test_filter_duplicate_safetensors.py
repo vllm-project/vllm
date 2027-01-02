@@ -161,6 +161,51 @@ def test_loader_does_not_read_shards_the_model_skips(mtp_checkpoint, monkeypatch
     ]
 
 
+@pytest.mark.parametrize("strategy", ["lazy", "eager"])
+def test_safetensors_iterator_skips_unused_weights_before_get_tensor(
+    mtp_checkpoint, monkeypatch, strategy
+):
+    """Unused tensors inside a mixed shard are skipped before `get_tensor`."""
+    from safetensors import safe_open as real_safe_open
+
+    from vllm.model_executor.model_loader import weight_utils
+
+    fetched: list[str] = []
+
+    class _SpySafeOpen:
+        def __init__(self, path, *args, **kwargs):
+            self._ctx = real_safe_open(path, *args, **kwargs)
+            self._handle = None
+
+        def __enter__(self):
+            self._handle = self._ctx.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._ctx.__exit__(*args)
+
+        def keys(self):
+            return self._handle.keys()
+
+        def get_tensor(self, name):
+            fetched.append(name)
+            return self._handle.get_tensor(name)
+
+    monkeypatch.setattr(weight_utils, "safe_open", _SpySafeOpen)
+
+    class Drafter(torch.nn.Module):
+        def is_unused_checkpoint_weight(self, name: str) -> bool:
+            return _skip_non_mtp(name)
+
+    loader = DefaultModelLoader(LoadConfig(safetensors_load_strategy=strategy))
+    model_config = SimpleNamespace(model=str(mtp_checkpoint), revision=None)
+    yielded = [name for name, _ in loader.get_all_weights(model_config, Drafter())]
+
+    assert yielded == ["mtp.a.weight", "mtp.b.weight"]
+    if strategy == "lazy":
+        assert fetched == ["mtp.a.weight", "mtp.b.weight"]
+
+
 def test_secondary_source_with_explicit_patterns_skips_backbone_index(tmp_path):
     """A source with explicit allow patterns (e.g. a standalone head file in
     the repo root) must not be validated against the backbone's index."""
