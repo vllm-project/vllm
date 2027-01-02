@@ -90,6 +90,8 @@ def compute_token_logprobs(
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
     batch_size, vocab_size = logits.shape
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
     if envs.VLLM_BATCH_INVARIANT and (
         logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
     ):
@@ -99,6 +101,8 @@ def compute_token_logprobs(
             logits, dtype=torch.float32, memory_format=torch.contiguous_format
         ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
+    if token_ids.stride(1) != 1:
+        token_ids = token_ids.contiguous()
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
@@ -147,6 +151,10 @@ def compute_topk_scores(
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
+    if not sampled_token_ids.is_contiguous():
+        sampled_token_ids = sampled_token_ids.contiguous()
 
     if max_per_req_token_ids == 0:
         # Fast path: no request asked for custom logprob_token_ids.
@@ -165,6 +173,8 @@ def compute_topk_scores(
         # tokens where applicable.
         assert logprob_token_ids_state is not None
         assert expanded_idx_mapping is not None
+        if not expanded_idx_mapping.is_contiguous():
+            expanded_idx_mapping = expanded_idx_mapping.contiguous()
 
         if num_logprobs > 0:
             topk_token_ids = _topk_token_ids(logits, num_logprobs)
