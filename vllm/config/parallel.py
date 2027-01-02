@@ -50,6 +50,8 @@ class ParallelGroup(enum.StrEnum):
     Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
+    EMBED_TOKENS = "embed_tokens"
+    LM_HEAD = "lm_head"
 
     @classmethod
     def _missing_(cls, value: object) -> "ParallelGroup | None":
@@ -71,6 +73,7 @@ class GroupParallelConfig:
     decode_context_parallel_size: int
 
 
+VOCAB_PARALLEL_GROUPS = (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
 ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
@@ -873,6 +876,10 @@ class ParallelConfig:
         tp_groups = self.tensor_parallel_group_sizes
         pcp_groups = self.prefill_context_parallel_group_sizes
         dcp_groups = self.decode_context_parallel_group_sizes
+        self.validate_tp_group_sizes()
+        for group in VOCAB_PARALLEL_GROUPS:
+            if group in pcp_groups or group in dcp_groups:
+                raise ValueError(f"{group} only supports -tp.{group}.")
         q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
         # Resolve -dcp.attention once so a draft can override the model's DCP.
         self.decode_context_parallel_size = dcp_groups.pop(
@@ -913,6 +920,8 @@ class ParallelConfig:
             raise ValueError("tp.attention x pcp.attention must equal tp.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
+                if axis == "tp" and group in VOCAB_PARALLEL_GROUPS:
+                    continue
                 if tp % size:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
@@ -993,6 +1002,47 @@ class ParallelConfig:
         """Ranks that shard the KV caches of the layers that use DCP."""
         group_sizes = self.decode_context_parallel_group_sizes.values()
         return max(self.decode_context_parallel_size, max(group_sizes, default=1))
+
+    def _vocab_dp_size(self, group: ParallelGroup) -> int:
+        shards = self.tensor_parallel_group_sizes.get(group, self.tensor_parallel_size)
+        replica_size = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return max(1, shards // replica_size)
+
+    @property
+    def embedding_dp_size(self) -> int:
+        return self._vocab_dp_size(ParallelGroup.EMBED_TOKENS)
+
+    @property
+    def lm_head_dp_size(self) -> int:
+        return self._vocab_dp_size(ParallelGroup.LM_HEAD)
+
+    @property
+    def has_cross_dp_tp(self) -> bool:
+        """Whether the forward or sampling step needs cross-DP coordination."""
+        return self.embedding_dp_size > 1 or self.lm_head_dp_size > 1
+
+    def validate_tp_group_sizes(self) -> None:
+        """Validate physical groups, including overrides from platform hooks."""
+        tp, pcp, dp = (
+            self.tensor_parallel_size,
+            self.prefill_context_parallel_size,
+            self.data_parallel_size,
+        )
+        for group in VOCAB_PARALLEL_GROUPS:
+            size = self.tensor_parallel_group_sizes.get(group, tp)
+            if size == tp:
+                continue
+            width, remainder = divmod(size, tp * pcp)
+            if remainder or width < 1 or dp % width:
+                raise ValueError(
+                    f"tp.{group}={size} must equal TP ({tp}) or "
+                    f"TP × PCP ({tp * pcp}) times a divisor of DP ({dp})."
+                )
+
+    @property
+    def supports_prompt_logprobs(self) -> bool:
+        """Whether the parallel layout permits per-request prompt logprob scoring."""
+        return self.lm_head_dp_size == 1
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.

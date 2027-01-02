@@ -15,6 +15,7 @@ from torch import nn
 
 from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
+from vllm.config.parallel import VOCAB_PARALLEL_GROUPS
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
@@ -73,7 +74,18 @@ class ShardedStateLoader(BaseModelLoader):
             get_pp_group,
             get_tensor_model_parallel_rank,
             get_tp_group,
+            peek_tp_group_for_parallel_group,
         )
+
+        # Save and direct loader calls can bypass load-format validation.
+        if any(
+            peek_tp_group_for_parallel_group(g) is not None
+            for g in VOCAB_PARALLEL_GROUPS
+        ):
+            raise ValueError(
+                "Sharded state filenames identify only PP and TP ranks, "
+                "so per-layer TP shards across PCP or DP would collide."
+            )
 
         # _get_default_pattern is called here because _render_default_pattern
         # can be invoked from save_model without instantiating a

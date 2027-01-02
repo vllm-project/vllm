@@ -259,6 +259,18 @@ def all_gather_fake(
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
 
 
+def all_to_all_single(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    return group._all_to_all_single_out_place(tensor)
+
+
+def all_to_all_single_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    return torch.empty_like(tensor)
+
+
 def patched_fused_scaled_matmul_reduce_scatter_fake(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -427,6 +439,12 @@ direct_register_custom_op(
     op_name="all_gather",
     op_func=all_gather,
     fake_impl=all_gather_fake,
+)
+
+direct_register_custom_op(
+    op_name="all_to_all_single",
+    op_func=all_to_all_single,
+    fake_impl=all_to_all_single_fake,
 )
 
 # TODO: Remove this once the pytorch fix
@@ -854,6 +872,19 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.reduce_scatter(input_, dim)
+
+    def all_to_all_single(self, input_: torch.Tensor) -> torch.Tensor:
+        """Exchange equal-sized blocks along the first dimension."""
+        if self.world_size == 1:
+            return input_
+        if self.use_custom_op_call:
+            return torch.ops.vllm.all_to_all_single(input_, group_name=self.unique_name)
+        return self._all_to_all_single_out_place(input_)
+
+    def _all_to_all_single_out_place(self, input_: torch.Tensor) -> torch.Tensor:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_to_all_single(input_)
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
@@ -1643,6 +1674,9 @@ _TP: GroupCoordinator | None = None
 # The TP and PCP groups of the parallelism groups sized unlike the model.
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_EMBED_TOKEN_GROUP: GroupCoordinator | None = None
+_LM_HEAD_DP_GROUP: GroupCoordinator | None = None
+_PCP_TP_GROUP: GroupCoordinator | None = None
 # The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
 _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
 
@@ -1679,11 +1713,55 @@ def get_tp_group_override(
     return group
 
 
+def peek_tp_group_for_parallel_group(
+    parallel_group: "ParallelGroup | None",
+) -> GroupCoordinator | None:
+    """Return `parallel_group`'s dedicated TP group without marking it queried."""
+    return _TP_BY_GROUP.get(parallel_group)
+
+
+def get_embedding_token_group() -> GroupCoordinator | None:
+    """Peers exchanging token IDs across PCP and the embedding's DP subgroup."""
+    return _EMBED_TOKEN_GROUP
+
+
+def get_lm_head_groups() -> tuple[GroupCoordinator | None, GroupCoordinator | None]:
+    """DP and PCP × TP peers returning logits to their owning replicas."""
+    return _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
+
+
+def check_vocab_parallel_groups_used() -> None:
+    """Check vocabulary sharding before loading weights on each pipeline stage."""
+    if not _TP_BY_GROUP:
+        return
+    from vllm.config.parallel import VOCAB_PARALLEL_GROUPS, ParallelGroup
+
+    for group in VOCAB_PARALLEL_GROUPS:
+        if group not in _TP_BY_GROUP or ("tp", group) in _QUERIED_GROUPS:
+            continue
+        pp = get_pp_group()
+        if group is ParallelGroup.EMBED_TOKENS and not pp.is_first_rank:
+            continue
+        if group is ParallelGroup.LM_HEAD and not pp.is_last_rank:
+            continue
+        message = f"No layer uses -tp.{group} {_TP_BY_GROUP[group].world_size}."
+        if pp.world_size == 1:
+            raise ValueError(message)
+        logger.warning_once(message)
+
+
 def check_parallel_groups_used(
     model: torch.nn.Module, parallel_config: "ParallelConfig"
 ) -> None:
     """Raise if no layer of `model` uses a group with a size of its own."""
-    tp = {name: group.world_size for name, group in _TP_BY_GROUP.items()}
+    from vllm.config.parallel import VOCAB_PARALLEL_GROUPS
+
+    check_vocab_parallel_groups_used()
+    tp = {
+        name: group.world_size
+        for name, group in _TP_BY_GROUP.items()
+        if name not in VOCAB_PARALLEL_GROUPS
+    }
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
     if parallel_config._pcp_attention_auto:
         pcp.pop("attention", None)
@@ -2568,6 +2646,43 @@ def initialize_model_parallel(
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
 
+    global _EMBED_TOKEN_GROUP, _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
+    assert _EMBED_TOKEN_GROUP is None
+    assert _LM_HEAD_DP_GROUP is None
+    assert _PCP_TP_GROUP is None
+    if not enable_elastic_ep and parallel_config.tensor_parallel_group_sizes:
+        from vllm.config.parallel import VOCAB_PARALLEL_GROUPS, ParallelGroup
+
+        # ExternalDP x PP x DP x PCP x TP (strictly ascending global ranks).
+        ordered_ranks = all_ranks.transpose(1, 2)
+        pcp_tp = prefill_context_model_parallel_size * tp
+        # Within a PP stage, equal sizes can still span different TP/PCP columns.
+        groups: dict[tuple[int, int], GroupCoordinator] = {
+            (1, tp): _TP,
+            (tp, prefill_context_model_parallel_size): _PCP,
+            (pcp_tp, data_parallel_size): _DP,
+        }
+
+        def layer_group(stride: int, size: int, name: str) -> GroupCoordinator:
+            key = stride, size
+            if key not in groups:
+                ranks = ordered_ranks.reshape(-1, size, stride).transpose(1, 2)
+                groups[key] = init_group(name, ranks, size)
+            return groups[key]
+
+        # Process groups must be created in the same order on all ranks.
+        for group in VOCAB_PARALLEL_GROUPS:
+            size = parallel_config.tensor_parallel_group_sizes.get(group, tp)
+            if size <= tp:
+                continue
+            _TP_BY_GROUP[group] = layer_group(1, size, f"tp.{group}")
+            if group is ParallelGroup.EMBED_TOKENS:
+                _EMBED_TOKEN_GROUP = layer_group(tp, size // tp, "token.embed_tokens")
+            elif group is ParallelGroup.LM_HEAD and size > pcp_tp:
+                _LM_HEAD_DP_GROUP = layer_group(pcp_tp, size // pcp_tp, "dp.lm_head")
+                if pcp_tp > 1:
+                    _PCP_TP_GROUP = layer_group(1, pcp_tp, "pcp_tp")
+
     logger.info_once(
         "rank %s in world size %s is assigned as "
         "DP rank %s, PP rank %s, PCP rank %s, "
@@ -2684,12 +2799,21 @@ def destroy_model_parallel():
         _ETP.destroy()
     _ETP = None
 
-    for groups in (_TP_BY_GROUP, _PCP_BY_GROUP):
-        for group in set(groups.values()):
-            # A PCP group spanning the whole TP group is that TP group.
-            if group is not _TP:
-                group.destroy()
-        groups.clear()
+    global _PCP, _DP, _EMBED_TOKEN_GROUP, _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
+    # Vocabulary groups can share a communicator with each other or the model.
+    extra_groups = {
+        *_TP_BY_GROUP.values(),
+        *_PCP_BY_GROUP.values(),
+        _EMBED_TOKEN_GROUP,
+        _LM_HEAD_DP_GROUP,
+        _PCP_TP_GROUP,
+    }
+    for group in extra_groups:
+        if group is not None and group not in (_TP, _PCP, _DP):
+            group.destroy()
+    _TP_BY_GROUP.clear()
+    _PCP_BY_GROUP.clear()
+    _EMBED_TOKEN_GROUP = _LM_HEAD_DP_GROUP = _PCP_TP_GROUP = None
     _QUERIED_GROUPS.clear()
 
     if _TP:
@@ -2701,7 +2825,6 @@ def destroy_model_parallel():
         _DCP.destroy()
     _DCP = None
 
-    global _PCP
     if _PCP:
         _PCP.destroy()
     _PCP = None
@@ -2717,7 +2840,7 @@ def destroy_model_parallel():
         _PP_BROADCAST.destroy()
     _PP_BROADCAST = None
 
-    global _DP, _ENGRAM_DP
+    global _ENGRAM_DP
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
         _ENGRAM_DP.destroy()
     _ENGRAM_DP = None

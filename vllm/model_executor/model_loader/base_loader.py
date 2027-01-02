@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, ObservabilityConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.distributed.parallel_state import check_vocab_parallel_groups_used
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
 from vllm.model_executor.model_loader.reload.direct import (
@@ -145,6 +146,7 @@ class BaseModelLoader(ABC):
                     model_config=model_config,
                     prefix=prefix,
                 )
+                check_vocab_parallel_groups_used()
                 time_after_load = time.perf_counter()
                 logger.info_once(
                     "Initializing model took %.6f seconds",

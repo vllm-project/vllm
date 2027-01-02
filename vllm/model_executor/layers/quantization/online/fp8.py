@@ -287,7 +287,9 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         layer.input_scale = None
         weight = self.get_weight_for_quantization(layer)
         amax = weight_amax(weight).reshape(1)
-        amax = amax_for_tp_weight_quant(amax, _is_tp_sharded(layer))
+        amax = amax_for_tp_weight_quant(
+            amax, _is_tp_sharded(layer), group=getattr(layer, "parallel_group", None)
+        )
         weight_scale = _fp8_scale(amax)
         qweight, _ = ops.scaled_fp8_quant(weight, scale=weight_scale)
 
@@ -540,7 +542,9 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         weight = self.get_weight_for_quantization(layer)
         amax = weight_amax(weight, dim=-1, keepdim=True)
         amax = amax_for_tp_weight_quant(
-            amax, _is_tp_sharded(layer, reduces_output_dim=False)
+            amax,
+            _is_tp_sharded(layer, reduces_output_dim=False),
+            group=getattr(layer, "parallel_group", None),
         )
         weight_scale = _fp8_channel_scale(amax)
         qweight = _fp8_quant_per_channel(weight, weight_scale)

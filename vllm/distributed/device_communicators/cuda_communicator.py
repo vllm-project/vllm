@@ -899,6 +899,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output = self._get_symm_scratch(role, shape, dtype, device)
         return output if is_symmetric_memory_tensor(output) else None
 
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        comm = self.pynccl_comm
+        if (
+            comm is None
+            or comm.disabled
+            or output_split_sizes is not None
+            or input_split_sizes is not None
+            or input_.shape[0] == 0
+        ):
+            return super().all_to_all_single(
+                input_, output_split_sizes, input_split_sizes
+            )
+
+        rows, remainder = divmod(input_.shape[0], self.world_size)
+        if remainder:
+            raise ValueError(
+                f"Input dim 0 ({input_.shape[0]}) must be divisible by "
+                f"world_size ({self.world_size})."
+            )
+        splits = [rows] * self.world_size
+        input_ = input_.contiguous()
+        output = torch.empty_like(input_)
+        comm.all_to_all_single(output, input_, splits, splits)
+        return output
+
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
         """NOTE: `dst` is the local rank of the destination rank."""
