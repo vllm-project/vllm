@@ -3,13 +3,15 @@
 
 use std::path::Path;
 
+use base64::Engine as _;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tekken::config::TokenizerVersion;
 use tekken::{AudioConfig, SpecialTokenInfo, TekkenConfig, Tekkenizer, TokenInfo};
 use tracing::info;
 
-use crate::{AddedTokens, EncodingWithSpecialTokensMask, Result, Tokenizer};
+use crate::incremental::ByteDecodeStream;
+use crate::{AddedTokens, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer};
 
 /// Settings a model takes in its prompt, from `model_settings_builder` in
 /// `tekken.json` (v15).
@@ -29,6 +31,7 @@ pub struct ReasoningEfforts {
 
 #[derive(Deserialize)]
 struct SettingsFile {
+    vocab: Vec<TokenInfo>,
     model_settings_builder: Option<SettingsBuilder>,
 }
 
@@ -40,7 +43,6 @@ struct SettingsBuilder {
 
 #[derive(Deserialize)]
 struct TekkenFile {
-    vocab: Vec<TokenInfo>,
     special_tokens: Vec<SpecialTokenInfo>,
     config: TekkenConfig,
     audio: Option<AudioConfig>,
@@ -49,6 +51,9 @@ struct TekkenFile {
 /// Mistral Tekken tokenizer from a `tekken.json` file.
 pub struct TekkenTokenizer {
     inner: Tekkenizer,
+    /// Raw bytes of each token after the special tokens. tekken-rs decodes only
+    /// whole characters, and a token may hold part of one.
+    base_tokens: Vec<Vec<u8>>,
     model_settings: Option<ModelSettings>,
 }
 
@@ -65,12 +70,15 @@ impl TekkenTokenizer {
         };
         let content = fs_err::read(path).map_err(|error| failed(&error))?;
         let SettingsFile {
+            vocab,
             model_settings_builder,
         } = serde_json::from_slice(&content).map_err(|error| failed(&error))?;
         let Some(builder) = model_settings_builder else {
             let inner = Tekkenizer::from_file(path).map_err(|error| failed(&error))?;
+            let base_tokens = base_tokens(&vocab, &inner).map_err(|error| failed(&error))?;
             return Ok(Self {
                 inner,
+                base_tokens,
                 model_settings: None,
             });
         };
@@ -80,7 +88,7 @@ impl TekkenTokenizer {
         let version = TokenizerVersion::from_string(&file.config.version)
             .ok_or_else(|| failed(&format!("unknown version {}", file.config.version)))?;
         let inner = Tekkenizer::new(
-            file.vocab,
+            vocab.clone(),
             &file.special_tokens,
             &file.config.pattern,
             file.config.default_vocab_size,
@@ -89,14 +97,30 @@ impl TekkenTokenizer {
             file.audio,
         )
         .map_err(|error| failed(&error))?;
+        let base_tokens = base_tokens(&vocab, &inner).map_err(|error| failed(&error))?;
         Ok(Self {
             inner,
+            base_tokens,
             model_settings: Some(ModelSettings {
                 reasoning_effort: builder.reasoning_effort,
                 json_schema: builder.json_schema.is_some(),
             }),
         })
     }
+}
+
+/// The bytes of the tokens `inner` keeps from `vocab`, by rank.
+fn base_tokens(
+    vocab: &[TokenInfo],
+    inner: &Tekkenizer,
+) -> std::result::Result<Vec<Vec<u8>>, base64::DecodeError> {
+    let len = inner.vocab_size() - inner.num_special_tokens();
+    let mut tokens = vec![Vec::new(); len];
+    for token in &vocab[..len] {
+        tokens[token.rank] =
+            base64::engine::general_purpose::STANDARD.decode(&token.token_bytes)?;
+    }
+    Ok(tokens)
 }
 
 impl Tokenizer for TekkenTokenizer {
@@ -125,14 +149,37 @@ impl Tokenizer for TekkenTokenizer {
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        let policy = if skip_special_tokens {
-            tekken::SpecialTokenPolicy::Ignore
-        } else {
-            tekken::SpecialTokenPolicy::Keep
-        };
-        self.inner
-            .decode(token_ids, policy)
-            .map_err(|error| backend!("decoding failed: {error}"))
+        // Lossy like `mistral_common`. Unknown ids contribute no text.
+        let bytes: Vec<u8> = token_ids
+            .iter()
+            .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
+            .filter_map(|&id| self.token_bytes(id))
+            .flatten()
+            .collect();
+        Ok(String::from_utf8_lossy_owned(bytes))
+    }
+
+    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        if self.is_special_id(token_id) {
+            return self.inner.id_to_piece(token_id).ok().map(String::into_bytes);
+        }
+        self.base_tokens
+            .get(token_id as usize - self.inner.num_special_tokens())
+            .cloned()
+    }
+
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        Box::new(ByteDecodeStream::new(
+            self,
+            prompt_token_ids,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+        ))
     }
 
     fn token_to_id(&self, token: &str) -> Option<u32> {
@@ -145,7 +192,7 @@ impl Tokenizer for TekkenTokenizer {
     }
 
     fn id_to_token(&self, id: u32) -> Option<String> {
-        self.inner.id_to_piece(id).ok()
+        self.token_bytes(id).map(String::from_utf8_lossy_owned)
     }
 
     fn vocab_size(&self) -> usize {
@@ -163,7 +210,6 @@ impl Tokenizer for TekkenTokenizer {
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
     use serde_json::{Value, json};
 
     use super::*;
@@ -205,6 +251,7 @@ mod tests {
         )
         .expect("build Tekken tokenizer");
         TekkenTokenizer {
+            base_tokens: base_tokens(&test_vocab(), &inner).unwrap(),
             inner,
             model_settings: None,
         }
@@ -273,6 +320,34 @@ mod tests {
         assert_eq!(ordinary_ids, tokenizer.encode(text, false).unwrap());
         assert!(!ordinary_ids.contains(&control_id));
         assert_eq!(tokenizer.decode(&ordinary_ids, false).unwrap(), text);
+    }
+
+    #[test]
+    fn characters_split_over_tokens_decode() {
+        // Each token of the test vocabulary is one byte.
+        let tokenizer = test_tokenizer();
+        let text = "a\u{1F600}\u{e9}";
+        let ids = tokenizer.encode(text, false).unwrap();
+        assert_eq!(ids.len(), text.len());
+
+        let mut stream = tokenizer.create_decode_stream(&[], false, 0);
+        let released: Vec<_> = ids.iter().map(|&id| stream.push_token(id).unwrap()).collect();
+        assert_eq!(released, [1, 0, 0, 0, 4, 0, 2]);
+        assert_eq!(stream.output(), text);
+
+        // Output that stops inside a character.
+        assert_eq!(tokenizer.decode(&ids[..3], false).unwrap(), "a\u{FFFD}");
+        assert_eq!(tokenizer.id_to_token(ids[1]).unwrap(), "\u{FFFD}");
+        assert_eq!(tokenizer.token_bytes(ids[1]).unwrap(), [0xF0]);
+    }
+
+    #[test]
+    fn special_tokens_decode_by_policy() {
+        let tokenizer = test_tokenizer();
+        let mut ids = tokenizer.encode("hi", true).unwrap();
+        ids.push(tokenizer.vocab_size() as u32);
+        assert_eq!(tokenizer.decode(&ids, false).unwrap(), "<s>hi");
+        assert_eq!(tokenizer.decode(&ids, true).unwrap(), "hi");
     }
 
     #[test]
