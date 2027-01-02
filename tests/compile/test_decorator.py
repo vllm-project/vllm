@@ -4,8 +4,10 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.compilation.backends import VllmBackend
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import ignore_torch_compile, support_torch_compile
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -15,6 +17,9 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.platforms import current_platform
+from vllm.utils.mem_constants import MiB_bytes
+from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 
 # This import automatically registers `torch.ops.silly.attention`
 from . import silly_attention  # noqa: F401
@@ -299,3 +304,66 @@ def test_instance_built_before_decoration_keeps_plain_call():
 
     torch.testing.assert_close(trainer_model(x), expected)
     assert len(calls) == 2
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class PeakModel(nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.linear = nn.Linear(64, 64, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        act = torch.empty(96 * MiB_bytes, dtype=torch.uint8, device=x.device)
+        del act
+        return self.linear(x)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs CUDA or ROCm memory stats"
+)
+def test_non_aot_first_call_excludes_compile_peak(monkeypatch):
+    """Inside memory_profiling() the first call leaves out the memory of the
+    compilation but not that of the forward. Elsewhere it runs the forward once,
+    because some models scale their inputs in place."""
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, backend="eager"
+        )
+    )
+
+    compile_graph = VllmBackend.__call__
+
+    def compile_with_spike(self, graph, example_inputs):
+        spike = torch.empty(256 * MiB_bytes, dtype=torch.uint8, device="cuda")
+        del spike
+        return compile_graph(self, graph, example_inputs)
+
+    monkeypatch.setattr(VllmBackend, "__call__", compile_with_spike)
+
+    # Count at the wrapper: the compiled code drops a counter inside forward().
+    run_forward = TorchCompileWithNoGuardsWrapper.__call__
+    forwards = []
+
+    def count_forward(self, *args, **kwargs):
+        forwards.append(1)
+        return run_forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__call__", count_forward)
+
+    with set_current_vllm_config(vllm_config):
+        x = torch.randn((8, 64), device="cuda")
+        model = PeakModel(vllm_config=vllm_config).to("cuda")
+        torch.accelerator.empty_cache()
+        with memory_profiling(MemorySnapshot(), weights_memory=0) as result:
+            # An earlier, smaller peak must not hide the forward's.
+            prior = torch.empty(64 * MiB_bytes, dtype=torch.uint8, device="cuda")
+            del prior
+            model(x)
+        assert len(forwards) == 2
+        assert 80 * MiB_bytes <= result.torch_peak_increase < 180 * MiB_bytes
+
+        forwards.clear()
+        PeakModel(vllm_config=vllm_config).to("cuda")(x)
+        assert len(forwards) == 1
