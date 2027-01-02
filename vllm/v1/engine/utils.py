@@ -346,7 +346,8 @@ class CoreEngineProcManager:
                         # shard, so local_rank=0 means "the first local GPU in
                         # this shard". The actual TP/PP worker processes spawned
                         # by the executor are bound separately with their own
-                        # local_rank values.
+                        # local_rank values; an executor that runs its only
+                        # worker in-process gets that worker's binding here.
                         vllm_config,
                         local_rank=0,
                         dp_local_rank=local_dp_rank,
