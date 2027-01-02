@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from vllm import LLM, SamplingParams
-from vllm.config import LoadConfig
+from vllm.config import LoadConfig, ModelConfig
 from vllm.model_executor.model_loader import ShardedStateLoader
 from vllm.transformers_utils.repo_utils import hf_api
 
@@ -360,6 +360,62 @@ def test_render_default_pattern_part_wildcard(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("part_field", ["{part:05d}", "{part:03}", "{part:03d}"])
+def test_load_weights_padded_parts(monkeypatch, tmp_path, part_field):
+    """The same pattern must discover every part written for this PP/TP rank."""
+    from transformers import LlamaConfig
+
+    _mock_pp_group(monkeypatch, 2, pp_rank=1, tp_rank=2, tp_world_size=3)
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path))
+    pattern = "pp-{pp_rank:02d}-tp-{rank:02d}-{{part}}-" + part_field + ".safetensors"
+    model = torch.nn.Linear(1, 1, dtype=torch.float32)
+    ShardedStateLoader.save_model(model, str(tmp_path), pattern=pattern, max_size=4)
+
+    prefix = "pp-01-tp-02-{part}-"
+    if part_field == "{part:03d}":
+        # Width is a minimum. A four-digit part is still valid.
+        (tmp_path / f"{prefix}001.safetensors").rename(
+            tmp_path / f"{prefix}1000.safetensors"
+        )
+    for part in ("1-backup", "0001"):
+        (tmp_path / f"{prefix}{part}.safetensors").touch()
+
+    loader = ShardedStateLoader(
+        LoadConfig(
+            load_format="sharded_state", model_loader_extra_config={"pattern": pattern}
+        )
+    )
+    restored = torch.nn.Linear(1, 1, dtype=torch.float32)
+    loader.load_weights(restored, model_config)
+    torch.testing.assert_close(
+        restored.state_dict(), model.state_dict(), rtol=0, atol=0
+    )
+
+
+def test_load_padded_parts_with_string_conversion(monkeypatch, tmp_path):
+    """{part!s} must discover padded filenames just like {part}."""
+    from transformers import LlamaConfig
+
+    _mock_pp_group(monkeypatch, 1)
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    model = torch.nn.Linear(1, 1)
+    ShardedStateLoader.save_model(
+        model, str(tmp_path), pattern="m-{rank}-{part:05d}.safetensors", max_size=4
+    )
+    loader = ShardedStateLoader(
+        LoadConfig(
+            load_format="sharded_state",
+            model_loader_extra_config={"pattern": "m-{rank}-{part!s}.safetensors"},
+        )
+    )
+    restored = torch.nn.Linear(1, 1)
+    loader.load_weights(restored, ModelConfig(model=str(tmp_path)))
+    torch.testing.assert_close(
+        restored.state_dict(), model.state_dict(), rtol=0, atol=0
+    )
+
+
 def test_save_model_pp_aware_filenames(monkeypatch, tmp_path):
     """save_model writes pp/tp-aware filenames for pipeline-parallel models."""
     _mock_pp_group(monkeypatch, 2, pp_rank=1, tp_rank=2)
@@ -437,11 +493,13 @@ def llama_3p2_1b_files():
     yield input_dir
 
 
-def _run_writer(input_dir, output_dir, weights_patterns, **kwargs):
+def _run_writer(input_dir, output_dir, weights_patterns, pattern=None, **kwargs):
     llm_sharded_writer = LLM(model=input_dir, **kwargs)
 
     # Dump worker states to output directory
-    llm_sharded_writer.llm_engine.engine_core.save_sharded_state(path=output_dir)
+    llm_sharded_writer.llm_engine.engine_core.save_sharded_state(
+        path=output_dir, pattern=pattern
+    )
 
     # Copy metadata files to output directory
     for file in os.listdir(input_dir):
@@ -461,10 +519,23 @@ def _run_generate(input_dir, queue: mp.Queue, **kwargs):
     queue.join_thread()
 
 
-@pytest.mark.parametrize("enable_lora", [False, True])
-@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize(
+    "tp_size,enable_lora,pattern",
+    [
+        (1, False, None),
+        (1, True, None),
+        (2, False, None),
+        (2, True, None),
+        pytest.param(
+            1,
+            False,
+            "model-rank-{rank:02d}-part-{part:05d}.safetensors",
+            id="padded-parts",
+        ),
+    ],
+)
 def test_sharded_state_loader(
-    enable_lora, tp_size, num_gpus_available, llama_3p2_1b_files
+    enable_lora, tp_size, pattern, num_gpus_available, llama_3p2_1b_files
 ):
     if num_gpus_available < tp_size:
         pytest.skip(f"Not enough GPUs for tensor parallelism {tp_size}")
@@ -485,6 +556,7 @@ def test_sharded_state_loader(
             target=_run_writer,
             args=(input_dir, output_dir, weights_patterns),
             kwargs=dict(
+                pattern=pattern,
                 tensor_parallel_size=tp_size,
                 gpu_memory_utilization=gpu_memory_utilization,
                 enforce_eager=True,
@@ -527,6 +599,7 @@ def test_sharded_state_loader(
                 gpu_memory_utilization=gpu_memory_utilization,
                 tensor_parallel_size=tp_size,
                 load_format="sharded_state",
+                model_loader_extra_config={"pattern": pattern} if pattern else {},
                 **platform_args,
             ),
         )

@@ -10,6 +10,7 @@ from collections.abc import Generator
 from copy import copy
 from typing import Any
 
+import regex as re
 import torch
 from torch import nn
 
@@ -25,6 +26,18 @@ from vllm.transformers_utils.s3_utils import glob as s3_glob
 from vllm.transformers_utils.utils import is_s3
 
 logger = init_logger(__name__)
+
+
+class _PartWildcard(str):
+    """Substitute a wildcard for decimal parts, leaving rank formats intact."""
+
+    def __str__(self) -> str:
+        return "*"
+
+    def __format__(self, spec: str) -> str:
+        if re.fullmatch(r"0[0-9]+d?|d", spec):
+            return self
+        return format("*", spec)
 
 
 class ShardedStateLoader(BaseModelLoader):
@@ -80,6 +93,8 @@ class ShardedStateLoader(BaseModelLoader):
         # ShardedStateLoader instance.
         if pattern is None:
             pattern = ShardedStateLoader._get_default_pattern()
+        if part == "*":
+            part = _PartWildcard("*")
 
         # Parse the real format fields instead of matching placeholder
         # text: escaped braces like {{pp_rank}} render as literal text
@@ -194,9 +209,11 @@ class ShardedStateLoader(BaseModelLoader):
             model_weights = model_weights_override
         local_model_path = self._prepare_weights(model_weights, model_config.revision)
 
-        rendered_pattern = ShardedStateLoader._render_default_pattern(
-            self.pattern, part="*"
-        )
+        # NUL cannot occur in a filename. Mark only formatted decimal parts
+        # so an ordinary {part} keeps its existing wildcard behavior.
+        marker = _PartWildcard("\0")
+        pattern = self._render_default_pattern(self.pattern, part=marker)
+        rendered_pattern = pattern.replace(marker, "[0-9]*")
         filepaths = []
         if is_s3(local_model_path):
             file_pattern = f"*{rendered_pattern}"
@@ -208,6 +225,22 @@ class ShardedStateLoader(BaseModelLoader):
                     rendered_pattern,
                 )
             )
+        if marker in pattern:
+            # Glob '*' also accepts non-digits. Re-render the actual index to
+            # enforce padding without treating the minimum width as a limit.
+            parts = pattern.split(marker)
+            matcher = re.compile(r"([0-9]+)".join(map(re.escape, parts)))
+
+            def matches_part(path: str) -> bool:
+                name = os.path.relpath(path, local_model_path)
+                match = matcher.fullmatch(name)
+                if not match:
+                    return False
+                return name == self._render_default_pattern(
+                    self.pattern, part=int(match[1])
+                )
+
+            filepaths = [path for path in filepaths if matches_part(path)]
         if not filepaths:
             # TODO: support un-sharded checkpoints too
             raise ValueError(
