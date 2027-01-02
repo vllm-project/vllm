@@ -133,6 +133,9 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(
         pytest.param(
             SamplingParams(thinking_token_budget=3), True, True, id="thinking-budget"
         ),
+        pytest.param(
+            SamplingParams(allowed_token_ids=[1]), True, True, id="allowed-token-ids"
+        ),
         pytest.param(SamplingParams(logit_bias={1: 1.0}), True, True, id="logit-bias"),
         pytest.param(SamplingParams(frequency_penalty=0.1), True, True, id="penalty"),
         pytest.param(
@@ -164,6 +167,7 @@ def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     sampler.add_request(3, SamplingParams())
 
     assert not sampler.needs_logits_processing[3]
+    assert not sampler.may_mask_logits[3]
 
 
 class _GateProcessor(LogitsProcessor):
@@ -187,6 +191,7 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
+    assert sampler.may_mask_logits[3] == admitted
 
 
 def test_logits_processing_cache_only_checks_active_requests():
