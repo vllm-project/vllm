@@ -325,11 +325,6 @@ def test_b12x_tensor_fp8_apply_quantizes_and_uses_packed_weight(
         "_import_b12x_tensor_fp8",
         lambda: types.SimpleNamespace(mm=mm),
     )
-    monkeypatch.setattr(
-        b12x_mod,
-        "current_stream",
-        lambda: types.SimpleNamespace(cuda_stream=object()),
-    )
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
 
     layer = torch.nn.Module()

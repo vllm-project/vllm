@@ -176,11 +176,8 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
             mm=lambda *args, **kwargs: calls.append((args, kwargs))
         ),
     )
-    monkeypatch.setattr(
-        b12x_mod,
-        "current_stream",
-        lambda: SimpleNamespace(cuda_stream=object()),
-    )
+    stream = SimpleNamespace(native_handle=123)
+    monkeypatch.setattr(b12x_mod, "current_stream", lambda: stream)
     packed_weight = SimpleNamespace(
         in_features=128,
         padded_in_features=128,
@@ -195,6 +192,7 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
 
     assert [args[0].shape for args, _ in calls] == [(1, 128), (8, 128)]
     assert [kwargs["expected_m"] for _, kwargs in calls] == [1, 8]
+    assert all(kwargs["stream"] == stream.native_handle for _, kwargs in calls)
 
 
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
@@ -208,11 +206,8 @@ def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
             prewarm=lambda *args, **kwargs: calls.append((args, kwargs))
         ),
     )
-    monkeypatch.setattr(
-        b12x_mod,
-        "current_stream",
-        lambda: SimpleNamespace(cuda_stream=object()),
-    )
+    stream = SimpleNamespace(native_handle=123)
+    monkeypatch.setattr(b12x_mod, "current_stream", lambda: stream)
     packed_weight = SimpleNamespace(
         in_features=128,
         padded_in_features=128,
@@ -227,6 +222,7 @@ def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:
 
     assert calls[0][0] == (packed_weight, (1, 8))
     assert calls[0][1]["out_dtype"] == torch.bfloat16
+    assert calls[0][1]["stream"] == stream.native_handle
 
 
 def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:

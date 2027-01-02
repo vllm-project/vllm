@@ -269,10 +269,11 @@ def test_receive_is_posted_at_end_of_step_before_consume(pp_size):
     _step(handler, _decode_batch(9))
     assert posted == [3]
 
+    event = handler.queue[0].event
     outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
     assert posted == [3]
     assert outputs is not None
-    handler.main_stream.wait_event.assert_called_once()
+    event.wait.assert_called_once_with(handler.main_stream)
 
 
 def test_receives_are_posted_in_step_order():

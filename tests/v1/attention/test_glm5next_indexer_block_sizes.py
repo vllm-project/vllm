@@ -21,10 +21,13 @@ KPOOL = 4
         (False, True, [KPOOL * 64]),
         # ROCm's AITER paged-MQA logits take the same pool pages.
         (True, False, [KPOOL * 32, KPOOL * 64]),
+        # gfx1201 reports the same (12, 0) capability as SM120.
+        (True, True, [KPOOL * 32, KPOOL * 64]),
     ],
 )
 def test_glm5next_indexer_kernel_block_sizes(monkeypatch, rocm, sm120, expected):
     monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
     monkeypatch.setattr(
         current_platform,
         "is_device_capability_family",

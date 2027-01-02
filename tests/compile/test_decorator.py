@@ -27,7 +27,7 @@ MLP_SIZE = 128
 def run_model(
     vllm_config: VllmConfig, model: nn.Module, cudagraph_runtime_mode: CUDAGraphMode
 ):
-    with set_forward_context({}, vllm_config=vllm_config):
+    with torch.Stream(), set_forward_context({}, vllm_config=vllm_config):
         # warmup for the model with cudagraph_mode NONE
         model(torch.randn(BATCH_SIZE, MLP_SIZE).cuda())
 

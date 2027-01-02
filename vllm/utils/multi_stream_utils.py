@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from vllm.platforms import current_platform
+
 
 class EventType(Enum):
     Main = 0
@@ -61,6 +63,26 @@ def maybe_execute_in_parallel(
         result0 = fn0()
         result1 = fn1()
     return (result0, result1)
+
+
+def run_on_aux_stream(
+    fn: Callable[[], Any],
+    start_event: torch.Event,
+    done_event: torch.Event,
+    aux_stream: torch.Stream,
+) -> Any:
+    """Enqueue fn on aux_stream after the work already on the current stream.
+
+    Unlike maybe_execute_in_parallel, this does not join: the current stream
+    keeps running and must call `done_event.wait()` before using the result.
+    """
+    start_event.record()
+    # Each caller needs its own restore context when threads share the stream.
+    with current_platform.stream(aux_stream):
+        start_event.wait()
+        result = fn()
+        done_event.record()
+    return result
 
 
 def execute_in_parallel(

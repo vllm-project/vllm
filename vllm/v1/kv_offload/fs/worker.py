@@ -44,14 +44,27 @@ class FileOp:
 
 
 DEFAULT_MAX_THREADS = 400
+DEFAULT_DIRECT_IO_THREADS = 32
+
+
+def get_max_io_threads(extra_config: Mapping[str, Any], key: str) -> int:
+    """Read a direct-I/O backend's thread pool size, a positive integer."""
+    max_io_threads = extra_config.get(key, DEFAULT_DIRECT_IO_THREADS)
+    # bool is an int subclass, so compare the exact type.
+    if type(max_io_threads) is not int:
+        raise ValueError(f"{key} must be an integer, got {max_io_threads!r}")
+    if max_io_threads <= 0:
+        raise ValueError(f"{key} must be > 0, got {max_io_threads}")
+    return max_io_threads
 
 
 @dataclass(slots=True)
-class FileTiming:
-    """Start and end of a file operation in time.perf_counter() seconds."""
+class FileIOResult:
+    """Start and end in time.perf_counter() seconds and bytes transferred."""
 
     start: float
     end: float
+    num_bytes: int
 
 
 @dataclass(slots=True)
@@ -76,6 +89,10 @@ class FSOffloadingWorker(OffloadingWorker):
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this backend accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
+
+    @classmethod
+    def validate_extra_config(cls, extra_config: Mapping[str, Any]) -> None:
+        """Raise ValueError if this backend's own options are invalid."""
 
     def __init__(
         self,
@@ -128,10 +145,12 @@ class FSOffloadingWorker(OffloadingWorker):
 
         Returns:
             IOCompletions that signal when I/O is done. Each completion's
-            result() may return a FileTiming measured after ready_event.
-            If all completions return timings, the job spans the earliest
-            start to the latest end. Otherwise, timing runs from the end
-            of submission until get_finished() observes completion.
+            result() may return a FileIOResult measured after ready_event.
+            If all completions return FileIOResult, the job spans the earliest
+            start to the latest end and sums the bytes transferred. Otherwise,
+            the job uses the submitted byte count and the time from submission
+            end to completion polling. Skipped files report zero bytes.
+            Writes that lose a rename race still count.
 
         """
 
@@ -181,7 +200,7 @@ class FSOffloadingWorker(OffloadingWorker):
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
-                timings: list[FileTiming] = []
+                file_results: list[FileIOResult] = []
                 for c in t.completions:
                     try:
                         result = c.result()
@@ -189,19 +208,21 @@ class FSOffloadingWorker(OffloadingWorker):
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
                         continue
-                    if isinstance(result, FileTiming):
-                        timings.append(result)
-                if timings and len(timings) == len(t.completions):
-                    start = min(timing.start for timing in timings)
-                    end = max(timing.end for timing in timings)
+                    if isinstance(result, FileIOResult):
+                        file_results.append(result)
+                if file_results and len(file_results) == len(t.completions):
+                    start = min(r.start for r in file_results)
+                    end = max(r.end for r in file_results)
                     elapsed = end - start
+                    num_bytes = sum(r.num_bytes for r in file_results)
                 else:
                     elapsed = time.perf_counter() - t.start_time
+                    num_bytes = t.num_bytes
                 results.append(
                     TransferResult(
                         job_id=t.job_id,
                         success=success,
-                        transfer_size=t.num_bytes,
+                        transfer_size=num_bytes,
                         transfer_time=elapsed,
                     )
                 )
@@ -248,10 +269,20 @@ class FSOffloadingWorker(OffloadingWorker):
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
-        total_bytes = 0
         key_idx = 0
+        # Indexing a list is much cheaper than reading numpy scalars one by one.
+        ptrs = device_ptrs.ptrs.tolist()
+        sizes = device_ptrs.sizes.tolist()
 
         for g in iter_pointer_groups(device_ptrs, self._blocks_per_file):
+            ref_layouts = [
+                (
+                    g.dev_ptr_offset + d * g.group_size,
+                    self._tensor_offsets[ref.tensor_idx],
+                    self._kv_caches.tensors[ref.tensor_idx].page_size_bytes,
+                )
+                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx])
+            ]
             dev_blk = 0
             for i in range(g.n_chunks):
                 key = keys[key_idx]
@@ -261,22 +292,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 capacity = self._blocks_per_file - file_blk_start
                 n_blks = min(capacity, g.group_size - dev_blk)
 
-                ops: list[FileOp] = []
-                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx]):
-                    base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    tensor_offset = self._tensor_offsets[ref.tensor_idx]
-                    page_size = self._kv_caches.tensors[ref.tensor_idx].page_size_bytes
-                    for b in range(n_blks):
-                        idx = base + b
-                        ops.append(
-                            FileOp(
-                                device_ptr=int(device_ptrs.ptrs[idx]),
-                                size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=tensor_offset
-                                + (file_blk_start + b) * page_size,
-                            )
-                        )
-                        total_bytes += int(device_ptrs.sizes[idx])
+                ops = [
+                    FileOp(
+                        ptrs[ref_start + dev_blk + b],
+                        sizes[ref_start + dev_blk + b],
+                        tensor_offset + (file_blk_start + b) * page_size,
+                    )
+                    for ref_start, tensor_offset, page_size in ref_layouts
+                    for b in range(n_blks)
+                ]
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
@@ -286,7 +310,7 @@ class FSOffloadingWorker(OffloadingWorker):
         ready_event = torch.Event()
         ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)
-        return completions, total_bytes
+        return completions, sum(sizes)
 
 
 class ThreadPoolFSWorker(FSOffloadingWorker):
@@ -321,19 +345,20 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
 
     @abstractmethod
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        """Write device data to a file."""
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
+        """Return the bytes written, or zero if the file was skipped."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
 
-    def _load_block(self, file_path: str, ops: list[FileOp]) -> None:
+    def _load_block(self, file_path: str, ops: list[FileOp]) -> int:
         try:
             self.read_block(file_path, ops)
         except Exception:
             self._remove_if_short(file_path, ops)
             raise
+        return sum(op.size_bytes for op in ops)
 
     def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
         """Remove the file if it ends before the last byte ops need.
@@ -365,11 +390,11 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             fn,
             path: str,
             ops: list[FileOp],
-        ) -> FileTiming:
+        ) -> FileIOResult:
             event.synchronize()
             start = time.perf_counter()
-            fn(path, ops)
-            return FileTiming(start, time.perf_counter())
+            num_bytes = fn(path, ops)
+            return FileIOResult(start, time.perf_counter(), num_bytes)
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
@@ -503,12 +528,12 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     os.remove(path)
         logger.info("%s: direct path verified (compat disabled)", self.api_name)
 
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
         """Write to a temp file, then atomically rename it into place, so
         readers never see a partially written file."""
         # File names are content hashes: an existing file holds this block.
         if os.path.exists(file_path):
-            return
+            return 0
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
@@ -530,6 +555,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
                 )
             raise
+        return sum(op.size_bytes for op in ops)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with self._open(file_path, os.O_RDONLY) as handle:

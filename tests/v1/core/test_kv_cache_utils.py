@@ -493,6 +493,7 @@ def make_request(
     cache_salt: str | None = None,
     prompt_embeds: torch.Tensor | None = None,
     num_hash_lookahead_tokens: int = 0,
+    num_prompt_embeds_hash_threads: int = 1,
 ):
     mm_features = []
     if mm_positions is not None:
@@ -518,7 +519,10 @@ def make_request(
         lora_request=None,
         cache_salt=cache_salt,
         block_hasher=get_request_block_hasher(
-            block_size, hash_fn, num_hash_lookahead_tokens
+            block_size,
+            hash_fn,
+            num_hash_lookahead_tokens,
+            num_prompt_embeds_hash_threads,
         ),
         prompt_embeds=prompt_embeds,
     )
@@ -2497,6 +2501,56 @@ def test_request_with_prompt_embeds_and_mm_inputs(hash_fn: Callable[[Any], bytes
         )
     )
     assert block_hashes[1] == expected_hash2
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "sliced", "non_contiguous"])
+@pytest.mark.parametrize("num_lookahead", [0, 1])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_parallel_prompt_embeds_hashing_matches_sequential(
+    layout: str, num_lookahead: int, dtype: torch.dtype
+):
+    """Hashing prompt embeds on the thread pool must not change any block hash,
+    including blocks hashed later as the request grows. With lookahead, the
+    last prompt block reads past the prompt embeds. bfloat16 has no numpy
+    dtype, so its bytes are exported through a uint8 view. A non-contiguous
+    tensor is hashed block by block, off the pool, since hashing it whole would
+    copy it."""
+    block_size = 16
+    num_prompt_tokens = 64 * block_size
+    if layout == "non_contiguous":
+        prompt_embeds = torch.randn(2048, num_prompt_tokens, dtype=dtype).t()
+    else:
+        offset = 3 if layout == "sliced" else 0
+        storage = torch.randn(offset + num_prompt_tokens, 2048, dtype=dtype)
+        prompt_embeds = storage[offset:]
+    block_nbytes = block_size * prompt_embeds[:1].nbytes
+    assert block_nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
+    assert prompt_embeds.nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    kv_cache_utils._prompt_embeds_hash_pool.cache_clear()
+
+    sequential, parallel = (
+        make_request(
+            request_id=str(num_threads),
+            prompt_token_ids=None,
+            block_size=block_size,
+            hash_fn=sha256,
+            prompt_embeds=prompt_embeds,
+            num_hash_lookahead_tokens=num_lookahead,
+            num_prompt_embeds_hash_threads=num_threads,
+        )
+        for num_threads in (1, 4)
+    )
+    # The pool is created only to hash blocks on it.
+    num_pools = kv_cache_utils._prompt_embeds_hash_pool.cache_info().currsize
+    assert num_pools == (0 if layout == "non_contiguous" else 1)
+    num_blocks = (num_prompt_tokens - num_lookahead) // block_size
+    assert len(parallel.block_hashes) == num_blocks
+    assert parallel.block_hashes == sequential.block_hashes
+
+    for request in (sequential, parallel):
+        request.append_output_token_ids(list(range(2 * block_size)))
+    assert len(parallel.block_hashes) == num_blocks + 2
+    assert parallel.block_hashes == sequential.block_hashes
 
 
 def test_unpadded_page_size_includes_per_token_head_scales():

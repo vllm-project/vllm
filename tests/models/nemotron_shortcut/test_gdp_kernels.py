@@ -273,7 +273,7 @@ def test_prefill_replay_keeps_devices_apart():
     default stream, whose handle is 0 on every device. Each device records
     its own FlashInfer call and replays it, with that call's bits. The test
     enters each default stream itself: an earlier test in the process may have
-    made another stream current (vLLM's current_stream() does)."""
+    made another stream current."""
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
     lengths, heads, n = (5, 67), 4, 2

@@ -42,7 +42,7 @@ from vllm.v1.worker.gpu.sample.watermark import (
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import ChainRejectionSampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -1149,7 +1149,7 @@ def test_rejection_sampler_skips_only_partial_speculative_contexts(scope):
     )
     request_indices = torch.tensor([0, 0, 0])
     local_positions = torch.tensor([0, 1, 2])
-    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = sampler
     rejection_sampler.watermark_key = 42
     kwargs = rejection_sampler._watermarking_kwargs(
@@ -1342,7 +1342,7 @@ def test_verify_restores_pinned_logits_when_rejection_sampling_raises(monkeypatc
         "vllm.v1.worker.gpu.spec_decode.rejection_sampler.rejection_sample",
         Mock(side_effect=RuntimeError("rejection sampling failed")),
     )
-    rejection_sampler = RejectionSampler(
+    rejection_sampler = ChainRejectionSampler(
         sampler, _speculative_config("greedy"), torch.device("cpu"), watermark_key=42
     )
     logits = torch.randn(2, 8)

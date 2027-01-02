@@ -324,4 +324,4 @@ class EngramPrefetch:
 
     @eager_break_during_capture
     def _wait_async(self, index: int) -> None:
-        current_stream().wait_event(self._done[index])
+        self._done[index].wait()
