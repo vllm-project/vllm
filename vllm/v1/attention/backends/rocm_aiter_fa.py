@@ -38,6 +38,11 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.rocm_aiter_fa_prefill import (
+    register_prefill_attn_warmup,
+    select_prefix_attn,
+    select_window_attn,
+)
 from vllm.v1.attention.backends.utils import (
     split_decodes_prefills_and_extends,
 )
@@ -663,6 +668,7 @@ class AiterFlashAttentionMetadataBuilder(
                     has_alibi=layer.impl.alibi_slopes is not None,
                     has_sinks=layer.impl.sinks is not None,
                 )
+                register_prefill_attn_warmup(layer.impl)
             if layer.impl._fast_verify and layer.impl.sliding_window[0] == -1:
                 self._verify_kv_heads = layer.impl.num_kv_heads
             if layer.impl.sliding_window[0] != -1 and not layer.impl._fast_verify:
@@ -1246,6 +1252,16 @@ class AiterFlashAttentionImpl(AttentionImpl):
         self.sinks = sinks
 
         assert self.num_heads % self.num_kv_heads == 0
+        # Other AITER kernels for some of the prefill calls, each behind a gate of
+        # its own; without them both names are the stock function itself, as
+        # window_attn always is on a layer that has no window.
+        self.prefix_attn = select_prefix_attn(
+            rocm_aiter_ops.flash_attn_varlen_func, self
+        )
+        self.window_attn = select_window_attn(
+            rocm_aiter_ops.flash_attn_varlen_func, self
+        )
+
         # Model-bound kernels (e.g. vllm.models.ergo.amd.akr_attention) for
         # the decode rows and for the prefill / extend rows of full-attention
         # layers; each returns False for a call it does not serve.
@@ -1361,7 +1377,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             total_tokens=swa_total_tokens,
         )
 
-        rocm_aiter_ops.flash_attn_varlen_func(
+        self.window_attn(
             q=query,
             k=key_fetched,
             v=value_fetched,
@@ -1493,7 +1509,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 total_tokens=total_token_per_batch[chunk_idx],
             )
 
-            suf_out, suf_lse = rocm_aiter_ops.flash_attn_varlen_func(
+            suf_out, suf_lse = self.prefix_attn(
                 q=query,
                 k=key_fetched,
                 v=value_fetched,
@@ -1663,7 +1679,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     output_actual_tokens[num_decode_tokens + num_extend_tokens :],
                 )
             ):
-                rocm_aiter_ops.flash_attn_varlen_func(
+                self.window_attn(
                     q=prefill_query,
                     k=prefill_key,
                     v=prefill_value,
