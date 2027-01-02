@@ -265,6 +265,158 @@ def test_fused_recurrent_kda_more_than_65535_programs(num_seqs: int, num_heads: 
     assert torch.equal(full_state, ref_state)
 
 
+def _on_cdna3() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() == 3
+
+
+@pytest.mark.skipif(not _on_cdna3(), reason="The batched gate GEMM is CDNA3-only")
+@torch.inference_mode()
+def test_batched_gate_gemm_reads_installed_and_refitted_weights(dist_init, monkeypatch):
+    """The batched gate GEMM reads IPC-installed weights and refits in place."""
+    from transformers import Glm5NextTextConfig
+
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.model_loader.weight_utils import (
+        default_weight_loader,
+        finalize_model_weights,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
+    from vllm.preload.utils import collect_tensors
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    heads, num_tokens = 16, 5
+    config = Glm5NextTextConfig(
+        hidden_size=heads * D,
+        linear_num_heads=heads,
+        linear_head_dim=D,
+        linear_lower_bound=LOWER_BOUND,
+    )
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", dtype=torch.bfloat16
+    )
+    layers = {}
+    # The IPC loader builds the model on meta.
+    for index, target in enumerate((device, torch.device("meta"))):
+        with (
+            set_current_vllm_config(vllm_config),
+            set_default_torch_dtype(torch.bfloat16),
+            torch.device(target),
+        ):
+            layers[target.type] = Glm5NextLinearAttention(
+                config, vllm_config, prefix=f"model.layers.{index}.linear_attn"
+            )
+    loaded, mapped = layers["cuda"], layers["meta"]
+
+    def load(seed: int) -> None:
+        """Load new weights and run every post-load hook."""
+        generator = torch.Generator(device=device).manual_seed(seed)
+        for param in loaded.parameters():
+            weight = torch.randn(param.shape, device=device, generator=generator)
+            default_weight_loader(param, weight * param.shape[-1] ** -0.5)
+        finalize_model_weights(loaded)
+
+    hidden = torch.randn(num_tokens, heads * D, device=device).bfloat16()
+    positions = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+
+    def gates(layer: Glm5NextLinearAttention) -> tuple[torch.Tensor, torch.Tensor]:
+        """The f_b and g_b outputs that `forward` hands to `_forward`."""
+        seen: dict[str, torch.Tensor] = {}
+        monkeypatch.setattr(layer, "_forward", lambda **kwargs: seen.update(kwargs))
+        layer(hidden, positions)
+        return seen["g1"], seen["g2"]
+
+    load(seed=1)
+    tensors, kinds, aliases = collect_tensors(loaded)
+    manifest = {
+        "tensors": {name: {"is_param": kind == "param"} for name, kind in kinds.items()}
+    }
+    _register_processed_tensors(mapped, tensors, manifest, aliases)
+    with weights_already_processed():
+        finalize_model_weights(mapped)
+    for actual, expected in zip(gates(mapped), gates(loaded), strict=True):
+        assert torch.equal(actual, expected)
+
+    assert loaded._gate_b_weight is not None
+    address, before = loaded._gate_b_weight.data_ptr(), gates(loaded)
+    load(seed=2)
+    assert loaded._gate_b_weight.data_ptr() == address
+    f_a, g_a = loaded.in_proj_qkvbfg_a(hidden)[0][:, -2 * D :].split(D, dim=-1)
+    refitted = (loaded.f_b_proj(f_a)[0], loaded.g_b_proj(g_a)[0])
+    one_ulp = torch.finfo(torch.bfloat16).eps
+    for actual, stale, expected in zip(gates(loaded), before, refitted, strict=True):
+        assert not torch.equal(actual, stale)
+        # The batched GEMM can round an element one bf16 ulp from the two calls.
+        torch.testing.assert_close(
+            actual.reshape(num_tokens, -1).float(),
+            expected.float(),
+            rtol=one_ulp,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.skipif(not _on_cdna3(), reason="The batched gate GEMM is CDNA3-only")
+@torch.inference_mode()
+def test_batched_gate_gemm_keeps_two_calls_with_lora(dist_init, monkeypatch):
+    """With LoRA, the layer keeps the two gate projection calls."""
+    from transformers import Glm5NextTextConfig
+
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import LoRAConfig, set_current_vllm_config
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    device = torch.device("cuda")
+    heads, num_tokens = 16, 5
+    config = Glm5NextTextConfig(
+        hidden_size=heads * D,
+        linear_num_heads=heads,
+        linear_head_dim=D,
+        linear_lower_bound=LOWER_BOUND,
+    )
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", dtype=torch.bfloat16
+    )
+    vllm_config.lora_config = LoRAConfig(max_lora_rank=8)
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(device),
+    ):
+        layer = Glm5NextLinearAttention(
+            config, vllm_config, prefix="model.layers.0.linear_attn"
+        )
+    finalize_model_weights(layer)
+
+    calls: list[str] = []
+    for name in ("f_b_proj", "g_b_proj"):
+        proj = getattr(layer, name)
+        monkeypatch.setattr(
+            proj,
+            "forward",
+            lambda *args, _forward=proj.forward, _name=name, **kwargs: (
+                calls.append(_name),
+                _forward(*args, **kwargs),
+            )[1],
+        )
+    monkeypatch.setattr(layer, "_forward", lambda **kwargs: None)
+    hidden = torch.randn(num_tokens, heads * D, device=device).bfloat16()
+    positions = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+    layer(hidden, positions)
+
+    assert layer._gate_b_weight is None
+    assert sorted(calls) == ["f_b_proj", "g_b_proj"]
+
+
 @pytest.mark.parametrize(
     ("backend", "offset"),
     [
