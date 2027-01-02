@@ -84,7 +84,7 @@ For JIT kernel warmup conventions, see [JIT Kernel Warmup](./jit_kernel_warmup.m
 vLLM uses `pre-commit` to lint and format the codebase. See <https://pre-commit.com/#usage> if `pre-commit` is new to you. Setting up `pre-commit` is as easy as:
 
 ```bash
-uv pip install pre-commit>=4.5.1
+uv pip install 'pre-commit>=4.5.1'
 pre-commit install
 ```
 

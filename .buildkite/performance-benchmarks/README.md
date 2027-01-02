@@ -52,7 +52,7 @@ Here is an example of one test inside `latency-tests.json`:
             "num_iters_warmup": 5,
             "num_iters": 15
         }
-    },
+    }
 ]
 ```
 
@@ -93,7 +93,7 @@ We test the throughput by using `vllm bench serve` with request rate = inf to co
             "dataset_path": "./ShareGPT_V3_unfiltered_cleaned_split.json",
             "num_prompts": 200
         }
-    },
+    }
 ]
 ```
 
@@ -145,22 +145,22 @@ We can specify default parameters in a JSON field with key `defaults`. Parameter
       "test_name": "serving_llama3B_tp2_random_128_128",
       "server_parameters": {
         "model": "meta-llama/Llama-3.2-3B-Instruct",
-        "tensor_parallel_size": 2,
+        "tensor_parallel_size": 2
       },
       "client_parameters": {
-        "model": "meta-llama/Llama-3.2-3B-Instruct",
+        "model": "meta-llama/Llama-3.2-3B-Instruct"
       }
     },
     {
       "test_name": "serving_qwen3_tp4_random_128_128",
       "server_parameters": {
         "model": "Qwen/Qwen3-14B",
-        "tensor_parallel_size": 4,
+        "tensor_parallel_size": 4
       },
       "client_parameters": {
-        "model": "Qwen/Qwen3-14B",
+        "model": "Qwen/Qwen3-14B"
       }
-    },
+    }
   ]
 }
 ```
