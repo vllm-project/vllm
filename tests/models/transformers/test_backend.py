@@ -51,6 +51,7 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
     start_reload,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -904,6 +905,36 @@ def test_marking_skipped_without_tokenizer():
     """
     vision_tower = build_marked_model(0, skip_tokenizer_init=True).vision_tower
     assert not isinstance(vision_tower, StageMissingLayer)
+
+
+@pytest.mark.parametrize(
+    ("model", "vision_config"),
+    [
+        (MULTIMODAL_MODEL, {"num_hidden_layers": 1}),
+        # Its decoder layers would receive DeepStack features
+        (
+            "Qwen/Qwen3-VL-4B-Instruct",
+            {"depth": 1, "deepstack_visual_indexes": [0]},
+        ),
+    ],
+)
+def test_encoder_only_instance_is_created(model, vision_config, tp_init):
+    """`--mm-encoder-only` drops the language model, so there are no decoder layers
+    to attach anything to."""
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=model,
+            model_impl="transformers",
+            mm_encoder_only=True,
+            hf_overrides={"vision_config": vision_config},
+        )
+    )
+    device = vllm_config.device_config.device
+    with set_current_vllm_config(vllm_config), torch.device(device):
+        hf_model = initialize_model(vllm_config).model
+    assert isinstance(hf_model.get_decoder(), StageMissingLayer)
+    encoder = hf_model.get_encoder(modality="image")
+    assert not isinstance(encoder, StageMissingLayer)
 
 
 def test_missing_encoders_are_skipped():
