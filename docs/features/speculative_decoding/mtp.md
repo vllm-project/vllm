@@ -67,6 +67,23 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
 
+## Qwen3.8-Flash-Next with FP8 attention on ROCm
+
+On MI355X, enable specialized verification for a working
+`amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` deployment by adding
+these options to the server command. Specialized decoding is off by default.
+
+```bash
+--monokernel --tensor-parallel-size 1 \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+Use AITER with fused shared experts, a BF16 convolution state and an FP32
+recurrent state. Keep the checkpoint's per-channel FP8 attention projections.
+vLLM runs those projections between specialized residual and MoE kernels.
+The startup log reports `TP1 MTP3 with stock FP8 projections`.
+Prefill and mixed batches retain the standard forward path.
+
 ## Notes
 
 - MTP only works for model families that support MTP in vLLM.
