@@ -415,7 +415,9 @@ def test_moss_audio_embed_multimodal_packs_by_audio(deepstack_scales):
         )
 
 
-def test_moss_audio_embed_input_ids_caches_packed_deepstack():
+def test_moss_audio_embed_input_ids_caches_packed_deepstack(monkeypatch):
+    import vllm.model_executor.models.moss_audio as moss_audio_module
+
     class _FakeLanguageModel:
         def embed_input_ids(self, input_ids):
             return torch.zeros(input_ids.shape[0], 8)
@@ -423,7 +425,11 @@ def test_moss_audio_embed_input_ids_caches_packed_deepstack():
     model = _uninitialized_model()
     model.language_model = _FakeLanguageModel()
     model.deepstack_audio_merger_list = [object(), object()]
-    model.deepstack_input_embeds = None
+    model.deepstack_num_level = 2
+    model.deepstack_input_embeds = [torch.zeros(8, 8), torch.zeros(8, 8)]
+    model.deepstack_input_embeds_num_tokens = 0
+    initial_ptrs = [buf.data_ptr() for buf in model.deepstack_input_embeds]
+
     multimodal_embeddings = (
         torch.cat([torch.full((1, 8), x) for x in (5.0, 14.0, 33.0)], dim=-1),
         torch.cat([torch.full((2, 8), x) for x in (7.0, 22.0, 44.0)], dim=-1),
@@ -439,12 +445,55 @@ def test_moss_audio_embed_input_ids_caches_packed_deepstack():
     assert torch.equal(inputs_embeds[1], torch.full((8,), 5.0))
     assert torch.equal(inputs_embeds[2], torch.full((8,), 7.0))
     assert torch.equal(inputs_embeds[3], torch.full((8,), 7.0))
-    assert model.deepstack_input_embeds is not None
-    tensors = model.deepstack_input_embeds.tensors
-    assert set(tensors) == {"deepstack_input_embeds_0", "deepstack_input_embeds_1"}
-    for tensor in tensors.values():
-        assert tensor[is_multimodal].abs().sum() > 0
-        assert torch.equal(tensor[~is_multimodal], torch.zeros(2, 8))
+    assert [buf.data_ptr() for buf in model.deepstack_input_embeds] == initial_ptrs
+
+    # Padded forward slice (8 > 5) keeps padded tail rows zeroed.
+    padded = model._get_deepstack_input_embeds(
+        num_tokens=8,
+        hidden_size=8,
+        device=inputs_embeds.device,
+        dtype=inputs_embeds.dtype,
+    )
+    assert padded is not None
+    assert set(padded.tensors) == {
+        "deepstack_input_embeds_0",
+        "deepstack_input_embeds_1",
+    }
+    for key, expected_vals in (
+        ("deepstack_input_embeds_0", (14.0, 22.0, 22.0)),
+        ("deepstack_input_embeds_1", (33.0, 44.0, 44.0)),
+    ):
+        tensor = padded[key]
+        assert tensor.shape == (8, 8)
+        for row_idx, val in zip((1, 2, 3), expected_vals):
+            assert torch.equal(tensor[row_idx], torch.full((8,), val))
+        assert torch.equal(tensor[[0, 4, 5, 6, 7]], torch.zeros(5, 8))
+
+    # Microbatch token offset slices the static buffer accordingly.
+    monkeypatch.setattr(moss_audio_module, "dbo_current_ubatch_token_offset", lambda: 2)
+    ubatch = model._get_deepstack_input_embeds(
+        num_tokens=3,
+        hidden_size=8,
+        device=inputs_embeds.device,
+        dtype=inputs_embeds.dtype,
+    )
+    assert ubatch is not None
+    assert torch.equal(ubatch["deepstack_input_embeds_0"][0], torch.full((8,), 22.0))
+    assert torch.equal(ubatch["deepstack_input_embeds_0"][2], torch.zeros(8))
+    monkeypatch.setattr(moss_audio_module, "dbo_current_ubatch_token_offset", lambda: 0)
+
+    # A subsequent text-only embed_input_ids clears prior DeepStack residuals.
+    model.embed_input_ids(input_ids=torch.arange(3))
+    cleared = model._get_deepstack_input_embeds(
+        num_tokens=8,
+        hidden_size=8,
+        device=inputs_embeds.device,
+        dtype=inputs_embeds.dtype,
+    )
+    assert cleared is not None
+    for tensor in cleared.tensors.values():
+        assert torch.equal(tensor, torch.zeros(8, 8))
+    assert [buf.data_ptr() for buf in model.deepstack_input_embeds] == initial_ptrs
 
 
 def _patch_pp_group(monkeypatch, *, first=True, last=True):
@@ -470,7 +519,11 @@ def test_moss_audio_pp_forward_routes_deepstack(monkeypatch):
         model = _uninitialized_model()
         torch.nn.Module.__init__(model)
         model.language_model = fake_lm
-        cached = IntermediateTensors({"deepstack_input_embeds_0": torch.ones(3, 8)})
+        model.deepstack_num_level = 1
+        static_buf = torch.zeros(6, 8)
+        static_buf[:3].fill_(1.0)
+        model.deepstack_input_embeds = [static_buf]
+        model.deepstack_input_embeds_num_tokens = 3
         inter = IntermediateTensors(
             {
                 "hidden_states": torch.ones(3, 8),
@@ -478,20 +531,27 @@ def test_moss_audio_pp_forward_routes_deepstack(monkeypatch):
                 "deepstack_input_embeds_0": torch.full((3, 8), 5.0),
             }
         )
-        inputs_embeds = torch.full((3, 8), 9.0)
-        model.deepstack_input_embeds = cached
+        # First rank receives padded inputs_embeds (4 > 3).
+        inputs_embeds = torch.full((4, 8), 9.0)
 
         model.forward(
             input_ids=None,
-            positions=torch.arange(3),
+            positions=torch.arange(4 if first else 3),
             intermediate_tensors=None if first else inter,
             inputs_embeds=inputs_embeds if first else None,
         )
 
         kwargs = calls[0]
         assert kwargs["inputs_embeds"] is (inputs_embeds if first else None)
-        assert kwargs["deepstack_input_embeds"] is (cached if first else inter)
-        assert model.deepstack_input_embeds is None
+        if first:
+            ds = kwargs["deepstack_input_embeds"]
+            assert isinstance(ds, IntermediateTensors)
+            assert torch.equal(ds["deepstack_input_embeds_0"][:3], torch.ones(3, 8))
+            assert torch.equal(ds["deepstack_input_embeds_0"][3:], torch.zeros(1, 8))
+            # Persistent buffers stay allocated across forward calls.
+            assert model.deepstack_input_embeds[0] is static_buf
+        else:
+            assert kwargs["deepstack_input_embeds"] is inter
 
     calls = []
 
@@ -504,7 +564,8 @@ def test_moss_audio_pp_forward_routes_deepstack(monkeypatch):
     model = _uninitialized_model()
     torch.nn.Module.__init__(model)
     model.language_model = fake_lm_non_first_rank
-    model.deepstack_input_embeds = IntermediateTensors({})
+    model.deepstack_num_level = 1
+    model.deepstack_input_embeds = [torch.zeros(4, 8)]
     inter = IntermediateTensors(
         {
             "hidden_states": torch.ones(3, 8),

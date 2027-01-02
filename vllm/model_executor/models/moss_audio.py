@@ -61,6 +61,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -1553,7 +1554,6 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             )
         language_config = self.config.language_config
         self.audio_token_id = MOSS_AUDIO_TOKEN_ID
-        self.deepstack_input_embeds: IntermediateTensors | None = None
 
         with self._mark_tower_model(vllm_config, "audio"):
             self.audio_encoder = MossAudioEncoder(
@@ -1590,6 +1590,24 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
                     for layer_idx in range(deepstack_k)
                 ]
             )
+            self.deepstack_num_level = deepstack_k
+            self.use_deepstack = deepstack_k > 0 and get_pp_group().is_first_rank
+            scheduler_config = getattr(vllm_config, "scheduler_config", None)
+            max_num_batched_tokens = (
+                getattr(scheduler_config, "max_num_batched_tokens", None) or 0
+            )
+            self.deepstack_input_embeds: list[torch.Tensor] = (
+                [
+                    torch.zeros(
+                        max_num_batched_tokens,
+                        language_config.hidden_size,
+                    )
+                    for _ in range(self.deepstack_num_level)
+                ]
+                if self.use_deepstack and max_num_batched_tokens > 0
+                else []
+            )
+            self.deepstack_input_embeds_num_tokens = 0
 
         with self._mark_language_model(vllm_config):
             self.language_model = MossQwen3ForCausalLM(
@@ -1815,34 +1833,130 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         )
         return main_embeddings, deepstack_embeddings
 
+    def _ensure_deepstack_input_embeds(
+        self,
+        num_tokens: int,
+        hidden_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        num_levels: int | None = None,
+    ) -> list[torch.Tensor]:
+        if num_levels is None:
+            num_levels = getattr(
+                self,
+                "deepstack_num_level",
+                len(getattr(self, "deepstack_audio_merger_list", ())),
+            )
+        if num_levels <= 0:
+            return []
+        buffers = getattr(self, "deepstack_input_embeds", None)
+        if (
+            not buffers
+            or len(buffers) != num_levels
+            or buffers[0].size(0) < num_tokens
+            or buffers[0].size(1) != hidden_size
+            or buffers[0].device != device
+            or buffers[0].dtype != dtype
+        ):
+            new_size = max(num_tokens, buffers[0].size(0) if buffers else 0)
+            new_buffers = [
+                torch.zeros(new_size, hidden_size, device=device, dtype=dtype)
+                for _ in range(num_levels)
+            ]
+            old_valid = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+            if (
+                old_valid
+                and buffers
+                and len(buffers) == num_levels
+                and buffers[0].size(1) == hidden_size
+            ):
+                copy_len = min(old_valid, new_size)
+                for new_buf, old_buf in zip(new_buffers, buffers):
+                    new_buf[:copy_len].copy_(old_buf[:copy_len])
+                self.deepstack_input_embeds_num_tokens = copy_len
+            else:
+                self.deepstack_input_embeds_num_tokens = 0
+            self.deepstack_input_embeds = new_buffers
+            buffers = new_buffers
+        return buffers
+
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        buffers = getattr(self, "deepstack_input_embeds", None)
+        if num_tokens and buffers:
+            for buf in buffers:
+                buf[:num_tokens].zero_()
+        self.deepstack_input_embeds_num_tokens = 0
+
+    def _get_deepstack_input_embeds(
+        self,
+        num_tokens: int,
+        hidden_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> IntermediateTensors | None:
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        buffers = self._ensure_deepstack_input_embeds(
+            num_tokens=end,
+            hidden_size=hidden_size,
+            device=device,
+            dtype=dtype,
+        )
+        if not buffers:
+            return None
+        return IntermediateTensors(
+            {
+                f"deepstack_input_embeds_{idx}": buffers[idx][start:end]
+                for idx in range(len(buffers))
+            }
+        )
+
     def _cache_deepstack_input_embeds(
         self,
         inputs_embeds: torch.Tensor,
         deepstack_embeddings: tuple[tuple[torch.Tensor, ...], ...],
         is_multimodal: torch.Tensor,
     ) -> None:
+        self._clear_deepstack_input_embeds()
         if len(deepstack_embeddings) == 0:
-            self.deepstack_input_embeds = None
             return
-        flat_by_layer = [
-            torch.cat(layer_embeds, dim=0).to(
-                device=inputs_embeds.device, dtype=inputs_embeds.dtype
-            )
+        num_tokens, hidden_size = inputs_embeds.shape
+        buffers = self._ensure_deepstack_input_embeds(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            device=inputs_embeds.device,
+            dtype=inputs_embeds.dtype,
+            num_levels=len(deepstack_embeddings),
+        )
+        got = [
+            sum(int(embed.shape[0]) for embed in layer_embeds)
             for layer_embeds in deepstack_embeddings
         ]
-        num_mm_tokens = int(is_multimodal.sum().item())
-        if any(layer.shape[0] != num_mm_tokens for layer in flat_by_layer):
-            got = [int(layer.shape[0]) for layer in flat_by_layer]
-            raise ValueError(
-                "DeepStack audio token count mismatch: "
-                f"expected {num_mm_tokens}, got {got}."
-            )
-        data = {}
-        for layer_idx, layer_embeds in enumerate(flat_by_layer):
-            scattered = inputs_embeds.new_zeros(inputs_embeds.shape)
-            scattered[is_multimodal] = layer_embeds
-            data[f"deepstack_input_embeds_{layer_idx}"] = scattered
-        self.deepstack_input_embeds = IntermediateTensors(data)
+        if is_multimodal.device.type == "cpu":
+            num_mm_tokens = int(is_multimodal.sum().item())
+            if any(count != num_mm_tokens for count in got):
+                raise ValueError(
+                    "DeepStack audio token count mismatch: "
+                    f"expected {num_mm_tokens}, got {got}."
+                )
+        self.deepstack_input_embeds_num_tokens = num_tokens
+        try:
+            for buffer, layer_embeds in zip(buffers, deepstack_embeddings):
+                _merge_multimodal_embeddings(
+                    inputs_embeds=buffer[:num_tokens],
+                    multimodal_embeddings=layer_embeds,
+                    is_multimodal=is_multimodal,
+                )
+        except ValueError as e:
+            self._clear_deepstack_input_embeds()
+            num_mm_tokens = int(is_multimodal.sum().item())
+            if any(count != num_mm_tokens for count in got):
+                raise ValueError(
+                    "DeepStack audio token count mismatch: "
+                    f"expected {num_mm_tokens}, got {got}."
+                ) from e
+            raise
 
     def embed_input_ids(
         self,
@@ -1851,13 +1965,13 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
             is_multimodal=is_multimodal,
         )
 
-        self.deepstack_input_embeds = None
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return inputs_embeds
         is_multimodal = _require_is_multimodal(is_multimodal)
@@ -1886,22 +2000,27 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        if intermediate_tensors is None:
-            deepstack_input_embeds = self.deepstack_input_embeds
-        else:
+        if intermediate_tensors is not None:
             # Non-first PP ranks consume hidden states from intermediate_tensors.
             # The executor may still pass dummy inputs_embeds during profiling.
             inputs_embeds = None
-            deepstack_input_embeds = intermediate_tensors
-        hidden_states = self.language_model(
+            deepstack_input_embeds: IntermediateTensors | None = intermediate_tensors
+        elif inputs_embeds is not None and get_pp_group().is_first_rank:
+            deepstack_input_embeds = self._get_deepstack_input_embeds(
+                num_tokens=inputs_embeds.size(0),
+                hidden_size=inputs_embeds.size(1),
+                device=inputs_embeds.device,
+                dtype=inputs_embeds.dtype,
+            )
+        else:
+            deepstack_input_embeds = None
+        return self.language_model(
             input_ids,
             positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
             deepstack_input_embeds=deepstack_input_embeds,
         )
-        self.deepstack_input_embeds = None
-        return hidden_states
 
     def compute_logits(
         self,
