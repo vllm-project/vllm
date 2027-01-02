@@ -263,18 +263,32 @@ def _warm_fused_post_conv_kernel(
         a = torch.empty((length, config.hv), dtype=config.conv_dtype, device=device)
         b = torch.empty_like(a)
 
-        fused_post_conv_prep(
-            conv_output,
-            a,
-            b,
-            config.a_log,
-            config.dt_bias,
-            config.h,
-            config.k,
-            config.v,
-            apply_l2norm=True,
-            output_g_exp=config.post_conv_g_exp,
-        )
+        views = [(a, b)]
+        if current_platform.is_cuda():
+            # CUDA prefill reads packed BA. Skipping a decode row can also
+            # change pointer alignment, which Triton specializes on.
+            packed_b, packed_a = a.new_empty((length + 1, 2 * config.hv)).chunk(
+                2, dim=-1
+            )
+            views.extend(
+                [
+                    (packed_a[:length], packed_b[:length]),
+                    (packed_a[1:], packed_b[1:]),
+                ]
+            )
+        for a_view, b_view in views:
+            fused_post_conv_prep(
+                conv_output,
+                a_view,
+                b_view,
+                config.a_log,
+                config.dt_bias,
+                config.h,
+                config.k,
+                config.v,
+                apply_l2norm=True,
+                output_g_exp=config.post_conv_g_exp,
+            )
         if current_platform.is_rocm():
             # g and beta of AITER's fused GDN prefill.
             fused_post_conv_gating(a, b, config.a_log, config.dt_bias)
