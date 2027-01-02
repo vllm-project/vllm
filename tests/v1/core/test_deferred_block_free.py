@@ -670,3 +670,82 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
         scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
     assert manager.get_num_free_blocks() > num_free_held
+
+
+def test_reset_prefix_cache_with_inflight_deferred_frees():
+    """Reset invalidates shared prefixes without reusing blocks still in flight."""
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
+
+    req1, req2 = create_requests(
+        num_requests=2,
+        num_tokens=NUM_PROMPT_TOKENS,
+        same_prompt=True,
+        stop_token_ids=[STOP_TOKEN_ID],
+    )
+    scheduler.add_request(req1)
+    out0 = scheduler.schedule()
+    scheduler.add_request(req2)
+    out1 = scheduler.schedule()
+    # The second request hits both full blocks of the 33-token prompt.
+    assert out1.num_scheduled_tokens[req2.request_id] == 1
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+
+    num_free_running = manager.get_num_free_blocks()
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert not scheduler.running
+    assert manager.get_num_free_blocks() == num_free_running
+
+    (probe,) = create_requests(
+        num_requests=1, num_tokens=NUM_PROMPT_TOKENS, same_prompt=True
+    )
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+    # Resume both requests before the old step completes.
+    out2 = scheduler.schedule()
+    assert set(out2.num_scheduled_tokens) == {req1.request_id, req2.request_id}
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+    assert not scheduler.deferred_frees
+
+    scheduler.update_from_output(
+        out2, _make_model_runner_output(out2, token_id=STOP_TOKEN_ID)
+    )
+    assert not scheduler.has_unfinished_requests()
+    assert manager.get_num_free_blocks() == num_free_initially
+
+
+def test_reset_prefix_cache_without_preempt_deferred_frees():
+    """Aborting the last live owner allows reset before the GPU step completes."""
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
+    manager = scheduler.kv_cache_manager
+    num_free_initially = manager.get_num_free_blocks()
+
+    request, out0, out1 = _setup_request_with_inflight_step(scheduler)
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    assert not scheduler.reset_prefix_cache()
+
+    num_free_running = manager.get_num_free_blocks()
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.reset_prefix_cache()
+    assert manager.get_num_free_blocks() == num_free_running
+
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+    assert manager.get_num_free_blocks() == num_free_initially
+    assert all(
+        info.block_hash is None
+        for info in manager.iter_free_block_hashes(num_free_initially)
+    )
+
+
+def test_reset_prefix_cache_still_fails_with_remote_kv_and_deferred_frees():
+    """Blocks held by a WAITING_FOR_REMOTE_KVS request must still block
+    reset_prefix_cache(reset_running_requests=True) even when preempted
+    running requests' blocks are in deferred_frees.
+    """
+    scheduler, importer, _, _ = _setup_async_load(defer_async_loads=False)
+    assert importer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+        scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.deferred_frees

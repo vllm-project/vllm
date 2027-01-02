@@ -187,6 +187,8 @@ class CUDAGraphWrapper:
     """Wraps a runnable to add CUDA graph capturing and replaying ability. And
     provide attribute access to the underlying `runnable` via `__getattr__`.
 
+    For capture, the caller must enter a non-default stream on the target device.
+
     The workflow of this wrapper in the cudagraph dispatching is as follows:
     1. At initialization, a runtime mode is assigned to the wrapper (FULL or
     PIECEWISE).
@@ -234,10 +236,6 @@ class CUDAGraphWrapper:
         # assert runtime_mode is not NONE(no cudagraph), otherwise, we don't
         # need to initialize a CUDAGraphWrapper.
         assert self.runtime_mode != CUDAGraphMode.NONE
-        # TODO: in the future, if we want to use multiple
-        # streams, it might not be safe to share a global pool.
-        # only investigate this when we use multiple streams
-        self.graph_pool = current_platform.get_global_graph_pool()
 
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
@@ -348,15 +346,17 @@ class CUDAGraphWrapper:
                             )
                         )
 
+                # A wrapper can outlive the pool used for its last capture.
                 graph_pool = stack.enter_context(
-                    capture_pool(self.graph_pool, self.vllm_config)
+                    capture_pool(
+                        current_platform.get_global_graph_pool(), self.vllm_config
+                    )
                 )
 
                 # Sync offloader's copy stream before capture.
                 # Ensure any pre-capture prefetches from offloader are complete.
                 get_offloader().sync_prev_onload()
 
-                # mind-exploding: carefully manage the reference and memory.
                 with torch.cuda.graph(
                     cudagraph,
                     pool=graph_pool,

@@ -115,7 +115,6 @@ from vllm.utils.mem_utils import (
     memory_profiling,
 )
 from vllm.utils.torch_utils import (
-    current_stream,
     set_random_seed,
     set_torch_threads_for_runtime,
 )
@@ -436,6 +435,12 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
+    def apply_snapshot_device_map(self, target_gpu: int | str) -> None:
+        current_platform.remap_device(
+            target_gpu,
+            self.device.index if self.device and self.device.index is not None else 0,
+        )
+
     def weight_checker_conflict(
         self, model: WeightCheckerModel, reset: bool
     ) -> str | None:
@@ -594,9 +599,10 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
-            # Move to the dedicated per-process stream before any work, so streams
-            # cached later (e.g. main_stream) are the one the model runs on.
-            current_stream()
+            # Run the worker on a dedicated non-default stream after device setup.
+            stream = torch.Stream(device=self.device)
+            stream.wait_stream(torch.accelerator.current_stream())
+            torch.accelerator.set_stream(stream)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 

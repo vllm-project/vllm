@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified engine for sharing and loading post-processed model weights."""
 
-from collections.abc import Callable, Iterable
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, contextmanager, suppress
 from weakref import WeakKeyDictionary
 
 import torch
@@ -16,11 +16,16 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
-from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
+from vllm.preload.protocol import (
+    WeightCacheState,
+    check_ipc_quant_support,
+    check_weight_cache_loader_support,
+)
 from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
-    build_weight_cache_key,
+    apply_exported_model_attrs,
     collect_tensors,
     export_model_attrs,
 )
@@ -29,7 +34,11 @@ from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
 from vllm.preload.weight_seed.seed import WeightShardSeed
-from vllm.preload.weight_seed.utils import build_manifest
+from vllm.preload.weight_seed.utils import (
+    WeightsSeedPayload,
+    build_manifest,
+    resolve_inplace_buffers,
+)
 from vllm.tracing import instrument
 
 logger = init_logger(__name__)
@@ -67,6 +76,7 @@ class ModelShareEngine:
         ipc_backend: IPCBackendBase | None = None,
         warmup_cache_stores: Iterable[str] = (),
         compile_cache_adopt_timeout_s: float = 0.0,
+        cache_key: WeightCacheKey | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.model_config = model_config
@@ -83,12 +93,16 @@ class ModelShareEngine:
                 adopt_timeout_s=compile_cache_adopt_timeout_s,
             ),
         ]
-        self.cache_key = build_weight_cache_key(
-            vllm_config, model_config, is_draft=is_draft
+        self.cache_key = (
+            cache_key
+            if cache_key is not None
+            else WeightCacheKey.from_vllm_config(
+                vllm_config, model_config, is_draft=is_draft
+            )
         )
         self.seed = WeightShardSeed(
             cache_key=self.cache_key,
-            model_name=model_config.model,
+            model_name=model_config.model_weights or model_config.model,
             global_rank=global_rank,
             role=role,
             device_index=device_index,
@@ -104,6 +118,7 @@ class ModelShareEngine:
         model_config: ModelConfig | None = None,
         *,
         export: bool = False,
+        cache_key: WeightCacheKey | None = None,
     ) -> "ModelShareEngine":
         """Create a model share engine from `vllm_config.model_share_config`."""
         config = vllm_config.model_share_config
@@ -140,6 +155,7 @@ class ModelShareEngine:
             global_rank=rank,
             device_index=device_index,
             warmup_cache_stores=config.warmup_cache_stores,
+            cache_key=cache_key,
         )
 
     def pull_before_load(self) -> None:
@@ -201,6 +217,73 @@ class ModelShareEngine:
                 _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
+
+    @property
+    def is_exporting(self) -> bool:
+        return (
+            self.transport._seed_config.listen is not None
+            or self.seed.state is not None
+        )
+
+    @contextmanager
+    def _fetch_lease(self) -> Generator[WeightsSeedPayload, None, None]:
+        payload = self.transport.fetch(self.seed, None)
+        assert payload is not None
+        succeeded = False
+        try:
+            yield payload
+            succeeded = True
+        finally:
+            try:
+                acknowledge_lease(self.transport)
+            except Exception as e:
+                if succeeded:
+                    logger.warning(
+                        "Failed to acknowledge weight-cache lease after reload: %s", e
+                    )
+
+    @instrument(span_name="Reload model")
+    def reload_weights(self, model: torch.nn.Module) -> None:
+        """Reload this rank's post-processed weights in place from the peer."""
+        from vllm.model_executor.model_loader.reload import unwrapped_lora
+        from vllm.model_executor.model_loader.utils import (
+            process_weights_after_loading,
+            resolve_load_device,
+        )
+        from vllm.model_executor.utils import weights_already_processed
+
+        if self.is_exporting:
+            raise ValueError("Cannot reload weights on an exporting ModelShareEngine")
+        check_weight_cache_loader_support(
+            self.vllm_config, self.model_config, is_draft=self.is_draft
+        )
+        wait_for_async_model_load(model)
+        device = resolve_load_device(self.vllm_config.load_config, self.vllm_config)
+
+        with unwrapped_lora(model):
+            check_ipc_quant_support(model)
+            with self._fetch_lease() as payload:
+                manifest, seed = payload["manifest"], payload["seed"]
+                mover = get_mover(seed["backend"])
+                tensors, kinds, target_aliases = collect_tensors(model)
+                buffers = resolve_inplace_buffers(
+                    tensors,
+                    kinds,
+                    target_aliases,
+                    manifest,
+                    device,
+                    payload.get("aliases"),
+                )
+                mover.fill_into(manifest, seed, buffers)
+
+            apply_exported_model_attrs(model, payload.get("attrs") or {})
+            with weights_already_processed():
+                process_weights_after_loading(model, self.model_config, device)
+            logger.info(
+                "Reloaded %d tensors in place from peer (%s)",
+                len(payload["manifest"]["tensors"]),
+                payload["seed"]["backend"],
+            )
 
     # TODO(Isotr0py, liusy58): Refactor WeightCacheState and split share().
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:

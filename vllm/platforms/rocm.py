@@ -704,6 +704,10 @@ class RocmPlatform(Platform):
         return CuMemAllocator.get_instance()
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        return "vllm.utils.vmm_driver.HipVmmDriver"
+
+    @classmethod
     def is_pin_memory_available(cls) -> bool:
         if in_wsl():
             version = _get_wsl_kernel_version()
@@ -1314,7 +1318,7 @@ class RocmPlatform(Platform):
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Fill torch's hipBLASLt handle pool for the microbatch threads.

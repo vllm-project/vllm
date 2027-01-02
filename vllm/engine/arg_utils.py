@@ -709,6 +709,9 @@ class EngineArgs:
     )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
+    renderer_prefix_token_cache_tokens: int = (
+        ModelConfig.renderer_prefix_token_cache_tokens
+    )
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     video_pruning_method: str = MultiModalConfig.video_pruning_method
@@ -800,6 +803,7 @@ class EngineArgs:
     )
     jit_monitor_mode: Literal["warn", "error"] = ObservabilityConfig.jit_monitor_mode
     jit_monitor_verbose: bool = ObservabilityConfig.jit_monitor_verbose
+    log_model_inspection: bool = ObservabilityConfig.log_model_inspection
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
@@ -1143,6 +1147,10 @@ class EngineArgs:
         model_group.add_argument(
             "--renderer-num-workers",
             **model_kwargs["renderer_num_workers"],
+        )
+        model_group.add_argument(
+            "--renderer-prefix-token-cache-tokens",
+            **model_kwargs["renderer_prefix_token_cache_tokens"],
         )
 
         # Model loading arguments
@@ -1832,6 +1840,10 @@ class EngineArgs:
             "--jit-monitor-verbose",
             **observability_kwargs["jit_monitor_verbose"],
         )
+        observability_group.add_argument(
+            "--log-model-inspection",
+            **observability_kwargs["log_model_inspection"],
+        )
 
         # Scheduler arguments
         scheduler_kwargs = get_kwargs(SchedulerConfig)
@@ -2234,6 +2246,7 @@ class EngineArgs:
             mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
+            renderer_prefix_token_cache_tokens=self.renderer_prefix_token_cache_tokens,
         )
 
     def validate_tensorizer_args(self):
@@ -2440,6 +2453,7 @@ class EngineArgs:
             enable_logging_iteration_details=self.enable_logging_iteration_details,
             jit_monitor_mode=self.jit_monitor_mode,
             jit_monitor_verbose=self.jit_monitor_verbose,
+            log_model_inspection=self.log_model_inspection,
         )
 
     def create_logging_config(self) -> LoggingConfig:

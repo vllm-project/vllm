@@ -20,7 +20,11 @@ from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import (
     hipFileRead,
     hipFileWrite,
 )
-from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
+from vllm.v1.kv_offload.fs.worker import (
+    DirectIOFSWorker,
+    FileOp,
+    get_max_io_threads,
+)
 
 # The direct path needs the device pointer, size, and file offset of every
 # transfer to be multiples of this.
@@ -43,6 +47,10 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
         "Run `ais-check` as root to check that hipFile is supported for this "
         "filesystem and GPU."
     )
+
+    @classmethod
+    def validate_extra_config(cls, extra_config: Mapping[str, Any]) -> None:
+        get_max_io_threads(extra_config, "hipfile_max_io_threads")
 
     def __init__(
         self,
@@ -69,7 +77,7 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
             device=device,
             kv_caches=kv_caches,
             root_dir=root_dir,
-            max_io_threads=int(extra_config.get("hipfile_max_io_threads", 32)),
+            max_io_threads=get_max_io_threads(extra_config, "hipfile_max_io_threads"),
         )
 
     @classmethod

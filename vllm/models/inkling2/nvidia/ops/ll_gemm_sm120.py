@@ -213,7 +213,7 @@ def _ll_gemm(
         partials = torch.empty(
             (cfg.split, nb, _MP, n), dtype=torch.float32, device=x.device
         )
-        counter = _counter(current_stream().cuda_stream)
+        counter = _counter(current_stream().native_handle)
     _ll_gemm_kernel[(n_tiles, nb, cfg.split)](
         x,
         w,

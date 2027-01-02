@@ -61,42 +61,18 @@ class GPUTrace2Graph:
         )
 
     def sum_non_overlapping_intervals(self, df):
-        """Returns new sorted df with Elapsed Time (ns) column using
-        vectorized operations
-        """
-        logger.info("sorting %s trace records by start time", str(df.shape))
+        """Attribute only newly covered time to each kernel in start order."""
+        import numpy as np
 
-        # Sort by start time and reset index
+        logger.info("sorting %s trace records by start time", str(df.shape))
         df = df.sort_values(by="Start (ns)").reset_index(drop=True)
 
-        # Initialize elapsed time as duration
-        df["Elapsed Time (ns)"] = df["Duration (ns)"]
-
-        # Get numpy arrays for faster operations
-        starts = df["Start (ns)"].values
-        ends = df["End (ns)"].values
-
-        # Keep track of current interval end
-        current_end = ends[0]
-        display_units = int(len(df) / 100)
-        # Update current_end for overlapping intervals
-        for i in range(1, len(df)):
-            if i % display_units == 0:
-                print(f"processing trace: {int(i / len(df) * 100)} %", end="\r")
-            if starts[i] <= current_end:
-                if ends[i] > current_end:
-                    # Partial overlap
-                    df.iloc[i, df.columns.get_loc("Elapsed Time (ns)")] = (
-                        ends[i] - current_end
-                    )
-                    current_end = ends[i]
-                else:
-                    # Complete overlap
-                    df.iloc[i, df.columns.get_loc("Elapsed Time (ns)")] = 0
-            else:
-                # No overlap
-                current_end = ends[i]
-
+        # A kernel adds the increase in the running end time, capped at its
+        # own duration so gaps between kernels are not counted.
+        elapsed = df["Duration (ns)"].to_numpy(copy=True)
+        ends = np.maximum.accumulate(df["End (ns)"].to_numpy())
+        elapsed[1:] = np.minimum(elapsed[1:], np.diff(ends))
+        df["Elapsed Time (ns)"] = elapsed
         return df
 
     # functions for generating html files
@@ -186,9 +162,9 @@ class GPUTrace2Graph:
         """Figure out if new file should be generated from base_file."""
         self.is_valid_file(base_file)
         if (
-            os.path.exists(new_file)
+            os.path.isfile(new_file)
             and (os.path.getmtime(new_file) > os.path.getmtime(base_file))
-            and (os.path.getsize(base_file) > 0)
+            and (os.path.getsize(new_file) > 0)
         ):
             logger.info("reusing %s", new_file)
             return False
@@ -234,7 +210,8 @@ class GPUTrace2Graph:
             except Exception:
                 logger.error("%s failed; Use --nsys_cmd to specify nsys path", cmd_str)
                 exit(1)
-            logger.info("generating non-overalapped sum %s", sum_file)
+
+        if self.should_gen_file(sum_file, nsys_stats_file):
             self.gen_nonoverlapped_sum_from_gputrace(nsys_stats_file, sum_file)
         self.is_valid_file(sum_file)
         logger.info("Finished generating %s", sum_file)

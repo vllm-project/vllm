@@ -69,16 +69,14 @@ class CachePolicy(ABC):
     @abstractmethod
     def insert(
         self,
-        keys: Sequence[OffloadKey],
-        chunks: Sequence[ChunkStatus],
-        positions: Mapping[OffloadKey, int],
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
         req_context: ReqContext,
     ) -> None:
-        """Add a batch of newly allocated chunks with the storing request's context.
+        """Add a newly allocated chunk with the storing request's context.
 
-        `positions` holds the end-token positions the request has for these keys.
-
-        For ARC: also removes from ghost lists.
+        `position` is the key's end-token position in that request, if known.
         """
 
     @abstractmethod

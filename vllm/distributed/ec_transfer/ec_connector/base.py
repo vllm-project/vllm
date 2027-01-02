@@ -291,6 +291,10 @@ class ECConnectorBase(ABC):
         """Notify the connector after a new request is queued."""
         return
 
+    def on_streaming_inputs_added(self, request: "Request", start_index: int) -> None:
+        """Notify the connector when a session appends features from start_index."""
+        return
+
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
     ) -> None:

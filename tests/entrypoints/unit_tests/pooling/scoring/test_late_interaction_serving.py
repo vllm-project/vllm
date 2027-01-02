@@ -147,8 +147,9 @@ async def _blocking_scoring_serving(tmp_path, *, flash: bool):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flash", [False, True], ids=["standard", "flash"])
+@pytest.mark.parametrize("max_tokens_per_doc", [0, 1], ids=["render", "truncate"])
 async def test_scoring_deadline_expires_during_preprocessing(
-    flash: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+    flash: bool, max_tokens_per_doc: int, tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
     async with _blocking_scoring_serving(tmp_path, flash=flash) as (
@@ -159,7 +160,10 @@ async def test_scoring_deadline_expires_during_preprocessing(
     ):
         assert serving.enable_flash_late_interaction is flash
         request = ScoreQueriesDocumentsRequest(
-            model="model", queries="query", documents="document"
+            model="model",
+            queries="query",
+            documents="document",
+            max_tokens_per_doc=max_tokens_per_doc,
         )
         handler = asyncio.create_task(serving(request))
         try:
