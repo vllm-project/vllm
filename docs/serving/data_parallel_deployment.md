@@ -87,6 +87,15 @@ When deploying large DP sizes using this method, the API server process can beco
 
 ![DP Internal LB Diagram](../assets/deployment/dp_internal_lb.png)
 
+### Prefix Cache Locality
+
+Each DP rank has its own KV cache, and the internal load balancer chooses a rank by load without looking at the prompt. Requests that share a prefix, such as successive turns of one conversation, can therefore land on different ranks, each of which computes the shared prefix again. This lowers the prefix cache hit rate and, with long prompts, raises time to first token.
+
+There are two ways to keep related requests on the same rank:
+
+- Keep the single endpoint and send the `X-data-parallel-rank` request header with a rank between `0` and `--data-parallel-size` minus 1. The request goes to that rank instead of being load balanced; a rank outside the range is rejected. The client, or a proxy that sets the header for each session such as [vLLM Router](https://github.com/vllm-project/router), chooses the rank, for example from a hash of a session ID. Such a fixed mapping does not adapt when ranks become unevenly loaded.
+- Give each rank its own endpoint and put a KV-cache-aware router in front, such as [llm-d](../deployment/integrations/llm-d.md) or [NVIDIA Dynamo](../deployment/integrations/dynamo.md). Use [external load balancing](#external-load-balancing) for this (`--data-parallel-external-lb`, MoE models only), which also works with all ranks on one node; non-MoE models can instead run independent vLLM instances behind the router. Where the router offers session affinity, enable it too, so that all turns of a conversation stay on the rank that holds their prefix.
+
 ## Hybrid Load Balancing
 
 Hybrid load balancing sits between the internal and external approaches. Each node runs its own API server(s) that only queue requests to the data-parallel engines colocated on that node. An upstream load balancer (for example, an ingress controller or traffic router) spreads user requests across those per-node endpoints.
