@@ -18,7 +18,7 @@ import logging
 import math
 import random
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
@@ -46,7 +46,6 @@ from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.import_utils import PlaceholderModule
-from vllm.utils.mistral import is_mistral_tokenizer
 
 try:
     from datasets import load_dataset
@@ -495,6 +494,7 @@ def gen_prompt_decode_to_target_len(
     tokenizer: TokenizerLike,
     token_sequence: list[int],
     target_token_len: int,
+    allowed_tokens: np.ndarray,
     max_retry: int = 10,
     add_special_tokens: bool = False,
     rng: np.random.Generator | None = None,
@@ -509,10 +509,13 @@ def gen_prompt_decode_to_target_len(
     [6880, 6881] -> ['Ġcalls', 'here'] ->
     [1650, 939, 486] -> ['Ġcall', 'sh', 'ere']
 
+    Short sequences are topped up with random `allowed_tokens`.
+
     Returns a tuple of the final prompt string, the adjusted token sequence,
     and the token mismatch (final_len - target_token_len) if the retry budget
     is exhausted.
     """
+    randint = np.random.randint if rng is None else rng.integers
     remain_num_try = max_retry
     token_mismatch = 0
     while True:
@@ -526,18 +529,10 @@ def gen_prompt_decode_to_target_len(
         if len(token_sequence) == target_token_len:
             break
         elif len(token_sequence) < target_token_len:
-            if rng is not None:
-                extra_tokens = rng.integers(
-                    0,
-                    tokenizer.vocab_size,
-                    size=target_token_len - len(token_sequence),
-                ).tolist()
-            else:
-                extra_tokens = np.random.randint(
-                    0,
-                    tokenizer.vocab_size,
-                    size=target_token_len - len(token_sequence),
-                ).tolist()
+            num_extra = target_token_len - len(token_sequence)
+            extra_tokens = allowed_tokens[
+                randint(0, len(allowed_tokens), size=num_extra)
+            ].tolist()
             token_sequence.extend(extra_tokens)
         elif len(token_sequence) > target_token_len:
             token_sequence = token_sequence[:target_token_len]
@@ -547,12 +542,18 @@ def gen_prompt_decode_to_target_len(
     return prompt, token_sequence, token_mismatch
 
 
-def get_allowed_token_ids(
-    vocab_size: int, prohibited_token_ids: Iterable[int]
-) -> np.ndarray:
-    """Token ids in `[0, vocab_size)` minus `prohibited_token_ids`."""
-    all_tokens = np.arange(vocab_size)
-    return np.array(list(set(all_tokens) - set(prohibited_token_ids)))
+def get_allowed_token_ids(tokenizer: TokenizerLike) -> np.ndarray:
+    """Token ids of the base vocabulary, without special tokens.
+
+    Special tokens, such as multimodal placeholders, may break prompt
+    replacement. `all_special_ids` can omit some that are only marked as
+    special in `added_tokens_decoder`, which not all tokenizers have.
+    """
+    special_ids = set(tokenizer.all_special_ids)
+    for token_id, token in getattr(tokenizer, "added_tokens_decoder", {}).items():
+        if token.special:
+            special_ids.add(token_id)
+    return np.array([i for i in range(tokenizer.vocab_size) if i not in special_ids])
 
 
 def gen_random_prefix(
@@ -573,6 +574,7 @@ def gen_random_prefix(
         tokenizer=tokenizer,
         token_sequence=prefix_tokens,
         target_token_len=prefix_len,
+        allowed_tokens=allowed_tokens,
         add_special_tokens=False,
         rng=rng,
     )
@@ -624,6 +626,7 @@ def gen_random_token_prompt(
         tokenizer=tokenizer,
         token_sequence=token_sequence,
         target_token_len=total_input_len,
+        allowed_tokens=allowed_tokens,
         add_special_tokens=False,
         rng=rng,
     )
@@ -708,7 +711,7 @@ class RandomDataset(BenchmarkDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
+        allowed_tokens = get_allowed_token_ids(tokenizer)
 
         # Generate prefix once
         prefix_token_ids = self.get_prefix(tokenizer, allowed_tokens, prefix_len)
@@ -868,7 +871,7 @@ class RandomDatasetForReranking(RandomDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
+        allowed_tokens = get_allowed_token_ids(tokenizer)
 
         query_prompt, query_input_len, token_mismatch_total = (
             self.generate_token_sequence(
@@ -1281,21 +1284,7 @@ class RandomMultiModalDataset(RandomDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        if is_mistral_tokenizer(tokenizer):
-            prohibited_tokens = tokenizer.all_special_ids
-        else:
-            # Can't use tokenizer.all_special_ids since
-            # it returns ONLY ids from special_tokens_map.json
-            # We want to exclude placeholder tokens and all
-            # tokens that indicate start/end of image as it
-            # may break prompt replacement logic.
-            assert hasattr(tokenizer, "added_tokens_decoder")
-            prohibited_tokens = list(
-                tok_id
-                for tok_id, token in tokenizer.added_tokens_decoder.items()
-                if token.special
-            )
-        allowed_tokens = get_allowed_token_ids(vocab_size, prohibited_tokens)
+        allowed_tokens = get_allowed_token_ids(tokenizer)
         logger.debug(
             "Sampling from %d out of %d (vocab size)", len(allowed_tokens), vocab_size
         )
@@ -4315,7 +4304,7 @@ class PrefixRepetitionRandomDataset(BenchmarkDataset):
         output_len: int = DEFAULT_OUTPUT_LEN,
         **kwargs,
     ) -> list[SampleRequest]:
-        vocab_size = tokenizer.vocab_size
+        allowed_tokens = get_allowed_token_ids(tokenizer)
         prompts_per_prefix = num_requests // num_prefixes
         if prompts_per_prefix == 0:
             raise ValueError(
@@ -4327,12 +4316,15 @@ class PrefixRepetitionRandomDataset(BenchmarkDataset):
             """Generate tokens that decode and re-encode to exactly
             target_length."""
             # Generate random tokens
-            tokens = np.random.randint(0, vocab_size, size=target_length).tolist()
+            tokens = allowed_tokens[
+                np.random.randint(0, len(allowed_tokens), size=target_length)
+            ].tolist()
 
             _, adjusted_tokens, token_mismatch = gen_prompt_decode_to_target_len(  # noqa: E501
                 tokenizer=tokenizer,
                 token_sequence=tokens,
                 target_token_len=target_length,
+                allowed_tokens=allowed_tokens,
                 add_special_tokens=False,
             )
             return adjusted_tokens, token_mismatch

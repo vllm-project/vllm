@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+from string import ascii_lowercase
 from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pytest
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from tokenizers import AddedToken, Tokenizer, decoders, models
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, TokenizersBackend
 
 from vllm.benchmarks.datasets import (
+    BenchmarkDataset,
+    PrefixRepetitionRandomDataset,
     RandomDataset,
     RandomMultiModalDataset,
     SampleRequest,
@@ -494,7 +498,7 @@ def test_random_mm_video_deterministic_sampling(
 @pytest.mark.benchmark
 def test_random_token_prompt_helpers(hf_tokenizer: PreTrainedTokenizerBase) -> None:
     special = set(hf_tokenizer.all_special_ids)
-    allowed = get_allowed_token_ids(hf_tokenizer.vocab_size, special)
+    allowed = get_allowed_token_ids(hf_tokenizer)
     assert len(allowed) == hf_tokenizer.vocab_size - len(special)
     assert not special & set(allowed.tolist())
 
@@ -519,3 +523,34 @@ def test_random_token_prompt_helpers(hf_tokenizer: PreTrainedTokenizerBase) -> N
     assert build(seed=0, offset=len(allowed) - 3) == (prompt, total_len, mismatch)
     assert build(seed=1, offset=0)[0] != prompt
     assert gen_random_prefix(hf_tokenizer, allowed, 0, np.random.default_rng()) == []
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    "dataset_cls, lengths",
+    [
+        (PrefixRepetitionRandomDataset, {"prefix_len": 16, "suffix_len": 16}),
+        (RandomDataset, {"input_len": 32}),
+    ],
+)
+def test_random_prompts_exclude_special_tokens(
+    dataset_cls: type[BenchmarkDataset], lengths: dict[str, int]
+) -> None:
+    """Special tokens inside the base vocabulary stay out of the prompts, even if
+    `all_special_ids` omits them or re-encoding merges tokens and tops up the prompt."""
+    special = [f"<|{i}|>" for i in range(32)]
+    merges = list(zip(ascii_lowercase, ascii_lowercase[1:]))
+    tokens = [*special, *ascii_lowercase, *(a + b for a, b in merges)]
+    backend = Tokenizer(models.BPE({t: i for i, t in enumerate(tokens)}, merges))
+    backend.decoder = decoders.Fuse()
+    backend.add_special_tokens([AddedToken(t, special=True) for t in special])
+    tokenizer = TokenizersBackend(tokenizer_object=backend)
+
+    samples = dataset_cls(random_seed=0).sample(
+        tokenizer=tokenizer, num_requests=20, **lengths
+    )
+
+    for sample in samples:
+        assert isinstance(sample.prompt, str)
+        prompt_ids = tokenizer.encode(sample.prompt, add_special_tokens=False)
+        assert min(prompt_ids) >= len(special)
