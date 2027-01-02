@@ -1190,6 +1190,69 @@ def test_sparse_attn_prefill_ragged_aiter_opus(monkeypatch) -> None:
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize(
+    ("on_gfx942", "on_gfx950"), [(False, False), (True, False), (False, True)]
+)
+@torch.inference_mode()
+def test_sparse_attn_decode_reports_inv_rope_rows_by_arch(
+    monkeypatch, on_gfx942: bool, on_gfx950: bool
+) -> None:
+    """Only the gfx942/gfx950 reduce folds the inverse RoPE into its store.
+
+    On other archs (gfx1151) the decode takes the fallback kernel, which
+    leaves every row unrotated; reporting them as rotated skips the caller's
+    standalone pass and feeds forward-RoPE rows to wo_a.
+    """
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    monkeypatch.setattr(mod, "_ON_GFX942", on_gfx942)
+    monkeypatch.setattr(mod, "_ON_GFX950", on_gfx950)
+
+    device = torch.device("cuda")
+    torch.manual_seed(3)
+    block_size = 4
+    num_queries, num_heads = 3, 3
+    q = (
+        torch.randn(
+            num_queries, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=device
+        )
+        * 0.125
+    )
+    kv = torch.randn(6, HEAD_DIM, dtype=torch.bfloat16, device=device) * 0.125
+    cache = _pack_fp8_ds_mla_cache(
+        kv, block_size, use_fnuz=current_platform.is_fp8_fnuz()
+    )
+    indices, indptr = _ragged_from_rows([[0, 2], [1], [3, 4, 5]], device)
+    positions = torch.tensor([3, 9, 15], dtype=torch.int64, device=device)
+    cos_sin_cache = _random_cos_sin_cache(16, device)
+    out = torch.empty_like(q)
+
+    rotated = mod.rocm_sparse_attn_decode(
+        q=q,
+        kv_cache=None,
+        swa_k_cache=cache,
+        swa_only=True,
+        topk_indices=None,
+        topk_lens=None,
+        swa_indices=indices.unsqueeze(0),
+        swa_lens=torch.tensor([2, 1, 3], dtype=torch.int32, device=device),
+        swa_ragged_indices=indices,
+        swa_ragged_indptr=indptr,
+        topk_ragged_indices=None,
+        topk_ragged_indptr=None,
+        attn_sink=None,
+        scale=HEAD_DIM**-0.5,
+        head_dim=HEAD_DIM,
+        nope_head_dim=NOPE_HEAD_DIM,
+        rope_head_dim=ROPE_HEAD_DIM,
+        output=out,
+        inv_rope_positions=positions,
+        inv_rope_cos_sin_cache=cos_sin_cache,
+    )
+
+    assert rotated == (num_queries if (on_gfx942 or on_gfx950) else 0)
+
+
 @torch.inference_mode()
 def test_sparse_attn_decode_ragged_kernel() -> None:
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (

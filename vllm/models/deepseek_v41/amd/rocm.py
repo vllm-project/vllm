@@ -58,7 +58,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
+from vllm.platforms.rocm import _ON_GFX950, on_gfx1250, on_rdna
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -1649,7 +1649,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return q.shape[0]
 
-        fuse_inv_rope = not on_gfx1250()
+        fuse_inv_rope = not on_gfx1250() and not on_rdna()
         assert output_mxfp8 is None or fuse_inv_rope, (
             "MXFP8 decode output needs the fused inverse RoPE; only gfx950 "
             "allocates it (see _alloc_attn_out)"
