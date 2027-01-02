@@ -106,6 +106,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.lora_download import LoRADownloader
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -292,6 +293,8 @@ class EngineCore:
         self.num_executed_steps = 0
 
         self.aborts_queue = queue.Queue[list[str]]()
+        # The adapters that were removed and not loaded again
+        self._removed_loras = set[int]()
 
         self._idle_state_callbacks: list[Callable] = []
 
@@ -1259,9 +1262,16 @@ class EngineCore:
         return self.collective_rpc("compute_weight_checksums", args=(model,))
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
-        return self.model_executor.add_lora(lora_request)
+        lora_id = lora_request.lora_int_id
+        if lora_id in self._removed_loras:
+            # A request that still runs can have loaded the removed weights again.
+            lora_request = msgspec.structs.replace(lora_request, load_inplace=True)
+        loaded = self.model_executor.add_lora(lora_request)
+        self._removed_loras.discard(lora_id)
+        return loaded
 
     def remove_lora(self, lora_id: int) -> bool:
+        self._removed_loras.add(lora_id)
         return self.model_executor.remove_lora(lora_id)
 
     def list_loras(self) -> set[int]:
@@ -1507,6 +1517,9 @@ class EngineCoreProc(EngineCore):
             # and to overlap some serialization/deserialization with the
             # model forward pass.
             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
+            self.lora_downloader = (
+                LoRADownloader(self) if vllm_config.lora_config else None
+            )
             ready_event = threading.Event()
             input_thread = threading.Thread(
                 target=self.process_input_sockets,
@@ -2033,6 +2046,8 @@ class EngineCoreProc(EngineCore):
                 self._shutdown_deadline, time.monotonic() + shutdown_timeout
             )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            if self.lora_downloader is not None:
+                self.lora_downloader.release()
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
 
@@ -2447,6 +2462,11 @@ class EngineCoreProc(EngineCore):
                             # queue to avoid leaking requests. This is ok because
                             # aborting in the scheduler is idempotent.
                             self.aborts_queue.put_nowait(request)
+
+                    if self.lora_downloader is not None and self.lora_downloader.defer(
+                        request_type, request
+                    ):
+                        continue
 
                     # Push to input queue for core busy loop.
                     self.input_queue.put_nowait((request_type, request))

@@ -4,13 +4,16 @@
 import asyncio
 import json
 import shutil
+import threading
 from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
+from vllm.transformers_utils.repo_utils import hf_api
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
@@ -30,6 +33,49 @@ BADREQUEST_CASES = [
         "Unsupported modules_to_save",
     ),
 ]
+
+
+@pytest.mark.asyncio
+async def test_requests_run_while_a_lora_downloads(qwen3_lora_files):
+    """The server answers requests while the Hub has not answered a LoRA load."""
+    asked, release = threading.Event(), threading.Event()
+
+    class SlowHub(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.set()
+            release.wait(60)
+            self.send_error(500)  # The download then uses the cached files.
+
+    hub = ThreadingHTTPServer(("127.0.0.1", 0), SlowHub)
+    threading.Thread(target=hub.serve_forever, daemon=True).start()
+    model = hf_api().snapshot_download(MODEL_NAME)
+    args = ["--max-model-len", "128", "--enforce-eager", "--enable-lora"]
+    args += ["--language-model-only"]
+    env = {
+        "HF_ENDPOINT": f"http://127.0.0.1:{hub.server_port}",
+        "HF_HUB_OFFLINE": "0",
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+    }
+    with hub, RemoteOpenAIServer(model, args, env_dict=env) as server:
+        client = server.get_async_client()
+        load = asyncio.create_task(
+            client.post(
+                "load_lora_adapter",
+                cast_to=str,
+                body={"lora_name": "slow", "lora_path": "vllm/self_cognition_Alice"},
+            )
+        )
+        try:
+            assert await asyncio.to_thread(asked.wait, 30)
+            await client.completions.create(
+                model=model, prompt="Hello there", max_tokens=5, timeout=20
+            )
+            assert not load.done()
+        finally:
+            release.set()
+        await load
+        await client.completions.create(model="slow", prompt="Hello", max_tokens=5)
+        hub.shutdown()
 
 
 @pytest.fixture(scope="module", params=[True])

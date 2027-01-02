@@ -34,12 +34,18 @@
 
 import queue
 import signal as signal_module
+import threading
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from vllm.config import WatchdogConfig
+from vllm.lora.request import LoRARequest
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.lora_download import LoRADownloader
 
 WAKEUP_ITEM = (EngineCoreRequestType.WAKEUP, None)
 CONSTRUCTION_SIGNAL = signal_module.SIGTERM
@@ -226,3 +232,123 @@ def test_no_signal_leaves_the_loop_running(monkeypatch):
 
     assert trace["state_at_loop_entry"] == EngineShutdownState.RUNNING
     assert trace["wakeup"] is None
+
+
+def test_inputs_wait_for_a_lora_download(monkeypatch):
+    """They stay in order, and a shutdown answers a waiting call exactly once."""
+    asked, release = threading.Event(), threading.Event()
+
+    def download(self, request, loaded):
+        asked.set()
+        release.wait(10)
+        if request.lora_path == "org/none":
+            raise ValueError
+        return request
+
+    monkeypatch.setattr(LoRADownloader, "_download", download)
+    engine = object.__new__(EngineCoreProc)
+    engine.input_queue, engine.output_queue = queue.Queue(), queue.Queue()
+    engine.shutdown_state = EngineShutdownState.RUNNING
+    downloader = LoRADownloader(engine)
+    lora = LoRARequest("adapter", 1, "org/adapter")
+    other = LoRARequest("other", 2, "org/other")
+    utility, add = EngineCoreRequestType.UTILITY, EngineCoreRequestType.ADD
+    abort = EngineCoreRequestType.ABORT
+
+    # The engine answers these with an error, and nothing waits for a download yet.
+    for method, args in [
+        ("add_lora", []),
+        ("add_lora", [5]),
+        ("add_lora", [lora, 7]),
+        ("remove_lora", [[1]]),
+        ("list_loras", []),
+    ]:
+        assert not downloader.defer(utility, (0, 0, method, args))
+
+    assert downloader.defer(utility, (0, 1, "add_lora", [lora]))
+    waiting = SimpleNamespace(lora_request=lora, request_id="waiting")
+    assert downloader.defer(add, (waiting, 2))
+    assert downloader.defer(utility, (0, 3, "list_loras", []))
+    assert not downloader.defer(add, (SimpleNamespace(lora_request=other), 4))
+    assert not downloader.defer(EngineCoreRequestType.START_DP_WAVE, (5, 0))
+    # The engine gets every abort at once, and again behind a request that waits.
+    assert not downloader.defer(abort, ["running"])
+    assert not downloader.defer(abort, ["waiting"])
+    assert asked.wait(10) and engine.input_queue.empty()
+    release.set()
+    order = [engine.input_queue.get(timeout=10)[1] for _ in range(4)]
+    assert [item[1] for item in order[:3]] == [1, 2, 3]
+    assert order[3] == ["waiting"]
+
+    asked.clear()
+    release.clear()
+    broken = LoRARequest("adapter", 1, "org/none")
+    assert downloader.defer(utility, (0, 5, "add_lora", [broken]))
+    assert asked.wait(10)
+    engine.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    downloader.release()
+    assert not downloader.defer(utility, (0, 6, "list_loras", []))
+    assert engine.output_queue.get_nowait()[1].utility_output.call_id == 5
+    release.set()
+    engine.shutdown_state = EngineShutdownState.RUNNING
+    assert downloader.defer(utility, (0, 7, "remove_lora", [1]))
+    assert engine.input_queue.get(timeout=10)[1][1] == 7
+    assert engine.output_queue.empty()
+
+
+@pytest.mark.parametrize("nnodes, use_ray", [(1, False), (2, False), (1, True)])
+def test_a_failed_lora_download_is_not_repeated(monkeypatch, nnodes, use_ray):
+    """The worker would stop all requests while it tries the download again."""
+
+    def download(path):
+        if path == "org/panic":
+            raise BaseException(path)
+        return path  # As if the Hub has no such repository
+
+    monkeypatch.setattr("vllm.lora.utils.get_adapter_absolute_path", download)
+    engine = object.__new__(EngineCoreProc)
+    engine.input_queue, engine.output_queue = queue.Queue(), queue.Queue()
+    engine.shutdown_state = EngineShutdownState.RUNNING
+    parallel_config = SimpleNamespace(nnodes=nnodes, use_ray=use_ray)
+    engine.vllm_config = SimpleNamespace(parallel_config=parallel_config)
+    downloader = LoRADownloader(engine)
+    calls = [
+        (3, call_id, "add_lora", [LoRARequest("adapter", 1, path)])
+        for call_id, path in enumerate(["org/none", "org/panic", "/no/folder"])
+    ]
+    for call in calls:
+        assert downloader.defer(EngineCoreRequestType.UTILITY, call)
+
+    if nnodes == 1 and not use_ray:  # Otherwise another host can have the files.
+        for call_id, error in enumerate(["No adapter found for org/none", "org/panic"]):
+            client, outputs = engine.output_queue.get(timeout=60)
+            assert (client, outputs.utility_output.call_id) == (3, call_id)
+            assert error in outputs.utility_output.failure_message
+        calls = calls[2:]  # The worker reports what is wrong with a local folder.
+    for call in calls:
+        assert engine.input_queue.get(timeout=60)[1] == call
+    assert engine.input_queue.empty() and engine.output_queue.empty()
+
+
+def test_a_load_after_a_removal_replaces_the_adapter():
+    """A request that still runs can have loaded the removed weights again."""
+    inplace = []
+
+    def add_lora(request):
+        inplace.append(request.load_inplace)
+        if request.lora_path == "org/broken":
+            raise ValueError
+        return True
+
+    engine = object.__new__(EngineCoreProc)
+    engine._removed_loras = set()
+    engine.model_executor = SimpleNamespace(
+        add_lora=add_lora, remove_lora=lambda lora_id: True
+    )
+    engine.add_lora(LoRARequest("adapter", 1, "org/adapter"))
+    engine.remove_lora(1)
+    with pytest.raises(ValueError):
+        engine.add_lora(LoRARequest("adapter", 1, "org/broken"))
+    engine.add_lora(LoRARequest("adapter", 1, "org/adapter"))
+    engine.add_lora(LoRARequest("adapter", 1, "org/adapter"))
+    assert inplace == [False, True, True, False]
