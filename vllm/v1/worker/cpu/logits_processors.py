@@ -276,13 +276,18 @@ class CPUPenalties(_CPULogitsProcessor):
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         req_indices = ctx.expanded_idx_mapping.long()
-        repetition_by_row = self.repetition_penalty[req_indices]
-        frequency_by_row = self.frequency_penalty[req_indices]
-        presence_by_row = self.presence_penalty[req_indices]
+        valid_rows = req_indices >= 0
+        safe_req_indices = req_indices.clamp_min(0)
+        repetition_by_row = self.repetition_penalty[safe_req_indices]
+        frequency_by_row = self.frequency_penalty[safe_req_indices]
+        presence_by_row = self.presence_penalty[safe_req_indices]
         active_rows = (
-            (repetition_by_row != 1.0)
-            | (frequency_by_row != 0.0)
-            | (presence_by_row != 0.0)
+            valid_rows
+            & (
+                (repetition_by_row != 1.0)
+                | (frequency_by_row != 0.0)
+                | (presence_by_row != 0.0)
+            )
         ).nonzero(as_tuple=True)[0]
         if active_rows.numel() == 0:
             return logits
@@ -293,18 +298,18 @@ class CPUPenalties(_CPULogitsProcessor):
             req_indices_list = req_indices.tolist()
             for row in active_rows.tolist():
                 req_idx = req_indices_list[row]
-                output_ids.append(
-                    self._output_tokens(req_idx, row, ctx) + row * vocab_size
-                )
+                output = self._output_tokens(req_idx, row, ctx)
+                output = output[(output >= 0) & (output < vocab_size)]
+                output_ids.append(output.long() + row * vocab_size)
 
-            flat_logits = logits.view(-1)
             output_ids_flat, counts = torch.unique(
-                torch.cat(output_ids).long(), return_counts=True
+                torch.cat(output_ids), return_counts=True
             )
             output_rows = output_ids_flat // vocab_size
+            output_cols = output_ids_flat % vocab_size
             frequency = frequency_by_row[output_rows]
             presence = presence_by_row[output_rows]
-            flat_logits[output_ids_flat] -= frequency * counts + presence
+            logits[output_rows, output_cols] -= frequency * counts + presence
             return logits
 
         prompt_ids = []
@@ -316,26 +321,30 @@ class CPUPenalties(_CPULogitsProcessor):
             prompt_len = int(self.req_states.prompt_len_np[req_idx])
             prompt = self.req_states.all_token_ids[req_idx, :prompt_len]
             prompt = prompt[(prompt >= 0) & (prompt < vocab_size)]
-            prompt_ids.append(prompt + offset)
-            output_ids.append(self._output_tokens(req_idx, row, ctx) + offset)
+            prompt_ids.append(prompt.long() + offset)
+            output = self._output_tokens(req_idx, row, ctx)
+            output = output[(output >= 0) & (output < vocab_size)]
+            output_ids.append(output.long() + offset)
 
-        flat_logits = logits.view(-1)
         output_ids_flat, counts = torch.unique(
-            torch.cat(output_ids).long(), return_counts=True
+            torch.cat(output_ids), return_counts=True
         )
-        seen_ids = torch.unique(torch.cat((*prompt_ids, output_ids_flat)).long())
+        seen_ids = torch.unique(torch.cat((*prompt_ids, output_ids_flat)))
 
-        repetition = repetition_by_row[seen_ids // vocab_size]
-        seen_logits = flat_logits[seen_ids]
-        flat_logits[seen_ids] = torch.where(
+        seen_rows = seen_ids // vocab_size
+        seen_cols = seen_ids % vocab_size
+        repetition = repetition_by_row[seen_rows]
+        seen_logits = logits[seen_rows, seen_cols]
+        logits[seen_rows, seen_cols] = torch.where(
             seen_logits > 0,
             seen_logits / repetition,
             seen_logits * repetition,
         )
         output_rows = output_ids_flat // vocab_size
+        output_cols = output_ids_flat % vocab_size
         frequency = frequency_by_row[output_rows]
         presence = presence_by_row[output_rows]
-        flat_logits[output_ids_flat] -= frequency * counts + presence
+        logits[output_rows, output_cols] -= frequency * counts + presence
         return logits
 
 

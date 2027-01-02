@@ -193,6 +193,150 @@ def test_cpu_penalties_clear_reused_slot() -> None:
     torch.testing.assert_close(logits, expected)
 
 
+@pytest.mark.parametrize("repetition", [1.0, 1.5])
+def test_cpu_penalties_handle_strided_logits(repetition: float) -> None:
+    req_states, req_idx = _make_req_states()
+    state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
+    params = SamplingParams(
+        repetition_penalty=repetition,
+        frequency_penalty=0.4,
+        presence_penalty=0.2,
+    )
+    state.add_request(req_idx, params)
+
+    full_logits = torch.linspace(-2, 2, VOCAB_SIZE + 16).repeat(2, 1)
+    logits = full_logits[:, :VOCAB_SIZE]
+    assert not logits.is_contiguous()
+    expected_full = full_logits.clone()
+    _reference_penalties(
+        expected_full[0, :VOCAB_SIZE],
+        PROMPT,
+        COMMITTED_OUTPUT,
+        params.repetition_penalty,
+        params.frequency_penalty,
+        params.presence_penalty,
+    )
+    _reference_penalties(
+        expected_full[1, :VOCAB_SIZE],
+        PROMPT,
+        COMMITTED_OUTPUT + [COMMITTED_OUTPUT[-1]],
+        params.repetition_penalty,
+        params.frequency_penalty,
+        params.presence_penalty,
+    )
+
+    ctx = _context(req_idx, ids=(COMMITTED_OUTPUT[-1], COMMITTED_OUTPUT[-1]))
+    actual = state.apply(logits, ctx)
+    torch.testing.assert_close(actual, expected_full[:, :VOCAB_SIZE])
+    torch.testing.assert_close(
+        full_logits[:, VOCAB_SIZE:], expected_full[:, VOCAB_SIZE:]
+    )
+
+
+@pytest.mark.parametrize("repetition", [1.0, 1.5])
+def test_cpu_penalties_skip_negative_padding_rows(repetition: float) -> None:
+    req_states, req_idx = _make_req_states()
+    state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
+    params = SamplingParams(
+        repetition_penalty=repetition,
+        frequency_penalty=0.4,
+        presence_penalty=0.2,
+    )
+    state.add_request(req_idx, params)
+    # Populate the last request slot so naive negative indexing (-1) would activate it.
+    last_slot = req_states.max_num_reqs - 1
+    state.add_request(last_slot, params)
+
+    logits = torch.linspace(-2, 2, VOCAB_SIZE).repeat(2, 1)
+    expected = logits.clone()
+    _reference_penalties(
+        expected[0],
+        PROMPT,
+        COMMITTED_OUTPUT,
+        params.repetition_penalty,
+        params.frequency_penalty,
+        params.presence_penalty,
+    )
+
+    ctx = _context(req_idx, ids=(COMMITTED_OUTPUT[-1], 0), rows=[req_idx, -1])
+    actual = state.apply(logits, ctx)
+    torch.testing.assert_close(actual, expected)
+
+    pad_only_logits = torch.linspace(-1, 1, VOCAB_SIZE).unsqueeze(0)
+    pad_only_expected = pad_only_logits.clone()
+    pad_only_ctx = _context(req_idx, ids=(0,), rows=[-1])
+    state.apply(pad_only_logits, pad_only_ctx)
+    torch.testing.assert_close(pad_only_logits, pad_only_expected)
+
+
+@pytest.mark.parametrize("repetition", [1.0, 1.5])
+def test_cpu_penalties_ignore_oob_output_tokens(repetition: float) -> None:
+    req_states = CPURequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+    )
+    req_states.add_request(
+        req_id="first",
+        prompt_len=2,
+        all_token_ids=[1, 2, 3, VOCAB_SIZE, -1, 3],
+        num_computed_tokens=6,
+        max_tokens=32,
+    )
+    req_states.add_request(
+        req_id="second",
+        prompt_len=1,
+        all_token_ids=[4, 5, -1, VOCAB_SIZE + 5],
+        num_computed_tokens=4,
+        max_tokens=32,
+    )
+    first_idx = req_states.req_id_to_index["first"]
+    second_idx = req_states.req_id_to_index["second"]
+
+    state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
+    params = SamplingParams(
+        repetition_penalty=repetition,
+        frequency_penalty=0.5,
+        presence_penalty=0.25,
+    )
+    state.add_request(first_idx, params)
+    state.add_request(second_idx, params)
+
+    row_mapping = torch.tensor([first_idx, second_idx], dtype=torch.int64)
+    ctx = LogitsContext(
+        expanded_idx_mapping=row_mapping,
+        idx_mapping=row_mapping,
+        idx_mapping_np=row_mapping.numpy(),
+        expanded_local_pos=torch.zeros(2, dtype=torch.int32),
+        input_ids=torch.tensor([3, 5], dtype=torch.int32),
+        pos=torch.zeros(2, dtype=torch.int32),
+        seq_lens_upper_bound_np=np.array([6, 4], dtype=np.int64),
+    )
+    logits = torch.linspace(-2, 2, VOCAB_SIZE).repeat(2, 1)
+    expected = logits.clone()
+    _reference_penalties(
+        expected[0],
+        [1, 2],
+        [3, 3],
+        params.repetition_penalty,
+        params.frequency_penalty,
+        params.presence_penalty,
+    )
+    _reference_penalties(
+        expected[1],
+        [4],
+        [5],
+        params.repetition_penalty,
+        params.frequency_penalty,
+        params.presence_penalty,
+    )
+
+    actual = state.apply(logits, ctx)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize(
     ("bad_words", "masked"),
     [
