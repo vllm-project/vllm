@@ -61,6 +61,7 @@ class MockModelConfig:
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 2
+    renderer_prefix_token_cache_tokens: int = 0
     max_model_len: int = 4096
 
 

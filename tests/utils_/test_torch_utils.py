@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import builtins
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,7 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.multi_stream_utils import run_on_aux_stream
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
@@ -135,15 +138,37 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
     assert common_broadcastable_dtype(dtypes) == expected_result
 
 
-def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
-    import threading
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_first_current_stream_lookup_preserves_stream():
+    def check():
+        before = torch.accelerator.current_stream()
+        assert current_stream().native_handle == before.native_handle
+        assert torch.accelerator.current_stream() == before
 
-    child_stream = torch.cuda.Stream()
+    # A fresh thread has no prior vLLM stream lookups.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(check).result()
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_current_stream_follows_native_stream_changes():
+    main = current_stream()
+    side = torch.Stream()
+    with side:
+        assert current_stream() == side
+        other = torch.Stream()
+        torch.accelerator.set_stream(other)
+        assert current_stream() == other
+    assert current_stream() == main
+
+
+def _test_stream_thread(main_expected_stream: torch.Stream):
+    child_stream = torch.Stream()
     thread_stream_ready = threading.Event()
     thread_can_exit = threading.Event()
 
     def child_thread_func():
-        with torch.cuda.stream(child_stream):
+        with child_stream:
             thread_stream_ready.set()
             thread_can_exit.wait(timeout=10)
 
@@ -173,22 +198,40 @@ def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
             pytest.fail("Child thread failed to exit properly")
 
 
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
 def test_current_stream_multithread():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+    with torch.Stream() as main:
+        _test_stream_thread(main)
 
-    main_dedicated_stream = current_stream()
 
-    assert main_dedicated_stream.cuda_stream != 0, (
-        "ROCm/CUDA should create a dedicated stream, not use default stream (0x0)"
-    )
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_shared_aux_stream_restores_each_callers_stream():
+    """Enter and exit in the same order so a shared context stack fails."""
+    side = aux_stream()
+    assert side is not None
+    first_entered = threading.Event()
+    second_entered = threading.Event()
 
-    main_stream_again = current_stream()
-    assert main_stream_again == main_dedicated_stream, (
-        "Multiple calls to current_stream should return the same dedicated stream"
-    )
+    def run(fn):
+        with torch.Stream(device=side.device) as caller:
+            done = torch.Event()
+            run_on_aux_stream(fn, torch.Event(), done, side)
+            done.wait()
+            assert torch.accelerator.current_stream() == caller
 
-    _test_stream_thread(main_dedicated_stream)
+    def first():
+        first_entered.set()
+        assert second_entered.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(run, first)
+        assert first_entered.wait(timeout=10)
+
+        def second():
+            second_entered.set()
+            worker.result(timeout=10)
+
+        run(second)
 
 
 @pytest.fixture

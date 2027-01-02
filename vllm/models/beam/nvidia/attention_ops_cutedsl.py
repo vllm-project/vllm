@@ -741,7 +741,7 @@ def run(attn_output, gate, gate_bias, num_heads, head_dim, output):
         Int64(gate_bias.data_ptr()),
         Int64(ptrs[2]),
         Int32(T_),
-        cuda.CUstream(current_stream().cuda_stream),
+        cuda.CUstream(current_stream().native_handle),
     )
     fn = _cache.get(key)
     if fn is None:

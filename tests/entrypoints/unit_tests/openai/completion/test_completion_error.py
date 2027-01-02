@@ -83,6 +83,7 @@ class MockModelConfig:
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
 
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}

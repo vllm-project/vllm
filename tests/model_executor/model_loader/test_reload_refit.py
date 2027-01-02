@@ -59,6 +59,7 @@ MAX_DEPTH = 8  # attribute hops from a registered module
 # compile state and paths, a memo filled by cold-start backend selection)
 NOT_COMPARED = (
     ".kv_cache",
+    "._kv_view_cache",
     ".expert_load_view",
     ".num_unpadded_tokens_tensors",
     "._ckpt_",
@@ -320,6 +321,8 @@ ENGINE_KWARGS = dict(
 @asynccontextmanager
 async def _engine(model: str, case: "RefitCase", mode: str, monkeypatch):
     monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    for name, value in case.env.items():
+        monkeypatch.setenv(name, value)
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             model=model,
@@ -385,6 +388,7 @@ class RefitCase:
     parallel: dict = field(default_factory=dict)
     model_b: str | None = None
     engine: dict = field(default_factory=dict)  # other engine arguments
+    env: dict = field(default_factory=dict)  # environment of both engines
     marks: tuple = ()
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
@@ -405,7 +409,13 @@ class RefitCase:
     @property
     def reference_key(self) -> tuple:
         """Cases that differ only in sleep share a fresh-B reference."""
-        return (self.model, self.model_b, repr(self.parallel), repr(self.engine))
+        return (
+            self.model,
+            self.model_b,
+            repr(self.parallel),
+            repr(self.engine),
+            repr(self.env),
+        )
 
     @property
     def id(self) -> str:
@@ -431,6 +441,15 @@ NIGHTLY = (pytest.mark.slow_test,)  # CI runs these in the nightly step only
 GPT_OSS = "openai/gpt-oss-20b"
 # pinned: the only TRT-LLM MXFP4 reload coverage, not left to the oracle
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
+GPT_OSS_MOE = dict(engine=TRTLLM_MOE)
+if current_platform.is_rocm():
+    # pinned too: the ROCm default (OAI Triton) MoE is not deterministic on B
+    GPT_OSS_MOE = dict(
+        engine=dict(
+            kernel_config={**KERNEL_CONFIG, "moe_backend": "aiter_triton_mxfp4_bf16"}
+        ),
+        env={"VLLM_ROCM_USE_AITER": "1"},
+    )
 
 REFIT_CASES = [
     # one GPU
@@ -441,11 +460,21 @@ REFIT_CASES = [
     ),
     RefitCase("deepseek-v3", "bf16", DEEPSEEK_V3, marks=NIGHTLY),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8),
-    RefitCase("deepseek-v3", "nvfp4a16", f"{DEEPSEEK_V3}-NVFP4A16", marks=NIGHTLY),
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE),  # padded MoE
+    RefitCase(
+        "deepseek-v3",
+        "nvfp4a16",
+        f"{DEEPSEEK_V3}-NVFP4A16",
+        marks=(
+            *NIGHTLY,
+            pytest.mark.skipif(
+                current_platform.is_rocm(), reason="no NVFP4 W4A16 kernel on ROCm"
+            ),
+        ),
+    ),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **GPT_OSS_MOE),  # padded MoE
     # level 2 must keep the state post-load processing reruns from (e.g. the
     # TRT-LLM MXFP4 permute indices)
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **GPT_OSS_MOE, sleep=True),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
     # two GPUs
     *(
@@ -489,7 +518,7 @@ def _gpu_marks(num_gpus: int) -> list:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="CUDA graphs and device tensors"
+    not current_platform.is_cuda_alike(), reason="CUDA graphs and device tensors"
 )
 @pytest.mark.parametrize(
     "case",

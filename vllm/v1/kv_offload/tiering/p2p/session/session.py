@@ -218,6 +218,11 @@ class P2PSession:
         )
 
     @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        """Snapshot of outbound server transfer IDs currently in flight."""
+        return self._server.inflight_transfer_ids
+
+    @property
     def death_reason(self) -> str:
         """Why the connection died, for the manager's peer-down log.
 

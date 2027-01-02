@@ -329,7 +329,10 @@ class EncoderCudaGraphManager:
         self._shared_input_keys.clear()
 
     def capture(self, graph_pool: Any):
-        """Capture CUDA graphs for every configured path and token budget."""
+        """Capture CUDA graphs for every configured path and token budget.
+
+        The caller must enter a non-default stream on the target device.
+        """
         if not self.config.modalities:
             logger.info("Encoder CUDA graph capture skipped: no supported modalities.")
             return

@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 
 _assigned_physical_gpu_ids: list[int] | None = None
 _assigned_visible_device_ids: list[int] | None = None
+_remapped_visible_to_physical_gpu_ids: dict[int, int] | None = None
 
 
 def set_assigned_physical_gpu_ids(
@@ -54,6 +55,7 @@ def set_assigned_physical_gpu_ids(
 
     This is expected to run during single-threaded worker initialization."""
     global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
     if _assigned_physical_gpu_ids is not None:
         if _assigned_physical_gpu_ids != ids:
             raise RuntimeError(
@@ -63,10 +65,21 @@ def set_assigned_physical_gpu_ids(
         return
     _assigned_physical_gpu_ids = ids
     _assigned_visible_device_ids = visible_ids
+    _remapped_visible_to_physical_gpu_ids = None
 
 
 def get_assigned_physical_gpu_ids() -> list[int] | None:
     return _assigned_physical_gpu_ids
+
+
+def remap_assigned_physical_gpu_ids(ids: list[int], visible_ids: list[int]) -> None:
+    """Replace the physical GPU IDs assigned to this process after a
+    checkpoint restore onto different GPUs."""
+    global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
+    _remapped_visible_to_physical_gpu_ids = dict(zip(visible_ids, ids, strict=True))
+    _assigned_physical_gpu_ids = list(ids)
+    _assigned_visible_device_ids = list(visible_ids)
 
 
 @functools.cache
@@ -206,6 +219,13 @@ class Platform:
     @classmethod
     def get_hisparse_backend_cls(cls) -> str | None:
         """Return the device implementation for the common HiSparse runtime."""
+        return None
+
+    @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        """Return the fully qualified `VmmDriver` class name for this platform,
+        or None if VMM is not supported. Platforms returning a driver class must
+        expose `set_per_process_memory_fraction` on their torch device module."""
         return None
 
     def is_rocm(self) -> bool:
@@ -386,7 +406,15 @@ class Platform:
         This is the inverse of the env-var translation performed by
         logical_device_id_to_visible_device_id() and is independent of any
         logical-to-physical mapping set via set_assigned_physical_gpu_ids().
+        When `remap_assigned_physical_gpu_ids` has remapped a visible ordinal
+        at runtime, the remapped physical ID takes precedence over the env var.
         """
+        if (
+            _assigned_physical_gpu_ids is not None
+            and _remapped_visible_to_physical_gpu_ids is not None
+            and device_id in _remapped_visible_to_physical_gpu_ids
+        ):
+            return _remapped_visible_to_physical_gpu_ids[device_id]
         device_control_env = os.environ.get(cls.device_control_env_var, "")
         if not device_control_env:
             return device_id
@@ -399,6 +427,16 @@ class Platform:
         return cls.device_control_id_to_physical_device_id(
             visible_device_ids[device_id]
         )
+
+    @classmethod
+    def remap_device(cls, device_control_id: int | str, visible_id: int = 0) -> None:
+        """Remap this process's assigned GPU after checkpoint restore."""
+        physical_id = (
+            device_control_id
+            if isinstance(device_control_id, int)
+            else cls.device_control_id_to_physical_device_id(device_control_id)
+        )
+        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
 
     @classmethod
     def import_kernels(cls) -> None:
@@ -1470,7 +1508,7 @@ class Platform:
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Set up per-stream library state before dual batch overlap runs its
