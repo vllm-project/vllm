@@ -395,3 +395,50 @@ def test_hadamard_size_composes_with_quantization_config(
     )
     assert resolved is not None
     assert resolved[3].hadamard_size == expected_hadamard
+
+
+def test_online_quantization_requires_quantization_config():
+    with pytest.raises(
+        ValueError, match=r"--quantization online requires --quantization-config"
+    ):
+        resolve_quantization_config("online", None)
+
+
+def test_engine_args_online_quantization_requires_quantization_config():
+    from vllm.engine.arg_utils import EngineArgs
+
+    with pytest.raises(
+        ValueError, match=r"--quantization online requires --quantization-config"
+    ):
+        EngineArgs(model="dummy-model", quantization="online")
+
+
+@pytest.mark.parametrize(
+    "hf_quant_config",
+    [None, {"quant_method": "fp8"}],
+)
+def test_get_quant_config_online_without_config_raises_value_error(
+    tmp_path, hf_quant_config
+):
+    from types import SimpleNamespace
+
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader import weight_utils
+
+    hf_config = (
+        SimpleNamespace()
+        if hf_quant_config is None
+        else SimpleNamespace(quantization_config=hf_quant_config)
+    )
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        quantization="online",
+        quantization_config=None,
+        hf_config=hf_config,
+        hf_overrides={},
+    )
+    with pytest.raises(
+        ValueError, match=r"--quantization online requires --quantization-config"
+    ):
+        weight_utils.get_quant_config(model_config, LoadConfig())

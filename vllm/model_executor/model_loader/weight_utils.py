@@ -127,6 +127,7 @@ def get_quant_config(
     quant_cls = get_quantization_config(model_config.quantization)
     from vllm.config.quantization import (
         _ONLINE_SHORTHANDS,
+        ONLINE_QUANTIZATION_CONFIG_REQUIRED,
         QuantizationConfigArgs,
         QuantSpec,
         merge_quantization_config,
@@ -142,6 +143,12 @@ def get_quant_config(
     # resolve_quantization_config does not resolve `quantization_config` from
     # ambiguous shorthands as `"mxfp4"`, `"mxfp8"`.
     online_args = model_config.quantization_config
+    if (
+        issubclass(quant_cls, OnlineQuantizationConfig)
+        and online_args is None
+        and model_config.quantization == "online"
+    ):
+        raise ValueError(ONLINE_QUANTIZATION_CONFIG_REQUIRED)
 
     def maybe_compose_online_quantization(
         checkpoint_config: QuantizationConfig,
