@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import replace
 from functools import reduce
@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -295,6 +296,328 @@ def unify_kv_cache_spec_page_size(
     return new_layer_configs
 
 
+def _is_windowed_draft_bucket(
+    layers: Sequence[str],
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> bool:
+    return all(layer_configs[n].is_draft for n in layers) and issubclass(
+        layer_configs[layers[0]].manager_cls, SlidingWindowManager
+    )
+
+
+def _group_uniform_page_size_layers(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> tuple[list[KVCacheGroup], list[tuple[int, int]]]:
+    # Group all layers that can share a block table.
+    # E.g., 2 full attention layers and 3 sliding window attention layers,
+    # -> (full.0, full.1), (sw.0, sw.1, sw.2).
+    layer_buckets = [list(bucket) for bucket in _bucket_layers(layer_configs)]
+
+    # Split each group into smaller groups, to make the number of layers in each
+    # group identical. Add padding to the last group of each type if necessary.
+    # E.g., (full.0, full.1), (sw.0, sw.1, sw.2)
+    # split to 3 groups with 2 layers each:
+    # (full.0, full.1), (sw.0, sw.2), (sw.1, padding).
+    # FIXME(Chen): At the moment of writing this code (2025-06-02), all
+    # open-source hybrid model follows a n:1 pattern between different attention
+    # types (e.g., Gemma3 5:1 between sw and full, LLaMA4 3:1 between local and
+    # full), so we can use the "1" in the n:1 pattern as the group size, which
+    # is the minimum number of layers among all attention types. Need a better
+    # strategy if we want to support more complex patterns (e.g., 20 full + 30
+    # sw, where the group size should be 10).
+    # Size groups without draft-only sliding-window buckets (e.g. a tail-only
+    # DFlash/DSpark drafter): a small one would shrink the group size and pad
+    # the target's full-attention layers, costing KV memory on every token,
+    # while padding it costs only its window. Other draft-only buckets (e.g.
+    # MQA drafters) are unbounded, so they still count.
+    sizing_buckets = [
+        layers
+        for layers in layer_buckets
+        if not _is_windowed_draft_bucket(layers, layer_configs)
+    ] or layer_buckets
+    min_num_layers = min(len(layers) for layers in sizing_buckets)
+    group_size = min_num_layers
+    max_num_layers = max(len(layers) for layers in sizing_buckets)
+    if max_num_layers < min_num_layers * 1.5:
+        # If the number of layers is not much larger than the minimum number of
+        # layers, use the maximum number of layers as the group size to avoid
+        # too many padding layers. A typical example is gpt-oss-20b + eagle,
+        # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
+        # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
+        # layers while accommodating speculative decoding drafters that add
+        # extra layers to one attention type.
+        group_size = max_num_layers
+    grouped_layers = []
+    padding_stats: list[tuple[int, int]] = []
+    for layers in layer_buckets:
+        num_padding_layers = group_size - len(layers) % group_size
+        if num_padding_layers != group_size:
+            padding_stats.append((num_padding_layers, len(layers)))
+        num_groups = cdiv(len(layers), group_size)
+        # In PP case, say if we have
+        # - stage 0: full.0, sw.0, sw.1
+        # - stage 1: full.1, sw.2, sw.3
+        # We should have 3 groups: (full.0, full.1), (sw.0, sw.2), (sw.1, sw.3)
+        # It can't be (full.0, full.1), (sw.0, sw.1), (sw.2, sw.3) because
+        # the 3 groups in stage 0 will be (full.0), (sw.0, sw.1), (empty group)
+        # and it will be padded to (full.0, padding), (sw.0, sw.1),
+        # (padding, padding) to ensure the number of layers in each group is
+        # the same and will cause memory waste.
+        # To avoid this, we assign layers[i::num_groups] to the i-th group
+        # instead of layers[i * group_size: (i + 1) * group_size]
+        for i in range(num_groups):
+            grouped_layers.append(layers[i::num_groups])
+    groups = [
+        KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
+        for names in grouped_layers
+    ]
+    return groups, padding_stats
+
+
+def _is_promotable_windowed_draft_bucket(
+    layers: Sequence[str],
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> bool:
+    """Whether a draft-only sliding-window bucket can be safely promoted to
+    `FullAttentionManager` without altering non-standard manager semantics
+    (e.g. DFlash tail-only KV writes/causality, bounded replay, or short-conv).
+    """
+    first = layer_configs[layers[0]]
+    return (
+        all(layer_configs[n].is_draft for n in layers)
+        and first.manager_cls is SlidingWindowManager
+        and isinstance(first.spec, AttentionSpec)
+        and _is_local_attention(first)
+        and SlidingWindowManager.prefix_cacheable(first.manager_config)
+    )
+
+
+def _steady_state_blocks_per_request(
+    group: KVCacheGroup,
+    seq_len: int,
+    dcp_world_size: int,
+    vllm_config: VllmConfig,
+    *,
+    local_straddle_block: int,
+) -> int:
+    effective_len = (
+        cdiv(seq_len, dcp_world_size)
+        if group.dcp_sharded and dcp_world_size > 1
+        else seq_len
+    )
+    full_blocks = cdiv(effective_len, group.block_size)
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        base = max(1, cdiv(group.sliding_window_reach, group.block_size))
+        return min(base + local_straddle_block, full_blocks)
+    if issubclass(group.manager_cls, ChunkedLocalAttentionManager):
+        params = group.manager_config.params
+        assert isinstance(params, ChunkedLocalAttentionManager.Params)
+        base = max(1, cdiv(params.attention_chunk_size, group.block_size))
+        return min(base + local_straddle_block, full_blocks)
+    if issubclass(
+        group.manager_cls, (MambaManager, CircularBufferManager, CrossAttentionManager)
+    ):
+        return group.max_allocated_blocks_per_request(vllm_config)
+    return full_blocks
+
+
+def _steady_state_breakpoints(
+    groups: Sequence[KVCacheGroup], max_model_len: int, dcp_world_size: int
+) -> list[int]:
+    points = {1, max_model_len}
+    for group in groups:
+        scale = dcp_world_size if group.dcp_sharded and dcp_world_size > 1 else 1
+        if issubclass(group.manager_cls, SlidingWindowManager):
+            reach = group.sliding_window_reach * scale
+            if 1 < reach < max_model_len:
+                points.add(reach)
+        elif issubclass(group.manager_cls, ChunkedLocalAttentionManager):
+            params = group.manager_config.params
+            assert isinstance(params, ChunkedLocalAttentionManager.Params)
+            chunk = params.attention_chunk_size * scale
+            if 1 < chunk < max_model_len:
+                points.add(chunk)
+    return sorted(points)
+
+
+def _bottleneck_stage_bytes_per_block(
+    groups: list[KVCacheGroup],
+    layout: KVCacheLayout,
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+    pp_size: int,
+) -> int:
+    if pp_size <= 1:
+        return _get_kv_cache_bytes_per_block(groups, layout)
+    # Draft layers live on the last pipeline stage while target layers split
+    # across all stages; evaluate block size on that bottleneck stage.
+    stage_groups = []
+    for group in groups:
+        target_names = [n for n in group.layer_names if not layer_configs[n].is_draft]
+        draft_names = [n for n in group.layer_names if layer_configs[n].is_draft]
+        kept = target_names[: cdiv(len(target_names), pp_size)] + draft_names
+        stage_groups.append(group.for_layers(set(kept)))
+    return _get_kv_cache_bytes_per_block(stage_groups, layout)
+
+
+def _can_merge_into_same_spec_full_bucket(
+    draft_bucket: Sequence[str],
+    buckets: Sequence[Sequence[str]],
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> bool:
+    """Whether promoting `draft_bucket` merges it into an existing
+    `FullAttentionManager` bucket with the same spec class (never mixing
+    `MLAAttentionSpec` and GQA `AttentionSpec` in one group)."""
+    draft_spec_cls = type(layer_configs[draft_bucket[0]].spec)
+    promoted_draft = {
+        name: replace(layer_configs[name], manager_config=FullAttentionManager.config())
+        for name in draft_bucket
+    }
+    for bucket in buckets:
+        first = layer_configs[bucket[0]]
+        if first.manager_cls is not FullAttentionManager:
+            continue
+        if not all(type(layer_configs[n].spec) is draft_spec_cls for n in bucket):
+            continue
+        merged = {**{n: layer_configs[n] for n in bucket}, **promoted_draft}
+        if can_share_block_table(merged):
+            return True
+    return False
+
+
+def _maybe_promote_windowed_draft_buckets(
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> dict[str, KVCacheLayerConfig]:
+    """Promote draft-only `SlidingWindowManager` buckets to full-attention
+    allocation when merging them into a compatible full-attention bucket uses
+    no more KV memory at any sequence length up to `max_model_len` (and no more
+    startup admission memory).
+
+    Attention modules keep their original sliding-window compute behavior.
+    """
+    # P/D disaggregation peers can differ in PP size or max_model_len and
+    # require matching KV cache groups across peers.
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        return layer_configs
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    max_model_len = getattr(model_config, "max_model_len", None)
+    if (
+        parallel_config is None
+        or not isinstance(max_model_len, int)
+        or max_model_len <= 0
+        or not hasattr(vllm_config, "max_in_flight_tokens")
+    ):
+        return layer_configs
+
+    current_configs = layer_configs
+    buckets = [list(b) for b in _bucket_layers(current_configs)]
+    draft_buckets = [
+        b for b in buckets if _is_promotable_windowed_draft_bucket(b, current_configs)
+    ]
+    if not draft_buckets:
+        return layer_configs
+
+    current_groups, _ = _group_uniform_page_size_layers(current_configs)
+    # Uniform block_size makes per-request block counts piecewise-linear in
+    # cdiv(seq_len, block_size) with knots only at the window reaches.
+    if len({g.block_size for g in current_groups}) != 1:
+        return layer_configs
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    pp_size = parallel_config.pipeline_parallel_size
+    dcp_size = parallel_config.max_dcp_size
+    promoted_layers: list[str] = []
+
+    for draft_bucket in draft_buckets:
+        current_buckets = [list(b) for b in _bucket_layers(current_configs)]
+        if not _can_merge_into_same_spec_full_bucket(
+            draft_bucket, current_buckets, current_configs
+        ):
+            continue
+
+        candidate_configs = current_configs.copy()
+        for name in draft_bucket:
+            candidate_configs[name] = replace(
+                current_configs[name],
+                manager_config=FullAttentionManager.config(),
+            )
+        candidate_groups, _ = _group_uniform_page_size_layers(candidate_configs)
+        current_bpb = _bottleneck_stage_bytes_per_block(
+            current_groups, layout, current_configs, pp_size
+        )
+        candidate_bpb = _bottleneck_stage_bytes_per_block(
+            candidate_groups, layout, candidate_configs, pp_size
+        )
+
+        # Startup admission memory (which includes max_in_flight_tokens) must
+        # never regress.
+        curr_adm = current_bpb * sum(
+            g.max_allocated_blocks_per_request(vllm_config) for g in current_groups
+        )
+        cand_adm = candidate_bpb * sum(
+            g.max_allocated_blocks_per_request(vllm_config) for g in candidate_groups
+        )
+        if cand_adm > curr_adm:
+            continue
+
+        # Check steady-state memory across all breakpoints. Bound the removed
+        # draft bucket from below (no straddle block) and test surviving local
+        # buckets with both 0 and +1 straddle blocks so dominance holds at
+        # every decode position regardless of block alignment.
+        draft_names = set(draft_bucket)
+        breakpoints = _steady_state_breakpoints(current_groups, max_model_len, dcp_size)
+        curr_costs = []
+        cand_costs = []
+        for slack in (0, 1):
+            for s in breakpoints:
+                curr_costs.append(
+                    current_bpb
+                    * sum(
+                        _steady_state_blocks_per_request(
+                            g,
+                            s,
+                            dcp_size,
+                            vllm_config,
+                            local_straddle_block=(
+                                0 if draft_names.issuperset(g.layer_names) else slack
+                            ),
+                        )
+                        for g in current_groups
+                    )
+                )
+                cand_costs.append(
+                    candidate_bpb
+                    * sum(
+                        _steady_state_blocks_per_request(
+                            g,
+                            s,
+                            dcp_size,
+                            vllm_config,
+                            local_straddle_block=slack,
+                        )
+                        for g in candidate_groups
+                    )
+                )
+        if all(c <= o for c, o in zip(cand_costs, curr_costs)) and (
+            any(c < o for c, o in zip(cand_costs, curr_costs))
+            or len(candidate_groups) < len(current_groups)
+        ):
+            current_configs = candidate_configs
+            current_groups = candidate_groups
+            promoted_layers.extend(draft_bucket)
+
+    if promoted_layers:
+        logger.info(
+            "Promoting %d draft sliding-window layer(s) to full-attention "
+            "cache allocation to avoid KV cache padding waste at "
+            "max_model_len=%d; sliding-window attention compute is unchanged.",
+            len(promoted_layers),
+            max_model_len,
+        )
+    return current_configs
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -359,75 +682,14 @@ def _get_kv_cache_groups_uniform_page_size(
         The generated KVCacheGroups
 
     """
-    # Group all layers that can share a block table.
-    # E.g., 2 full attention layers and 3 sliding window attention layers,
-    # -> (full.0, full.1), (sw.0, sw.1, sw.2).
-    layer_buckets = [list(bucket) for bucket in _bucket_layers(layer_configs)]
-
-    # Split each group into smaller groups, to make the number of layers in each
-    # group identical. Add padding to the last group of each type if necessary.
-    # E.g., (full.0, full.1), (sw.0, sw.1, sw.2)
-    # split to 3 groups with 2 layers each:
-    # (full.0, full.1), (sw.0, sw.2), (sw.1, padding).
-    # FIXME(Chen): At the moment of writing this code (2025-06-02), all
-    # open-source hybrid model follows a n:1 pattern between different attention
-    # types (e.g., Gemma3 5:1 between sw and full, LLaMA4 3:1 between local and
-    # full), so we can use the "1" in the n:1 pattern as the group size, which
-    # is the minimum number of layers among all attention types. Need a better
-    # strategy if we want to support more complex patterns (e.g., 20 full + 30
-    # sw, where the group size should be 10).
-    # Size groups without draft-only sliding-window buckets (e.g. a tail-only
-    # DFlash/DSpark drafter): a small one would shrink the group size and pad
-    # the target's full-attention layers, costing KV memory on every token,
-    # while padding it costs only its window. Other draft-only buckets (e.g.
-    # MQA drafters) are unbounded, so they still count.
-    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
-        return all(layer_configs[n].is_draft for n in layers) and issubclass(
-            layer_configs[layers[0]].manager_cls, SlidingWindowManager
+    groups, padding_stats = _group_uniform_page_size_layers(layer_configs)
+    for num_padding_layers, num_layers in padding_stats:
+        logger.warning(
+            "Add %d padding layers, may waste at most %.2f%% KV cache memory",  # noqa
+            num_padding_layers,
+            num_padding_layers / num_layers * 100,
         )
-
-    sizing_buckets = [
-        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
-    ] or layer_buckets
-    min_num_layers = min(len(layers) for layers in sizing_buckets)
-    group_size = min_num_layers
-    max_num_layers = max(len(layers) for layers in sizing_buckets)
-    if max_num_layers < min_num_layers * 1.5:
-        # If the number of layers is not much larger than the minimum number of
-        # layers, use the maximum number of layers as the group size to avoid
-        # too many padding layers. A typical example is gpt-oss-20b + eagle,
-        # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
-        # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
-        # layers while accommodating speculative decoding drafters that add
-        # extra layers to one attention type.
-        group_size = max_num_layers
-    grouped_layers = []
-    for layers in layer_buckets:
-        num_padding_layers = group_size - len(layers) % group_size
-        if num_padding_layers != group_size:
-            logger.warning(
-                "Add %d padding layers, may waste at most %.2f%% KV cache memory",  # noqa
-                num_padding_layers,
-                num_padding_layers / len(layers) * 100,
-            )
-        num_groups = cdiv(len(layers), group_size)
-        # In PP case, say if we have
-        # - stage 0: full.0, sw.0, sw.1
-        # - stage 1: full.1, sw.2, sw.3
-        # We should have 3 groups: (full.0, full.1), (sw.0, sw.2), (sw.1, sw.3)
-        # It can't be (full.0, full.1), (sw.0, sw.1), (sw.2, sw.3) because
-        # the 3 groups in stage 0 will be (full.0), (sw.0, sw.1), (empty group)
-        # and it will be padded to (full.0, padding), (sw.0, sw.1),
-        # (padding, padding) to ensure the number of layers in each group is
-        # the same and will cause memory waste.
-        # To avoid this, we assign layers[i::num_groups] to the i-th group
-        # instead of layers[i * group_size: (i + 1) * group_size]
-        for i in range(num_groups):
-            grouped_layers.append(layers[i::num_groups])
-    return [
-        KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
-        for names in grouped_layers
-    ]
+    return groups
 
 
 def _get_layer_block_stride(spec: KVCacheSpec) -> int:
@@ -981,6 +1243,7 @@ def get_kv_cache_groups(
         if fallback_groups is None:
             raise
         return fallback_groups
+    filtered_spec = _maybe_promote_windowed_draft_buckets(vllm_config, filtered_spec)
     groups = _get_kv_cache_groups_uniform_page_size(filtered_spec)
 
     # Add hidden-state layers back with page aligned to the common page.

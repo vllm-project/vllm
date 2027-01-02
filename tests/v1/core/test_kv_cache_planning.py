@@ -1726,6 +1726,214 @@ def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     assert len(groups) == 63
 
 
+@pytest.mark.parametrize(
+    ("max_model_len", "pp_size", "expect_promoted"),
+    [
+        pytest.param(8192, 1, True, id="8k-promotes"),
+        pytest.param(40960, 1, True, id="40k-promotes"),
+        pytest.param(73728, 1, True, id="crossover-boundary-promotes"),
+        pytest.param(73744, 1, False, id="past-crossover-keeps-swa"),
+        pytest.param(131072, 1, False, id="128k-keeps-swa"),
+        pytest.param(8192, 4, True, id="pp4-8k-promotes"),
+        pytest.param(40960, 4, False, id="pp4-40k-keeps-swa"),
+    ],
+)
+def test_padded_windowed_draft_promoted_when_full_allocation_dominates(
+    caplog_vllm, max_model_len, pp_size, expect_promoted
+):
+    """A 1-layer sliding-window EAGLE-3 drafter next to a 36-layer full-attention
+    target (Qwen3-8B shape) gets padded with 35 dummy layers if kept in its own
+    group. Promote it to full-attention allocation whenever full allocation uses
+    no more memory at any sequence length up to max_model_len (accounting for
+    the bottleneck last PP stage), while keeping sliding-window eviction past
+    the crossover."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import ParallelConfig
+
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    specs = {f"target.{i}.attn": full_layer(spec) for i in range(36)}
+    draft = replace(sliding_window_layer(spec, sliding_window=2048), is_draft=True)
+    specs["draft.0.attn"] = draft
+
+    config = create_test_vllm_config(
+        model_config_kwargs={
+            "max_model_len": max_model_len,
+            "hf_overrides": {"max_position_embeddings": max_model_len},
+        },
+        parallel_config=ParallelConfig(pipeline_parallel_size=pp_size),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+
+    groups = get_kv_cache_groups(config, specs)
+
+    # Caller's layer configs must not be mutated.
+    assert specs["draft.0.attn"] is draft
+    if expect_promoted:
+        assert len(groups) == 1
+        assert groups[0].manager_cls is FullAttentionManager
+        assert len(groups[0].layer_names) == 37
+        assert "draft.0.attn" in groups[0].layer_names
+        assert "padding layers" not in caplog_vllm.text
+    else:
+        assert len(groups) == 2
+        assert [g.manager_cls for g in groups] == [
+            FullAttentionManager,
+            SlidingWindowManager,
+        ]
+        assert [len(g.layer_names) for g in groups] == [36, 1]
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "expect_draft_promoted"),
+    [
+        pytest.param(8192, False, id="8k-keeps-draft-swa"),
+        pytest.param(4096, True, id="4k-promotes-draft-only"),
+    ],
+)
+def test_windowed_draft_promotion_preserves_hybrid_target_sliding_window(
+    max_model_len, expect_draft_promoted
+):
+    """On a hybrid target (30 SWA + 6 full + 1 windowed draft), target SWA
+    layers are never promoted, and the draft is promoted only when doing so
+    dominates across [1, max_model_len]."""
+    from tests.config_utils import create_test_vllm_config
+
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    specs: dict[str, KVCacheLayerConfig] = {}
+    for i in range(36):
+        specs[f"target.{i}.attn"] = (
+            full_layer(spec) if i % 6 == 0 else sliding_window_layer(spec, 1024)
+        )
+    specs["draft.0.attn"] = replace(
+        sliding_window_layer(spec, sliding_window=2048), is_draft=True
+    )
+
+    config = create_test_vllm_config(
+        model_config_kwargs={
+            "max_model_len": max_model_len,
+            "hf_overrides": {"max_position_embeddings": max_model_len},
+        },
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+
+    groups = get_kv_cache_groups(config, specs)
+
+    target_sw_layers = {
+        name
+        for g in groups
+        if g.manager_cls is SlidingWindowManager
+        for name in g.layer_names
+        if name.startswith("target.")
+    }
+    assert len(target_sw_layers) == 30
+
+    draft_group = next(g for g in groups if "draft.0.attn" in g.layer_names)
+    if expect_draft_promoted:
+        assert draft_group.manager_cls is FullAttentionManager
+        assert len(draft_group.layer_names) == 7
+        assert len(groups) == 6
+    else:
+        assert draft_group.manager_cls is SlidingWindowManager
+        assert draft_group.layer_names == ["draft.0.attn"]
+        assert len(groups) == 7
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dcp-mismatch",
+        "dflash-manager",
+        "bounded-replay",
+        "kv-transfer",
+        "mla-target-gqa-draft",
+        "swa-straddle-boundary",
+    ],
+)
+def test_windowed_draft_not_promoted_when_unsafe_or_non_dominant(case):
+    """Windowed draft promotion must stay off when the draft cannot safely merge
+    into a same-spec full-attention bucket, when P/D transfer is active, or when
+    the +1 block-straddle cost breaks dominance."""
+    from tests.config_utils import create_test_vllm_config
+
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    max_model_len = 8192
+    kv_transfer_config = None
+    expected_draft_cls: type = SlidingWindowManager
+
+    if case == "dcp-mismatch":
+        specs = {f"target.{i}.attn": full_layer(spec) for i in range(36)}
+        specs["draft.0.attn"] = replace(
+            sliding_window_layer(replace(spec, dcp_sharded=False), sliding_window=2048),
+            is_draft=True,
+        )
+    elif case == "dflash-manager":
+        specs = {f"target.{i}.attn": full_layer(spec) for i in range(36)}
+        specs["draft.0.attn"] = replace(
+            DFlashSlidingWindowManager.layer_config(
+                spec,
+                sliding_window=2048,
+                num_speculative_tokens=3,
+                num_lookahead_tokens=3,
+            ),
+            is_draft=True,
+        )
+        expected_draft_cls = DFlashSlidingWindowManager
+    elif case == "bounded-replay":
+        specs = {f"target.{i}.attn": full_layer(spec) for i in range(36)}
+        specs["draft.0.attn"] = replace(
+            sliding_window_layer(spec, sliding_window=2048, bounded_replay=True),
+            is_draft=True,
+        )
+    elif case == "kv-transfer":
+        specs = {f"target.{i}.attn": full_layer(spec) for i in range(36)}
+        specs["draft.0.attn"] = replace(
+            sliding_window_layer(spec, sliding_window=2048), is_draft=True
+        )
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_both"
+        )
+    elif case == "mla-target-gqa-draft":
+        mla_spec = MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+        )
+        gqa_spec = new_kv_cache_spec(
+            block_size=64, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        )
+        specs = {f"target.{i}.attn": full_layer(mla_spec) for i in range(36)}
+        specs["draft.0.attn"] = replace(
+            sliding_window_layer(gqa_spec, sliding_window=2048), is_draft=True
+        )
+    elif case == "swa-straddle-boundary":
+        max_model_len = 9728
+        specs = {f"target.full.{i}": full_layer(spec) for i in range(6)}
+        for i in range(30):
+            specs[f"target.swa.{i}"] = sliding_window_layer(spec, sliding_window=512)
+        specs["draft.0.attn"] = replace(
+            sliding_window_layer(spec, sliding_window=2048), is_draft=True
+        )
+
+    config = create_test_vllm_config(
+        model_config_kwargs={
+            "max_model_len": max_model_len,
+            "hf_overrides": {"max_position_embeddings": max_model_len},
+        },
+        kv_transfer_config=kv_transfer_config,
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+
+    groups = get_kv_cache_groups(config, specs)
+
+    draft_group = next(g for g in groups if "draft.0.attn" in g.layer_names)
+    assert draft_group.manager_cls is expected_draft_cls
+    assert draft_group.layer_names == ["draft.0.attn"]
+
+
 @pytest.mark.parametrize("draft_dcp_sharded", [True, False])
 def test_windowed_dspark_draft_keeps_its_dcp_layout(draft_dcp_sharded):
     """A windowed DSpark draft next to a sparse MLA target gets its own group,
