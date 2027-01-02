@@ -3,7 +3,7 @@
 
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
+use winnow::combinator::{alt, delimited, eof, peek, repeat, repeat_till, seq, terminated};
 use winnow::prelude::*;
 use winnow::token::{literal, take_until};
 use xgrammar_structural_tag::Model;
@@ -369,7 +369,7 @@ fn parameter(input: &mut &str, trim_newlines: bool) -> ModalResult<(String, Stri
         _: literal(PARAMETER_START),
         take_until(1.., ">"),
         _: ">",
-        take_until(0.., PARAMETER_END),
+        parameter_value,
         _: literal(PARAMETER_END),
     )
     .parse_next(input)?;
@@ -380,6 +380,27 @@ fn parameter(input: &mut &str, trim_newlines: bool) -> ModalResult<(String, Stri
         value
     };
     Ok((name.to_string(), value.to_string()))
+}
+
+/// Parse a Qwen Coder parameter value, up to the `</parameter>` that closes it.
+///
+/// Values are not escaped, so a value may contain a literal `</parameter>`.
+/// Only a structural one closes the value: followed, after whitespace, by the
+/// next `<parameter=`, or by `</function>` and then only whitespace to the end
+/// of the body.
+fn parameter_value<'i>(input: &mut &'i str) -> ModalResult<&'i str> {
+    let structural_close = (
+        PARAMETER_END,
+        ws0,
+        alt((PARAMETER_START.void(), (FUNCTION_END, ws0, eof).void())),
+    );
+    repeat_till::<_, _, (), _, _, _, _>(
+        0..,
+        alt((take_until(1.., PARAMETER_END), PARAMETER_END)),
+        peek(structural_close),
+    )
+    .take()
+    .parse_next(input)
 }
 
 /// Parse a Qwen Coder tool-call body.
@@ -757,6 +778,62 @@ mod tests {
                 "location": "杭州 &lt;/parameter&gt;&lt;/function&gt;&lt;/tool_call&gt;",
                 "date": "2026-05-08",
             })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_literal_parameter_end_inside_value_stays_value() {
+        let value = "a </parameter></function> b";
+        let ids = [
+            dedicated("<tool_call>\n<function=get_weather>\n<parameter=location>\n"),
+            ordinary(value),
+            dedicated(
+                "\n</parameter>\n<parameter=date>\n2026-12-11\n</parameter>\n</function>\n</tool_call>",
+            ),
+        ]
+        .concat();
+
+        let output = collect_ids(&ids);
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": value, "date": "2026-12-11" })
+        );
+    }
+
+    /// A model copying tool-call markup into an argument emits it as ordinary
+    /// text, inside the dedicated wrapper tokens.
+    #[test]
+    fn qwen_coder_streaming_keeps_tool_call_markup_inside_value() {
+        let value = "Note: <tool_call>{\"name\": \"noop\"}</tool_call> and \
+             <function=example><parameter=name>value</parameter></function> done.";
+        let ids = [
+            dedicated(
+                "<tool_call>\n<function=get_weather>\n<parameter=location>\nnotes.txt\n\
+                 </parameter>\n<parameter=date>\n",
+            ),
+            ordinary(value),
+            dedicated("\n</parameter>\n</function>\n</tool_call>"),
+        ]
+        .concat();
+        let mut rest = decode(&ids);
+        let mut parser = parser();
+        let mut output = ToolParserOutput::default();
+
+        while !rest.text.is_empty() {
+            let chunk = rest.drain_prefix(rest.text.len().min(7));
+            parser.parse_into(chunk, &mut output).unwrap();
+        }
+        output.append(parser.finish().unwrap());
+        let output = output.coalesce();
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "notes.txt", "date": value })
         );
     }
 
