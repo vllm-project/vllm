@@ -71,6 +71,285 @@ def _partial_tag_overlap(text: str, tag: str) -> int:
     return 0
 
 
+# Streams a typed (non-string) argument value as it arrives.
+class _JSONStreamNormalizer:
+    """Incremental `json.dumps(json.loads(text), ensure_ascii=False)`.
+
+    `feed(text)` returns the normalized text of every complete token in
+    `text`. String contents are returned as they arrive, so no piece is
+    longer than the text that produced it. A number at the end of the input
+    is held back until more text arrives or `close()` says the value is
+    complete, because it may still grow (`12` may become `12.5`).
+
+    `close()` finishes a value that was cut short by closing its open arrays
+    and objects, which keeps what was streamed valid JSON. When the text is
+    not JSON, `error` is set and nothing more is returned. If nothing was
+    returned at all, the caller can fall back to decoding the whole value.
+    """
+
+    _WS = " \t\n\r"
+    _NUM_CHARS = "0123456789-.eE+"
+    # json.loads also accepts the last three; json.dumps writes them back the same way.
+    _LITERALS = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
+    _ESCAPES = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    _HEX = "0123456789abcdefABCDEF"
+    _CLOSERS = {"object": "}", "array": "]"}
+
+    def __init__(self) -> None:
+        self.error = False
+        self.emitted = False
+        # One [kind, state] entry per open container, innermost last. Kind is
+        # "object", "array" or "top". State is what may come next inside it:
+        # "first" (the start of a container: a key, a value or the closer),
+        # "key" (a key, after a comma), "colon", "value" (exactly that),
+        # "sep" (a comma or the closer) and "done" (top level only: complete).
+        self._stack: list[list[str]] = [["top", "value"]]
+        self._mode: str | None = None  # None, "string", "number" or "literal"
+        self._is_key = False
+        self._frag: list[str] = []  # decoded string text not returned yet
+        self._esc: str | None = None  # None, "\\" or "u"
+        self._hex = ""  # digits read so far of a \u escape
+        self._high: int | None = None  # high surrogate waiting for a low one
+        self._token = ""  # number or literal being collected
+
+    def feed(self, text: str) -> list[str]:
+        pieces: list[str] = []
+        if self.error:
+            return pieces
+        for ch in text:
+            if self._mode == "string":
+                self._string_char(ch, pieces)
+            elif self._mode == "number" and ch in self._NUM_CHARS:
+                self._token += ch
+            elif self._mode == "literal" and ch.isalnum():
+                self._token += ch
+                if self._token in self._LITERALS:
+                    self._end_scalar(pieces, self._token)
+                elif not any(lit.startswith(self._token) for lit in self._LITERALS):
+                    self._fail()
+            elif self._mode == "number" and self._token == "-" and ch == "I":
+                self._mode = "literal"  # -Infinity
+                self._token = "-I"
+            else:
+                if self._mode == "number":
+                    self._end_number(pieces)
+                elif self._mode == "literal":
+                    self._end_literal(pieces)
+                if not self.error:
+                    self._structural_char(ch, pieces)
+            if self.error:
+                break
+        if self._mode == "string":
+            # The text read so far cannot change any more. A pending high
+            # surrogate waits for a possible low surrogate.
+            # possible low surrogate.
+            self._flush_frag(pieces, keep_high=True)
+        return pieces
+
+    def close(self) -> list[str]:
+        """Finish the value: return the pending token and close what is still open."""
+        pieces: list[str] = []
+        if self._mode == "number":
+            self._end_number(pieces)
+        elif self._mode == "literal":
+            self._end_literal(pieces)
+        elif self._mode == "string":
+            # Cut short inside a string: drop a dangling escape, keep the text.
+            self._esc = None
+            self._hex = ""
+            self._flush_frag(pieces)
+            self._emit(pieces, '"')
+            self._string_end()
+            self._mode = None
+        if not pieces and not self.emitted:
+            return pieces
+        state = self._stack[-1][1]
+        if state == "value":
+            self._emit(pieces, "null")
+            self._value_done()
+        elif state == "colon":
+            self._emit(pieces, ": null")
+            self._value_done()
+        elif state == "key":
+            # After a comma in an object a key is required; an empty one keeps
+            # the JSON valid.
+            self._emit(pieces, '"": null')
+            self._value_done()
+        while len(self._stack) > 1:
+            self._emit(pieces, self._CLOSERS[self._stack.pop()[0]])
+            self._value_done()
+        return pieces
+
+    # -- internals ----------------------------------------------------------
+    def _emit(self, pieces: list[str], text: str) -> None:
+        pieces.append(text)
+        self.emitted = True
+
+    def _fail(self) -> None:
+        self.error = True
+
+    def _flush_frag(self, pieces: list[str], keep_high: bool = False) -> None:
+        if self._high is not None and not keep_high:
+            # Nothing can pair with it any more; json.dumps writes it as an escape.
+            self._frag.append(chr(self._high))
+            self._high = None
+        text = "".join(self._frag)
+        self._frag.clear()
+        if text:
+            self._emit(pieces, json.dumps(text, ensure_ascii=False)[1:-1])
+
+    def _value_done(self) -> None:
+        frame = self._stack[-1]
+        frame[1] = "done" if frame[0] == "top" else "sep"
+
+    def _string_end(self) -> None:
+        self._mode = None
+        if self._is_key:
+            self._stack[-1][1] = "colon"
+        else:
+            self._value_done()
+
+    def _code_unit(self, unit: int) -> None:
+        if self._high is not None:
+            if 0xDC00 <= unit <= 0xDFFF:
+                combined = 0x10000 + ((self._high - 0xD800) << 10) + (unit - 0xDC00)
+                self._high = None
+                self._frag.append(chr(combined))
+                return
+            # A lone high surrogate; json.dumps writes it back as an escape.
+            self._frag.append(chr(self._high))
+            self._high = None
+        if 0xD800 <= unit <= 0xDBFF:
+            self._high = unit
+        else:
+            self._frag.append(chr(unit))
+
+    def _string_char(self, ch: str, pieces: list[str]) -> None:
+        if self._esc == "u":
+            if ch not in self._HEX:
+                self._fail()
+                return
+            self._hex += ch
+            if len(self._hex) == 4:
+                unit = int(self._hex, 16)
+                self._hex = ""
+                self._esc = None
+                self._code_unit(unit)
+        elif self._esc == "\\":
+            if ch in self._ESCAPES:
+                if self._high is not None:
+                    self._flush_frag(pieces)
+                self._frag.append(self._ESCAPES[ch])
+                self._esc = None
+            elif ch == "u":
+                self._esc = "u"
+            else:
+                self._fail()
+        elif ch == '"':
+            self._flush_frag(pieces)
+            self._emit(pieces, '"')
+            self._string_end()
+        elif ch == "\\":
+            self._esc = "\\"
+        elif ch < " ":
+            self._fail()
+        else:
+            if self._high is not None:
+                self._flush_frag(pieces)
+            self._frag.append(ch)
+
+    def _end_scalar(self, pieces: list[str], text: str) -> None:
+        self._mode = None
+        self._emit(pieces, text)
+        self._value_done()
+
+    def _end_number(self, pieces: list[str]) -> None:
+        try:
+            value = json.loads(self._token)
+        except ValueError:
+            self._fail()
+            return
+        self._end_scalar(pieces, json.dumps(value))
+
+    def _end_literal(self, pieces: list[str]) -> None:
+        if self._token in self._LITERALS:
+            self._end_scalar(pieces, self._token)
+        else:
+            self._fail()
+
+    def _start_string(self, is_key: bool) -> None:
+        self._mode = "string"
+        self._is_key = is_key
+        self._frag.clear()
+        self._esc = None
+        self._hex = ""
+
+    def _structural_char(self, ch: str, pieces: list[str]) -> None:
+        if ch in self._WS:
+            return
+        kind, state = self._stack[-1]
+        if state == "sep":
+            if ch == ",":
+                self._emit(pieces, ", ")
+                self._stack[-1][1] = "key" if kind == "object" else "value"
+            elif ch == self._CLOSERS.get(kind):
+                self._close_container(ch, pieces)
+            else:
+                self._fail()
+            return
+        if state == "colon":
+            if ch != ":":
+                self._fail()
+                return
+            self._emit(pieces, ": ")
+            self._stack[-1][1] = "value"
+            return
+        if state == "first" and ch == self._CLOSERS.get(kind):
+            self._close_container(ch, pieces)
+            return
+        if state in ("first", "key") and kind == "object":
+            # Only a key may open an object entry.
+            if ch != '"':
+                self._fail()
+                return
+            self._emit(pieces, '"')
+            self._start_string(is_key=True)
+            return
+        # State "value", or "first" of an array or the top level: any value
+        # may start here.
+        if ch == "{":
+            self._emit(pieces, "{")
+            self._stack.append(["object", "first"])
+        elif ch == "[":
+            self._emit(pieces, "[")
+            self._stack.append(["array", "first"])
+        elif ch == '"':
+            self._emit(pieces, '"')
+            self._start_string(is_key=False)
+        elif ch.isdigit() or ch == "-":
+            self._mode = "number"
+            self._token = ch
+        elif ch in "tfnNI":
+            self._mode = "literal"
+            self._token = ch
+        else:
+            self._fail()
+
+    def _close_container(self, ch: str, pieces: list[str]) -> None:
+        self._emit(pieces, ch)
+        self._stack.pop()
+        self._value_done()
+
+
 @dataclass
 class _StreamingCall:
     index: int | None
@@ -79,6 +358,8 @@ class _StreamingCall:
     arg_prefix: str = ""
     value_start: int = 0
     value_sent: int = 0
+    # Normalizer of the typed value being streamed
+    arg_stream: "_JSONStreamNormalizer | None" = None
     seen_keys: set[str] = field(default_factory=set)
     skip_arg: bool = False
 
@@ -359,12 +640,37 @@ class KimiK3ToolParser(ToolParser):
             )
         )
 
+    def _stream_typed_value(
+        self,
+        deltas: list[DeltaToolCall],
+        call: _StreamingCall,
+        chunk: str,
+        *,
+        final: bool = False,
+    ) -> bool:
+        """Stream `chunk` of a typed (non-string) argument value.
+
+        Returns whether any part of the value has been sent, key included.
+        With `final`, the value is complete or cut short: what is still open
+        gets closed.
+        """
+        if call.arg_stream is None:
+            return False
+        pieces = call.arg_stream.close() if final else call.arg_stream.feed(chunk)
+        if pieces and call.arg_prefix:
+            pieces[0] = call.arg_prefix + pieces[0]
+            call.arg_prefix = ""
+        for piece in pieces:
+            self._append_arguments(deltas, call.index, piece)
+        return not call.arg_prefix
+
     def _stream_tool_calls(self, text: str) -> list[DeltaToolCall]:
         """Stream calls from the tools channel without waiting for call close.
 
         String values are raw XTML text, so they can be JSON-escaped and sent
-        as they arrive. Other values are JSON-decoded and normalized like the
-        non-streaming path, so they are sent once their argument closes.
+        as they arrive. Other values are normalized like the non-streaming
+        path, but piece by piece as they arrive (`_JSONStreamNormalizer`).
+        A value that is not JSON is sent as a string once its argument closes.
         """
         deltas: list[DeltaToolCall] = []
         pos = self._stream_tool_idx
@@ -437,6 +743,7 @@ class KimiK3ToolParser(ToolParser):
                     call.arg_count += 1
                 else:
                     call.arg_prefix = prefix
+                    call.arg_stream = _JSONStreamNormalizer()
                 continue
 
             m_value_close = self._arg_close_re.search(text, pos, partial=True)
@@ -456,6 +763,12 @@ class KimiK3ToolParser(ToolParser):
                     deltas, call.index, json.dumps(value, ensure_ascii=False)[1:-1]
                 )
                 call.value_sent = value_end
+            elif call.arg_stream is not None and value_end > call.value_sent:
+                # Typed values stream as they arrive
+                self._stream_typed_value(
+                    deltas, call, text[call.value_sent : value_end]
+                )
+                call.value_sent = value_end
             if (
                 m_call_close is not None
                 and not m_call_close.partial
@@ -469,6 +782,9 @@ class KimiK3ToolParser(ToolParser):
                 # The call closed before this argument closed. Typed values have
                 # not been emitted yet, so drop them like the non-streaming path.
                 # String text was already streamed, so close it as valid JSON.
+                if call.arg_stream is not None:
+                    # Close what was streamed so it stays valid JSON.
+                    self._stream_typed_value(deltas, call, "", final=True)
                 suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
                 self._stream_call = None
@@ -480,18 +796,24 @@ class KimiK3ToolParser(ToolParser):
             if string_open:
                 self._append_arguments(deltas, call.index, '"')
             elif not call.skip_arg:
-                raw_value = text[call.value_start : value_end]
-                try:
-                    value = json.loads(raw_value)
-                except json.JSONDecodeError:
-                    value = raw_value
-                self._append_arguments(
-                    deltas,
-                    call.index,
-                    call.arg_prefix + json.dumps(value, ensure_ascii=False),
+                streamed = call.arg_stream is not None and self._stream_typed_value(
+                    deltas, call, "", final=True
                 )
+                if not streamed:
+                    # Nothing was streamed (empty or not JSON): decode it whole.
+                    raw_value = text[call.value_start : value_end]
+                    try:
+                        value = json.loads(raw_value)
+                    except json.JSONDecodeError:
+                        value = raw_value
+                    self._append_arguments(
+                        deltas,
+                        call.index,
+                        call.arg_prefix + json.dumps(value, ensure_ascii=False),
+                    )
+                    call.arg_prefix = ""
                 call.arg_count += 1
-                call.arg_prefix = ""
+            call.arg_stream = None
             call.arg_type = None
             pos = m_value_close.end()
 
@@ -500,6 +822,9 @@ class KimiK3ToolParser(ToolParser):
             if call is not None:
                 # Tool calls cannot continue after the tools channel closes. Close
                 # an already announced call so its streamed arguments stay valid.
+                if call.arg_stream is not None:
+                    # Close what was streamed so it stays valid JSON.
+                    self._stream_typed_value(deltas, call, "", final=True)
                 string_open = call.arg_type == "string" and not call.skip_arg
                 suffix = '"}' if string_open else "}"
                 self._append_arguments(deltas, call.index, suffix)
