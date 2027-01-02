@@ -714,7 +714,7 @@ def test_hisparse_snapshot_eviction_prefers_reclaimable_pool_victim(evict_host):
     )
     manager.new_step_starts()
     manager.free(req_b_touch)
-    assert list(cache.lru) == [
+    assert list(cache.policy) == [
         req_a.block_hashes[0],
         req_x.block_hashes[0],
         req_b.block_hashes[1],

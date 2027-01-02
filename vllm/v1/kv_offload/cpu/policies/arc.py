@@ -7,12 +7,12 @@ from dataclasses import dataclass, field
 
 from typing_extensions import override
 
+from vllm.v1.core.eviction_index import EvictionIndex
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
 )
-from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
 @dataclass(slots=True)
@@ -82,8 +82,8 @@ class ARCCachePolicy(CachePolicy):
         # Record (in_t2, retained) so a promotion or lease change removes the old entry.
         self._evictable: dict[OffloadKey, tuple[bool, bool]] = {}
         self._indexes: tuple[
-            tuple[EvictionIndex[int], EvictionIndex[int]],
-            tuple[EvictionIndex[int], EvictionIndex[int]],
+            tuple[EvictionIndex[OffloadKey, int], EvictionIndex[OffloadKey, int]],
+            tuple[EvictionIndex[OffloadKey, int], EvictionIndex[OffloadKey, int]],
         ] = (
             (EvictionIndex(), EvictionIndex()),
             (EvictionIndex(), EvictionIndex()),

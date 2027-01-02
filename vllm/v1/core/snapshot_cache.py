@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
@@ -12,6 +11,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.prefix_cache_lookup import find_cached_suffix
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.snapshot_policy import LRUSnapshotPolicy, SnapshotPolicy
 
 if TYPE_CHECKING:
     from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
@@ -55,8 +55,6 @@ class SnapshotCache:
             BlockHash(b""), None, 0, [0 for _ in block_pools], [[] for _ in block_pools]
         )
         self.max_tokens = 0
-        self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
-        self.lru: OrderedDict[BlockHash, None] = OrderedDict()
 
         # Prefill can rebuild optional context if the next request needs it.
         self.optional_context_groups = [
@@ -68,6 +66,9 @@ class SnapshotCache:
         self.block_sizes = {i: g.block_size for g in groups for i in g.group_ids}
         full = (g.group_ids for g in groups if g.manager_cls.requires_full_context)
         self.full_context_ids = set(chain.from_iterable(full))
+        self.policy: SnapshotPolicy = LRUSnapshotPolicy(
+            self.block_sizes, self.full_context_ids
+        )
 
     def find_snapshot(
         self,
@@ -119,46 +120,14 @@ class SnapshotCache:
         return node.num_tokens
 
     def finish_request(self, key: BlockHash) -> None:
-        """Mark this prompt complete and evict prompts it supersedes first."""
+        """Mark this prompt complete."""
         node = self.nodes.get(key)
         if node is None or node.num_prompts:
             return
         # Intermediate prefill chunks and decode snapshots break the chain.
-        previous = node.parent
-        assert previous is not None
-        node.num_prompts = previous.num_prompts + 1
-        if not previous.num_prompts:
-            return
-
-        # For consecutive prompts A → B → C, evict A first.
-        oldest = previous.parent
-        if oldest and oldest.num_prompts and len(oldest.children) == 1:
-            self._deprioritize(oldest.key)
-        # B only helps if C's last message is rewritten.
-        if (
-            node.num_prompts >= 3
-            and len(previous.children) == 1
-            and self._is_large(previous, node)
-        ):
-            self._deprioritize(previous.key)
-
-    def _is_large(self, node: SnapshotNode, child: SnapshotNode) -> bool:
-        """Whether evicting a snapshot frees much next to what a rewrite recomputes.
-
-        The threshold, one block per 16 full attention blocks, is a heuristic.
-        """
-        full = sum(
-            node.num_tokens // self.block_sizes[i] for i in self.full_context_ids
-        )
-        freed = sum(
-            min(child.first_block[i], cdiv(node.num_tokens, size)) - node.first_block[i]
-            for i, size in self.block_sizes.items()
-        )
-        return 16 * freed >= full
-
-    def _deprioritize(self, key: BlockHash) -> None:
-        if key in self.lru:
-            self._evict_first[key] = self.lru.pop(key)
+        assert node.parent is not None
+        node.num_prompts = node.parent.num_prompts + 1
+        self.policy.on_prompt_completed(node)
 
     def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
@@ -166,7 +135,7 @@ class SnapshotCache:
         # Children inherit full-context blocks, so a parent only releases the others.
         parent_ids = group_ids - self.full_context_ids
         while pool.free_block_queue.num_free_blocks < num_blocks:
-            for key in chain(self._evict_first, self.lru):
+            for key in self.policy:
                 node = self.nodes[key]
                 gids = parent_ids if node.children else group_ids
                 # A block is freed if this snapshot holds the only reference to it.
@@ -180,7 +149,7 @@ class SnapshotCache:
                     break
             else:
                 # Overlapping snapshots may only free a block together.
-                key = next(iter(self._evict_first or self.lru))
+                key = next(iter(self.policy))
             self.remove(key)
 
     @property
@@ -191,10 +160,8 @@ class SnapshotCache:
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
-        if key in self.lru:
-            self.lru.move_to_end(key)
-        elif key in self._evict_first:
-            self.lru[key] = self._evict_first.pop(key)
+        if node := self.nodes.get(key):
+            self.policy.on_use(node)
 
     def insert(self, request: Request, pos: int, kv_only: bool = False) -> None:
         """Index the prefix ending at `pos` if its blocks are cached."""
@@ -260,15 +227,7 @@ class SnapshotCache:
         if parent.kv_only and len(parent.children) == 1:
             # The new snapshot holds the same KV.
             self.remove(parent.key)
-            parent = node.parent or self.root
-
-        self.lru[key] = None
-        if pos > request.num_prompt_tokens and not kv_only:
-            # Keep the prompt and the latest decode snapshot; evict earlier ones first.
-            if parent.num_tokens <= request.num_prompt_tokens:
-                self.touch(parent.key)
-            else:
-                self._deprioritize(parent.key)
+        self.policy.on_insert(node, request)
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
@@ -276,7 +235,7 @@ class SnapshotCache:
         extended: dict[SnapshotNode, SnapshotNode] = {}
         shared = []
         successor: dict[SnapshotNode, SnapshotNode | None] = {}
-        for key in islice(chain(self._evict_first, self.lru), limit):
+        for key in islice(self.policy, limit):
             node = self.nodes[key]
             # Shared prefixes are normally evicted last.
             if len(node.children) > 1:
@@ -312,8 +271,7 @@ class SnapshotCache:
         self.nodes.clear()
         self.root.children.clear()
         self.max_tokens = 0
-        self.lru.clear()
-        self._evict_first.clear()
+        self.policy.clear()
 
     def invalidate(self) -> None:
         """Drop snapshots that lost a required block, directly or by inheritance."""
@@ -335,17 +293,13 @@ class SnapshotCache:
                 self.remove(key)
 
     def remove(self, key: BlockHash) -> None:
-        self.lru.pop(key, None)
-        self._evict_first.pop(key, None)
         node = self.nodes.pop(key)
         if not self.nodes:
             self.max_tokens = 0
         parent = node.parent
         assert parent is not None
         parent.children.remove(node)
-        if not node.children and parent.children:
-            # The surviving continuations still share this prefix.
-            self.touch(parent.key)
+        self.policy.on_remove(node)
 
         # A -> X -> B becomes A -> B.
         for child in tuple(node.children):

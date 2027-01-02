@@ -7,16 +7,15 @@ from collections.abc import Iterator, Sequence
 from itertools import chain
 from typing import Generic, TypeAlias, TypeVar
 
-from vllm.v1.kv_offload.base import OffloadKey
-
+_KeyT = TypeVar("_KeyT", bound=bytes)
 _RankT = TypeVar("_RankT", int, tuple[int, int])
-_IndexEntry: TypeAlias = tuple[_RankT, OffloadKey]
+_IndexEntry: TypeAlias = tuple[_RankT, _KeyT]
 
 # Target sublist length of _SortedEntries; a sublist is split at twice this.
 _SUBLIST_LOAD = 512
 
 
-class _SortedEntries(Generic[_RankT]):
+class _SortedEntries(Generic[_KeyT, _RankT]):
     """Sorted list of distinct index entries in sublists of bounded length.
 
     An insert or remove bisects the per-sublist maxima, then moves at most one
@@ -27,18 +26,18 @@ class _SortedEntries(Generic[_RankT]):
     __slots__ = ("_len", "_lists", "_maxes")
 
     def __init__(self) -> None:
-        self._lists: list[list[_IndexEntry[_RankT]]] = []
-        self._maxes: list[_IndexEntry[_RankT]] = []
+        self._lists: list[list[_IndexEntry[_RankT, _KeyT]]] = []
+        self._maxes: list[_IndexEntry[_RankT, _KeyT]] = []
         self._len = 0
 
     def __len__(self) -> int:
         return self._len
 
     @property
-    def last(self) -> _IndexEntry[_RankT]:
+    def last(self) -> _IndexEntry[_RankT, _KeyT]:
         return self._maxes[-1]
 
-    def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
+    def __iter__(self) -> Iterator[_IndexEntry[_RankT, _KeyT]]:
         for sublist in self._lists:
             yield from sublist
 
@@ -47,7 +46,7 @@ class _SortedEntries(Generic[_RankT]):
         self._maxes.clear()
         self._len = 0
 
-    def add(self, entry: _IndexEntry[_RankT]) -> None:
+    def add(self, entry: _IndexEntry[_RankT, _KeyT]) -> None:
         lists, maxes = self._lists, self._maxes
         if not maxes:
             lists.append([entry])
@@ -70,7 +69,7 @@ class _SortedEntries(Generic[_RankT]):
             maxes.insert(i + 1, upper[-1])
         self._len += 1
 
-    def remove(self, entry: _IndexEntry[_RankT]) -> None:
+    def remove(self, entry: _IndexEntry[_RankT, _KeyT]) -> None:
         lists, maxes = self._lists, self._maxes
         if lists and lists[0][0] == entry:
             sublist = lists[0]
@@ -96,7 +95,7 @@ class _SortedEntries(Generic[_RankT]):
             maxes[i] = sublist[-1]
 
 
-class EvictionIndex(Generic[_RankT]):
+class EvictionIndex(Generic[_KeyT, _RankT]):
     """Exact rank order for one retention class.
 
     Fresh maximum ranks append to the ordered tail in O(1). Entries that
@@ -105,17 +104,21 @@ class EvictionIndex(Generic[_RankT]):
     """
 
     def __init__(self) -> None:
-        self.tail: OrderedDict[OffloadKey, _RankT] = OrderedDict()
-        self.sorted_entries: _SortedEntries[_RankT] = _SortedEntries()
-        self.sorted_ranks: dict[OffloadKey, _RankT] = {}
+        self.tail: OrderedDict[_KeyT, _RankT] = OrderedDict()
+        self.sorted_entries: _SortedEntries[_KeyT, _RankT] = _SortedEntries()
+        self.sorted_ranks: dict[_KeyT, _RankT] = {}
 
-    def discard(self, key: OffloadKey) -> None:
+    def discard(self, key: _KeyT) -> None:
         if self.tail.pop(key, None) is None:
             rank = self.sorted_ranks.pop(key, None)
             if rank is not None:
                 self.sorted_entries.remove((rank, key))
 
-    def add(self, key: OffloadKey, rank: _RankT) -> None:
+    def get_rank(self, key: _KeyT) -> _RankT | None:
+        rank = self.tail.get(key)
+        return self.sorted_ranks.get(key) if rank is None else rank
+
+    def add(self, key: _KeyT, rank: _RankT) -> None:
         tail = self.tail
         if tail:
             last_key = next(reversed(tail))
@@ -128,14 +131,14 @@ class EvictionIndex(Generic[_RankT]):
         self.sorted_entries.add((rank, key))
         self.sorted_ranks[key] = rank
 
-    def add_sorted(self, entries: Sequence[_IndexEntry[_RankT]]) -> None:
+    def add_sorted(self, entries: Sequence[_IndexEntry[_RankT, _KeyT]]) -> None:
         """Insert distinct entries already sorted in strictly ascending order."""
         if not entries:
             return
         tail = self.tail
         if tail:
             last_key = next(reversed(tail))
-            bound: _IndexEntry[_RankT] | None = (tail[last_key], last_key)
+            bound: _IndexEntry[_RankT, _KeyT] | None = (tail[last_key], last_key)
         elif self.sorted_ranks:
             bound = self.sorted_entries.last
         else:
@@ -149,7 +152,7 @@ class EvictionIndex(Generic[_RankT]):
         for rank, key in entries:
             self.add(key, rank)
 
-    def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
+    def __iter__(self) -> Iterator[_IndexEntry[_RankT, _KeyT]]:
         if not self.sorted_ranks:
             return ((rank, key) for key, rank in self.tail.items())
         if not self.tail:
