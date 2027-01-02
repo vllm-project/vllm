@@ -6,7 +6,7 @@ use std::time::Instant;
 use futures::{Stream, StreamExt};
 
 use super::streaming::{StreamedResponseHandler, sse_data};
-use super::{RequestFuncInput, RequestFuncOutput, build_headers};
+use super::{RequestFuncInput, RequestFuncOutput, build_headers, update_server_metrics};
 use crate::error::Result;
 
 /// Responses API streaming event (minimal fields).
@@ -23,6 +23,7 @@ struct ResponsesEvent {
 struct ResponsesEventResponse {
     status: Option<String>,
     usage: Option<ResponsesUsage>,
+    metrics: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -206,6 +207,7 @@ impl ResponsesStream {
                 if response.status.as_deref() == Some("cancelled") {
                     self.stream_error.get_or_insert_with(|| "Response was cancelled.".to_string());
                 }
+                update_server_metrics(&mut self.output, response.metrics.as_ref());
                 if let Some(usage) = response.usage {
                     if let Some(n) = usage.output_tokens {
                         self.output.output_tokens = n as usize;
