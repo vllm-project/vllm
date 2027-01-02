@@ -104,8 +104,18 @@ class LogitBiasState(LogitsProcessor):
                 )
             self.num_stop_token_ids.np[req_idx] = num_stop_token_ids
             self.stop_token_ids.stage_write(req_idx, 0, stop_token_ids)
+            # An all-masked row (every allowed token is also a stop token that
+            # min_tokens suppresses) would make argmax return token 0. Restore
+            # the stop logits in that case so an allowed stop token wins.
+            # Trigger only when the allowlist actually overlaps a stop token;
+            # otherwise min_tokens must keep its normal suppressing behavior.
+            allowed_overlaps_stop = (
+                allowed_token_ids is not None
+                and not stop_token_ids.isdisjoint(allowed_token_ids)
+            )
             self.restore_when_all_masked.np[req_idx] = int(
                 sampling_params.structured_outputs is not None
+                or allowed_overlaps_stop
             )
             use_logit_bias = True
         else:
