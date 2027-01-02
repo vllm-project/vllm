@@ -670,6 +670,7 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `fs`. |
 | `root_dir` | yes | — | Base directory; vLLM creates subdirectories beneath it (see [On-Disk Layout](#on-disk-layout)). |
+| `n_lookup_threads` | no | `1` | Maximum parallel file existence checks per batch with the native FS extension. Keep the default for local storage. For high-latency metadata operations, try `8`. Small batches run serially. |
 | `n_read_threads` | no | `16` | Read-priority I/O threads (load path). |
 | `n_write_threads` | no | `16` | Write-priority I/O threads (store path). |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |

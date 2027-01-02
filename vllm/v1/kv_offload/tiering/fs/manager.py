@@ -105,6 +105,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        n_lookup_threads: int = 1,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -112,6 +113,7 @@ class FileSystemTierManager(SecondaryTierManager):
         parent_ctx: Handles into the composing tiering manager.
         tier_type: Tier type identifier, set by SecondaryTierFactory.
         root_dir: Root directory for block files.
+        n_lookup_threads: Maximum parallel file existence checks per batch.
         n_read_threads: Number of read-priority I/O threads.
         n_write_threads: Number of write-priority I/O threads.
         enable_kv_events: Emit BlockStored KV events for blocks
@@ -192,7 +194,9 @@ class FileSystemTierManager(SecondaryTierManager):
             thread_name_prefix="vllm_kv_py_fs",
         )
 
-        self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        self._lookup_manager = FsAsyncLookupManager(
+            self.file_mapper, self.tier_type, n_lookup_threads=n_lookup_threads
+        )
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 

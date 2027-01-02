@@ -339,6 +339,20 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
         lookup.shutdown()
 
 
+def test_parallel_lookup_preserves_key_order(mapper):
+    keys = [_key(i) for i in range(25)]
+    present = {0, 5, 6, 11, 13, 18, 23, 24}
+    for i in present:
+        _write_file(mapper, keys[i])
+    lookup = FsAsyncLookupManager(mapper, tier_type="fs", n_lookup_threads=4)
+    try:
+        assert list(lookup.batch_lookup(keys)) == [
+            i in present for i in range(len(keys))
+        ]
+    finally:
+        lookup.shutdown()
+
+
 def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     """In one batch, each key hits only on its own complete set of files, here
     at TP=2 with one key missing _r0 and another missing _r1."""
