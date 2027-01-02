@@ -1,17 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from http import HTTPMethod
 
 import prometheus_client
 import regex as re
 from fastapi import FastAPI, Response
 from prometheus_client import make_asgi_app
 from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_fastapi_instrumentator import metrics as _pfi_metrics
 from prometheus_fastapi_instrumentator import routing as _pfi_routing
 from starlette.routing import Match, Mount
 from starlette.types import Scope
 
 from vllm.v1.metrics.prometheus import get_prometheus_registry
+
+_STANDARD_HTTP_METHODS = frozenset(HTTPMethod)
+
+
+def _normalize_method_label(info: _pfi_metrics.Info) -> None:
+    if info.method not in _STANDARD_HTTP_METHODS:
+        info.method = "other"
 
 
 def _patch_instrumentator_route_walk() -> None:
@@ -61,7 +70,7 @@ def attach_router(app: FastAPI):
     # with header "Content-Type: text/plain; version=0.0.4; charset=utf-8"
     # instead of the default "application/json" which is incorrect.
     # See https://github.com/trallnag/prometheus-fastapi-instrumentator/issues/163#issue-1296092364
-    Instrumentator(
+    instrumentator = Instrumentator(
         excluded_handlers=[
             "/metrics",
             "/health",
@@ -72,7 +81,9 @@ def attach_router(app: FastAPI):
             "/server_info",
         ],
         registry=registry,
-    ).add().instrument(app).expose(app, response_class=PrometheusResponse)
+    )
+    instrumentator.add(_normalize_method_label, _pfi_metrics.default(registry=registry))
+    instrumentator.instrument(app).expose(app, response_class=PrometheusResponse)
 
     # Add prometheus asgi middleware to route /metrics requests
     metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
