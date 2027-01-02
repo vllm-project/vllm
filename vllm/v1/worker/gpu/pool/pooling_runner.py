@@ -144,7 +144,7 @@ class PoolingRunner:
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         req_states: RequestState,
-    ) -> tuple[PoolerOutput, list[bool]]:
+    ) -> tuple[PoolerOutput, list[bool], dict[str, str]]:
         hidden_states = hidden_states[: input_batch.num_tokens]
         pooling_metadata = self._get_pooling_metadata(
             input_batch, req_states, hidden_states.device
@@ -160,13 +160,15 @@ class PoolingRunner:
         )
         pooler_output = self.model.pooler(hidden_states, pooling_metadata)
         finished_mask = pooling_metadata.get_pooling_cursor().get_finished_mask()
+        failed_reqs: dict[str, str] = {}
         pooler_output = self.late_interaction_runner.postprocess_pooler_output(
             raw_pooler_output=pooler_output,
             pooling_params=pooling_metadata.pooling_params,
             req_ids=input_batch.req_ids,
             finished_mask=finished_mask,
+            failed_reqs=failed_reqs,
         )
-        return pooler_output, finished_mask
+        return pooler_output, finished_mask, failed_reqs
 
     def _dummy_pooler_run_task(
         self, hidden_states: torch.Tensor, task: PoolingTask

@@ -183,6 +183,54 @@ def test_release_queries_is_targeted_and_idempotent():
     assert kept_output[0] is not None
 
 
+def test_postprocess_records_cache_miss_in_failed_reqs_without_aborting_batch():
+    """When failed_reqs is supplied, a cache miss after clear() records only
+    the affected document request and still scores unaffected requests in the
+    same batch."""
+    runner = LateInteractionRunner()
+    query_emb = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
+    doc_emb_missed = torch.tensor([[1.0, 0.0], [0.5, 0.5]], dtype=torch.float32)
+    doc_emb_valid = torch.tensor([[0.0, 1.0], [0.3, 0.7]], dtype=torch.float32)
+
+    stale_doc_params = _make_pooling_params(
+        build_late_interaction_doc_params(query_key="query-cleared")
+    )
+    runner.register_request("stale-doc", stale_doc_params)
+    runner.clear()
+
+    fresh_query_params = _make_pooling_params(
+        build_late_interaction_query_params(query_key="query-fresh", query_uses=1)
+    )
+    runner.postprocess_pooler_output(
+        raw_pooler_output=[query_emb],
+        pooling_params=[fresh_query_params],
+        req_ids=["fresh-query-req"],
+        finished_mask=[True],
+    )
+    fresh_doc_params = _make_pooling_params(
+        build_late_interaction_doc_params(query_key="query-fresh")
+    )
+    runner.register_request("fresh-doc", fresh_doc_params)
+
+    failed_reqs: dict[str, str] = {}
+    outputs = runner.postprocess_pooler_output(
+        raw_pooler_output=[doc_emb_missed, doc_emb_valid],
+        pooling_params=[stale_doc_params, fresh_doc_params],
+        req_ids=["stale-doc", "fresh-doc"],
+        finished_mask=[True, True],
+        failed_reqs=failed_reqs,
+    )
+    assert isinstance(outputs, list)
+    assert outputs[0] is None
+    assert outputs[1] is not None
+    assert torch.allclose(outputs[1], compute_maxsim_score(query_emb, doc_emb_valid))
+    assert list(failed_reqs) == ["stale-doc"]
+    assert "query cache miss for key 'query-cleared'" in failed_reqs["stale-doc"]
+    assert not runner._query_cache
+    assert not runner._query_uses
+    assert not runner._doc_query_keys
+
+
 def test_invalid_query_uses_raises():
     runner = LateInteractionRunner()
     bad_meta = LateInteractionParams(
