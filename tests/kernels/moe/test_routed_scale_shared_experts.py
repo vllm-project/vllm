@@ -39,10 +39,13 @@ class SharedMLP(nn.Module):
     "routed_scale_mode",
     [RoutedScaleMode.OUTPUT, RoutedScaleMode.OUTPUT_FP16_GUARD],
 )
+# 2.0 (a power of two) takes the torch.add(alpha=) path in BF16.
+@pytest.mark.parametrize("routed_scaling_factor", [ROUTED_SCALING_FACTOR, 2.0])
 @override_parallel_groups(SingleRankGroup())
 def test_routed_scale_applied_to_output_with_shared_experts(
     dtype: torch.dtype,
     routed_scale_mode: RoutedScaleMode,
+    routed_scaling_factor: float,
     workspace_init,
 ):
     """OUTPUT gives scale * routed + shared for every dtype. OUTPUT_FP16_GUARD
@@ -70,7 +73,7 @@ def test_routed_scale_applied_to_output_with_shared_experts(
     with set_current_vllm_config(vllm_config):
         moe = FusedMoEFactory(
             shared_experts=shared_experts,
-            routed_scaling_factor=ROUTED_SCALING_FACTOR,
+            routed_scaling_factor=routed_scaling_factor,
             routed_scale_mode=routed_scale_mode,
             prefix="moe",
             **common,
@@ -96,9 +99,9 @@ def test_routed_scale_applied_to_output_with_shared_experts(
         routed_scale_mode is RoutedScaleMode.OUTPUT_FP16_GUARD
         and dtype == torch.float16
     ):
-        expected = routed + shared / ROUTED_SCALING_FACTOR
+        expected = routed + shared / routed_scaling_factor
     else:
-        expected = routed * ROUTED_SCALING_FACTOR + shared
+        expected = routed * routed_scaling_factor + shared
     torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
 
 
