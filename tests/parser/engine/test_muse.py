@@ -210,3 +210,19 @@ def test_parallel_tool_calls_survive_detokenizer_holdback():
         ("get_weather", {"city": "Paris"}),
         ("get_weather", {"city": "Rome"}),
     ]
+
+
+@MODES
+@pytest.mark.parametrize("recipient", ["user", "commentary", "developer", "self"])
+def test_message_between_tool_calls_respects_recipient(chunk, recipient):
+    tool = _tool("lookup", {"key": {"type": "string"}})
+    raw = (
+        _call("lookup", key="A")
+        + f"{EOM}{H} to={recipient}{MESSAGE}Checking.{EOM}{H}"
+        + _call("lookup", key="B")
+        + EOT
+    )
+    reasoning, content, calls = _parse(raw, chunk, [tool])
+    assert calls == [("lookup", {"key": "A"}), ("lookup", {"key": "B"})]
+    assert content == ("Checking." if recipient in ("user", "commentary") else "")
+    assert reasoning == ("Checking." if recipient == "self" else "")

@@ -554,3 +554,29 @@ def test_delayed_text_keeps_split_markers_intact(parser_cls, mock_tokenizer, del
     )
     assert (result.reasoning, result.content) == ("reasoning", "content")
     assert result.tool_calls == [{"name": "weather", "arguments": "{}"}]
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [("Done.", "Done."), ("<|plamo:begin_tool_req", None)],
+)
+def test_non_streaming_text_after_tool_call(
+    parser_cls, mock_tokenizer, mock_request, after, expected
+):
+    output = (
+        END_THINK
+        + BEGIN_TOOL_REQUESTS
+        + _tool_call("weather", "{}")
+        + END_TOOL_REQUESTS
+        + after
+    )
+
+    _, content, tool_calls = parser_cls(mock_tokenizer).parse(
+        output,
+        mock_request,
+        enable_auto_tools=True,
+        model_output_token_ids=mock_tokenizer.encode(output, add_special_tokens=False),
+    )
+
+    assert content == expected
+    assert [tool_call.name for tool_call in tool_calls] == ["weather"]
