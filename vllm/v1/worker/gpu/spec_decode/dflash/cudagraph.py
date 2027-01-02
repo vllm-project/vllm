@@ -66,6 +66,7 @@ def _prepare_dflash_inputs_to_capture(
             block_tables=input_block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=kv_cache_config,
+            positions=input_batch.positions,
             for_cudagraph_capture=True,
             causal=causal,
         )

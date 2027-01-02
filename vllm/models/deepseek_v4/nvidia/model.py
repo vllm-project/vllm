@@ -541,7 +541,29 @@ class DeepseekV4MoE(nn.Module):
         return final_hidden_states.view(org_shape)
 
 
+def _native_block_mask_active(vllm_config: VllmConfig) -> bool:
+    spec = vllm_config.speculative_config
+    return (
+        spec is not None
+        and vllm_config.attention_config.use_non_causal
+        and getattr(spec.speculator_config, "native_block_mask_size", 0) > 0
+    )
+
+
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
+    cls = _resolve_dsv4_attn_cls(vllm_config)
+    if cls is not DeepseekV4FlashMLAAttention and _native_block_mask_active(
+        vllm_config
+    ):
+        raise ValueError(
+            "dspark_preserve_native_block is only supported with "
+            f"DeepseekV4FlashMLAAttention (got {cls.__name__}); "
+            "set attention_config.backend=FLASHMLA_SPARSE_DSV4."
+        )
+    return cls
+
+
+def _resolve_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     """Pick the CUDA sparse-MLA attention class for the configured backend.
 
     The generic CUDA backend selector does not instantiate DSv4 layers directly,

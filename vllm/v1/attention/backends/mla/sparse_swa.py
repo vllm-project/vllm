@@ -204,6 +204,7 @@ class DeepseekSparseSWAMetadata:
 
     is_valid_token: torch.Tensor | None = None  # [num_tokens]
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
+    draft_positions: torch.Tensor | None = None  # [num_tokens]
     decode_swa_indices: torch.Tensor | None = None  # [num_decode_tokens, width]
     decode_swa_lens: torch.Tensor | None = None  # [num_decode_tokens]
     # window_size (causal) or noncausal_index_width (DSpark non-causal).
@@ -582,6 +583,11 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # the q-head count to B_TOPK. Pad to a kernel-supported width; the logical
         # SWA window remains unchanged when the padded matrix is built.
         self.is_dspark = spec_config is not None and spec_config.use_dspark()
+        self.dspark_native_block_mask_size = (
+            getattr(spec_config.speculator_config, "native_block_mask_size", 0)
+            if self.is_dspark and spec_config is not None
+            else 0
+        )
         self.noncausal_index_width = (
             get_dspark_swa_index_width(
                 self.window_size,
@@ -684,6 +690,12 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     self.block_size,
                     num_tokens=num_decode_tokens,
                     token_offset=0,
+                    native_block_size=self.dspark_native_block_mask_size,
+                    draft_positions=(
+                        common_attn_metadata.positions
+                        if self.dspark_native_block_mask_size > 0
+                        else None
+                    ),
                 )
             else:
                 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
@@ -778,6 +790,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
             is_valid_token=is_valid_token,
             token_to_req_indices=token_to_req_indices,
+            draft_positions=common_attn_metadata.positions,
             decode_swa_indices=decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
             decode_swa_width=decode_swa_width,
@@ -903,6 +916,12 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 self.block_size,
                 num_tokens=num_tokens,
                 token_offset=0,
+                native_block_size=self.dspark_native_block_mask_size,
+                draft_positions=(
+                    metadata.draft_positions
+                    if self.dspark_native_block_mask_size > 0
+                    else None
+                ),
             )
         else:
             _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
@@ -1262,6 +1281,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         index_width: int
         block_size: int
         triton_block_size: int
+        native_block_size: int = 0
 
     @staticmethod
     @triton.jit(
@@ -1286,11 +1306,19 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         block_size,
         token_offset,
         TRITON_BLOCK_SIZE: tl.constexpr,
+        NATIVE_BLOCK_SIZE: tl.constexpr = 0,
+        draft_positions_ptr=None,
     ):
         """Non-causal per-token indices for the DSpark draft block.
 
-        Here, we populate the topk indices with the trailing window of context tokens,
-        plus all query tokens (including future ones).
+        Populates the topk indices with the trailing window of context tokens
+        plus the draft block. When `NATIVE_BLOCK_SIZE > 0`, prefix positions
+        `q_in_block < NATIVE_BLOCK_SIZE` attend only up to
+        `min(seq_len, prefix_len + NATIVE_BLOCK_SIZE)`, preserving their
+        training-time attention context while extrapolated positions attend to
+        the full block. Uses `draft_positions_ptr[query_start]` for
+        `prefix_len` so blocks truncated at `max_model_len` keep exact
+        block boundaries.
         """
         pid = tl.program_id(0)
         token_idx = pid + token_offset
@@ -1314,11 +1342,21 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         query_len = query_end - query_start
 
         seq_len = tl.load(seq_lens_ptr + req_idx)
-        prefix_len = seq_len - query_len
+        if NATIVE_BLOCK_SIZE > 0:
+            prefix_len = tl.load(draft_positions_ptr + query_start).to(tl.int32)
+        else:
+            prefix_len = seq_len - query_len
 
-        # Block-anchored window (shared by every token in the block) + full block.
+        # Block-anchored window (shared by every token in the block) + draft block.
         start_pos = tl.maximum(prefix_len - window_size, 0)
         end_pos = seq_len
+        if NATIVE_BLOCK_SIZE > 0:
+            q_in_block = token_idx - query_start
+            end_pos = tl.where(
+                q_in_block < NATIVE_BLOCK_SIZE,
+                tl.minimum(seq_len, prefix_len + NATIVE_BLOCK_SIZE),
+                seq_len,
+            )
 
         swa_len = end_pos - start_pos
         tl.store(swa_lens_ptr + pid, swa_len)
@@ -1348,12 +1386,14 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         window_size: int,
         num_speculative_tokens: int,
         block_size: int,
+        native_block_size: int = 0,
     ) -> CompileKey:
         return self.CompileKey(
             window_size=window_size,
             index_width=get_dspark_swa_index_width(window_size, num_speculative_tokens),
             block_size=block_size,
             triton_block_size=1024,
+            native_block_size=native_block_size,
         )
 
     def get_warmup_keys(
@@ -1362,11 +1402,13 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         window_size: int,
         num_speculative_tokens: int,
         block_size: int,
+        native_block_size: int = 0,
     ) -> list[CompileKey]:
         return self._trace_dispatch(self.dispatch)(
             window_size=window_size,
             num_speculative_tokens=num_speculative_tokens,
             block_size=block_size,
+            native_block_size=native_block_size,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
@@ -1384,6 +1426,12 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
             block_size=compile_key.block_size,
             num_tokens=1,
             token_offset=0,
+            native_block_size=compile_key.native_block_size,
+            draft_positions=(
+                TritonWarmupTensor(torch.int64)
+                if compile_key.native_block_size > 0
+                else None
+            ),
         )
 
     @kernel_launcher
@@ -1402,11 +1450,16 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         *,
         num_tokens: int,
         token_offset: int,
+        native_block_size: int = 0,
+        draft_positions: torch.Tensor | None = None,
     ) -> LaunchSpec:
+        if native_block_size > 0 and draft_positions is None:
+            raise ValueError("draft_positions is required when native_block_size > 0.")
         return (num_tokens,), dict(
             swa_indices_stride=swa_indices.stride(0),
             block_table_stride=block_table.stride(0),
             TRITON_BLOCK_SIZE=1024,
+            NATIVE_BLOCK_SIZE=native_block_size,
         )
 
 
