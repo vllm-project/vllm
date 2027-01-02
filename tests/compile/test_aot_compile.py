@@ -219,6 +219,27 @@ def test_load_on_another_device(monkeypatch: pytest.MonkeyPatch, vllm_tmp_cache:
         torch.testing.assert_close(out, reference_fn(x))
 
 
+@pytest.mark.skipif(current_platform.device_count() < 2, reason="requires 2 GPUs")
+def test_same_rank_on_another_device_compiles(
+    monkeypatch: pytest.MonkeyPatch, vllm_tmp_cache: Path
+):
+    # Same rank on another device (e.g. a second Ray replica) must not load the
+    # first device's code: it hardcodes that device index.
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_COMPILE_ON_ONE_RANK", "0")
+    for device_index in (0, 1):
+        disable_envs_cache()
+        x = torch.randn(10, 10, device=f"cuda:{device_index}")
+        vllm_config = make_vllm_config()
+        with (
+            torch.accelerator.device_index(device_index),
+            use_vllm_config(vllm_config),
+            compilation_counter.expect(num_aot_compiles=1, num_aot_artifacts_loaded=0),
+        ):
+            out = CompiledMod(vllm_config=vllm_config)(x)
+        torch.testing.assert_close(out, reference_fn(x))
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="requires CUDA/ROCm",
