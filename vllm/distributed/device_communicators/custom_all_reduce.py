@@ -519,7 +519,12 @@ class CustomAllreduce:
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         inp_size = inp.numel() * inp.element_size()
-        # custom allreduce requires input byte size to be multiples of 16
+        if inp_size == 0:
+            return False
+        # custom allreduce requires input byte size to be a multiple of 16.
+        # Buffer alignment is checked where packed loads/stores actually happen:
+        # registered inputs are read directly, while unregistered inputs are
+        # copied into a pre-registered aligned buffer.
         if inp_size % 16 != 0:
             return False
         if not is_weak_contiguous(inp):
@@ -527,7 +532,7 @@ class CustomAllreduce:
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
-            return self.batch_invariant or inp_size < self.max_size
+            return self.batch_invariant or inp_size <= self.max_size
         return False
 
     def all_reduce(
@@ -541,6 +546,14 @@ class CustomAllreduce:
         """
         if out is None:
             out = torch.empty_like(inp)
+        if inp.numel() == 0:
+            return out
+        if out.data_ptr() % 16 != 0:
+            raise ValueError("custom allreduce output must be 16-byte aligned")
+        if registered and inp.data_ptr() % 16 != 0:
+            raise ValueError(
+                "registered custom allreduce input must be 16-byte aligned"
+            )
         chunk_numel = self.max_size // inp.element_size()
         if inp.numel() <= chunk_numel:
             self._all_reduce_chunk(inp, out, registered)
@@ -570,7 +583,10 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=self._capture_registered)
+                # Registered graph inputs are read directly by the kernel, so
+                # unaligned views must go through the aligned copy buffer.
+                registered = self._capture_registered and input.data_ptr() % 16 == 0
+                return self.all_reduce(input, registered=registered)
             else:
                 # If warm up, mimic the allocation pattern since custom
                 # allreduce is out-of-place.

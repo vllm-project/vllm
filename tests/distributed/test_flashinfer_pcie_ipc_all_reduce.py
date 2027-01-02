@@ -122,7 +122,7 @@ def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
         cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
     )
 
-    assert communicator.all_reduce(object()) is expected
+    assert communicator.all_reduce(torch.empty(1)) is expected
     communicator.fi_ar_comm.should_use_fi_ar.assert_not_called()
 
 
