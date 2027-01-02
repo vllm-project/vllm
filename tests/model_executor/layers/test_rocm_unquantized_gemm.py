@@ -26,6 +26,15 @@ def _on_gfx11() -> bool:
     return on_gfx11()
 
 
+def _on_gfx1100() -> bool:
+    """gfx1100 check that is safe to evaluate at collection time on any platform."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return on_gfx1100()
+
+
 @pytest.mark.parametrize("m", [1, 128])
 def test_rocm_unquantized_gemm_gfx1x_wvsplitk_path(monkeypatch, m):
     x = torch.randn(1, 64, dtype=torch.float16)
@@ -435,3 +444,70 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(
+    not _on_gfx1100(), reason="chunked BF16 decode GEMM only applies on gfx1100"
+)
+@pytest.mark.parametrize(
+    "shape,m,pad_elems,expected_chunks",
+    [
+        ((16, 5120), 32768, 0, [(16, 16384), (16, 16384)]),
+        ((2, 8, 5120), 32768, 64, [(16, 16384), (16, 16384)]),
+        ((64, 3840), 30720, 0, [(64, 16384), (64, 14336)]),
+    ],
+)
+def test_rocm_unquantized_gemm_gfx1100_chunked_bf16_real_kernel(
+    monkeypatch, shape, m, pad_elems, expected_chunks
+):
+    torch.manual_seed(0)
+    k = shape[-1]
+    x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.1
+    weight = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.1
+    if pad_elems:
+        weight = _row_stride_padded(weight, pad_elems)
+
+    mm_calls: list[tuple[int, int]] = []
+    real_mm = torch.mm
+
+    def spy_mm(a, b, *, out=None):
+        mm_calls.append((a.shape[0], b.shape[1]))
+        return real_mm(a, b, out=out)
+
+    monkeypatch.setattr(torch, "mm", spy_mm)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight, None)
+
+    assert mm_calls == expected_chunks
+    assert out.shape == (*shape[:-1], m)
+    # Different hipBLASLt tiles accumulate in different orders (1-2 BF16 ULP).
+    torch.testing.assert_close(out, ref)
+
+
+@pytest.mark.skipif(
+    not _on_gfx1100(), reason="chunked BF16 decode GEMM only applies on gfx1100"
+)
+@pytest.mark.parametrize(
+    "n,m,dtype,with_bias",
+    [
+        (96, 32768, torch.bfloat16, False),
+        (16, 24576, torch.bfloat16, False),
+        (16, 32768, torch.float16, False),
+        (16, 32768, torch.bfloat16, True),
+    ],
+)
+def test_rocm_unquantized_gemm_gfx1100_chunked_bf16_guards_real_kernel(
+    monkeypatch, n, m, dtype, with_bias
+):
+    torch.manual_seed(0)
+    x = torch.randn(n, 64, device="cuda", dtype=dtype)
+    weight = torch.randn(m, 64, device="cuda", dtype=dtype)
+    bias = torch.randn(m, device="cuda", dtype=dtype) if with_bias else None
+
+    linear_mock = MagicMock(side_effect=torch.nn.functional.linear)
+    monkeypatch.setattr(torch.nn.functional, "linear", linear_mock)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, bias)
+    linear_mock.assert_called_once()
+    assert out.shape == (n, m)

@@ -495,7 +495,14 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1100,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -610,6 +617,27 @@ def rocm_unquantized_gemm_impl(
         from aiter.tuned_gemm import tgemm
 
         return tgemm.mm(x, weight, bias)
+
+    # On gfx1100 (e.g. W7900), hipBLASLt selects a lower-bandwidth tile for
+    # large-M BF16 decode GEMMs (m >= 30720, such as 30720x3840 or 32768x5120
+    # gate_up_proj and lm_head) through n <= 64, while smaller m (<= 24576)
+    # and larger n (>= 96) prefer the unchunked call. Splitting into 16384-row
+    # chunks steers hipBLASLt to a higher-bandwidth tile.
+    if (
+        on_gfx1100()
+        and 0 < n <= 64
+        and m >= 30720
+        and bias is None
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    ):
+        out = x.new_empty((*x.shape[:-1], m))
+        out_2d = out.reshape(-1, m)
+        x_2d = x.reshape(-1, k)
+        for start in range(0, m, 16384):
+            end = min(start + 16384, m)
+            torch.mm(x_2d, weight[start:end].t(), out=out_2d[:, start:end])
+        return out
 
     return torch.nn.functional.linear(x, weight, bias)
 
