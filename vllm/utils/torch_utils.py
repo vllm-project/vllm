@@ -898,6 +898,14 @@ def current_stream() -> torch.cuda.Stream:
     return _current_stream_tls.value
 
 
+def stream_context(stream: torch.Stream) -> contextlib.AbstractContextManager:
+    """Switch streams while keeping `current_stream()` in sync on CUDA and ROCm."""
+    if stream.device.type == "cuda":
+        # Entering the stream directly bypasses our torch.cuda.set_stream hook.
+        return torch.cuda.stream(stream)
+    return stream
+
+
 _CUDA_STREAM_NON_BLOCKING = 0x01
 
 

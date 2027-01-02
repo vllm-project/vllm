@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from vllm.utils.torch_utils import stream_context
+
 
 class EventType(Enum):
     Main = 0
@@ -75,14 +77,7 @@ def run_on_aux_stream(
     keeps running and must call `done_event.wait()` before using the result.
     """
     start_event.record()
-    # torch.cuda.stream calls the set_stream hook that tracks current_stream()
-    # on CUDA and ROCm. Entering a stream directly bypasses it.
-    ctx = (
-        torch.cuda.stream(aux_stream)
-        if aux_stream.device.type == "cuda"
-        else aux_stream
-    )
-    with ctx:
+    with stream_context(aux_stream):
         start_event.wait()
         result = fn()
         done_event.record()
