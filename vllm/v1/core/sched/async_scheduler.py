@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import torch
+import torch.distributed as dist
+
 import vllm.envs as envs
+from vllm.distributed.utils import cpu_all_reduce_
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -10,13 +14,41 @@ from vllm.v1.core.sched.scheduler import Scheduler
 class AsyncScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.draft_dp_group: dist.ProcessGroup | None = None
+        self._draft_dp_counts: torch.Tensor | None = None
         # Only XPU can disable PP decode microbatching via VLLM_XPU_PP_MICROBATCH.
         self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
 
+    def sync_draft_batch_size(self, num_reqs: int) -> int:
+        """Idle engines contribute zero to the same step as active engines."""
+        group = self.draft_dp_group
+        assert group is not None
+        counts = self._draft_dp_counts
+        if counts is None:
+            counts = self._draft_dp_counts = torch.empty(
+                group.size(), dtype=torch.int32, device="cpu"
+            )
+        # Each rank owns one slot, so SUM gathers the request counts.
+        counts.zero_()
+        counts[group.rank()] = num_reqs
+        cpu_all_reduce_(counts, group, self.parallel_config.cpu_distributed_timeout)
+        return max(counts.tolist())
+
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
+        # The worker agreement comes too late for next-step placeholders.
+        # Empty steps participate via the engine's dummy batch instead.
+        if (
+            self.draft_dp_group is not None
+            and scheduler_output.total_num_scheduled_tokens
+        ):
+            assert self.dynamic_sd_lookup is not None
+            size = self.sync_draft_batch_size(
+                len(scheduler_output.num_scheduled_tokens)
+            )
+            scheduler_output.num_spec_tokens_to_schedule = self.dynamic_sd_lookup[size]
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
         spec_token_placeholders = [-1] * scheduler_output.num_spec_tokens_to_schedule

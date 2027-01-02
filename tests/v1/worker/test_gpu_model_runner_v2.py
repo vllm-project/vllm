@@ -315,6 +315,25 @@ def test_dummy_run_requests_fit_in_budget(
 ):
     """Dummy requests must fit in max_model_len (the block table row) and,
     with their draft slots, in max_num_batched_tokens."""
+    runner, scheduled = _dummy_runner(max_num_tokens, max_num_reqs, max_model_len, spec)
+    runner._dummy_run(max_num_tokens)
+
+    assert scheduled == [expected]
+
+
+def test_idle_dp_dummy_uses_previous_draft_width():
+    runner, scheduled = _dummy_runner(16, 4, 16)
+    runner.decode_query_len = 4
+    runner.dp_dummy_query_len = 2
+
+    runner._dummy_run(4, uniform_decode=True, allow_skip_drafts=True)
+    # Synthetic runs must keep the requested shape.
+    runner._dummy_run(4, uniform_decode=True)
+
+    assert scheduled == [[2], [4]]
+
+
+def _dummy_runner(max_num_tokens, max_num_reqs, max_model_len, spec=None):
     scheduled = []
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.max_num_tokens = max_num_tokens
@@ -337,9 +356,7 @@ def test_dummy_run_requests_fit_in_budget(
         list(scheduler_output.num_scheduled_tokens.values())
     )
 
-    runner._dummy_run(max_num_tokens)
-
-    assert scheduled == [expected]
+    return runner, scheduled
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
