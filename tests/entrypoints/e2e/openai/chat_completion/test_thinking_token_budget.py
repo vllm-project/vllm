@@ -150,6 +150,23 @@ async def client(request, server, server_with_auto_reasoning_config):
 
 
 @pytest.mark.asyncio
+async def test_nested_start_in_resumed_prompt(server: RemoteOpenAIServer):
+    tokenizer = get_tokenizer(tokenizer_name=MODEL_NAME)
+    start = tokenizer.encode(REASONING_START_STR, add_special_tokens=False)
+    end = tokenizer.encode(REASONING_END_STR, add_special_tokens=False)
+    async with server.get_async_client() as client:
+        result = await client.completions.create(
+            model=MODEL_NAME,
+            prompt=start + start,
+            max_tokens=1,
+            temperature=0,
+            logit_bias={str(end[0]): -100},
+            extra_body={"thinking_token_budget": len(start), "return_token_ids": True},
+        )
+    assert result.choices[0].model_extra["token_ids"] == end[:1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("client", ["default", "auto_config"], indirect=True)
 async def test_thinking_token_budget_mixed_requests(client: openai.AsyncOpenAI):
     """Test that mixed requests (some with thinking_token_budget, some without)
