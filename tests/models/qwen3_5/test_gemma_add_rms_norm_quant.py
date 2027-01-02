@@ -247,6 +247,32 @@ def test_gemma_add_rms_norm_group128_quant_matches_chain(
 
 
 @torch.inference_mode()
+def test_gemma_add_rms_norm_quant_num_tokens_compiles_nothing():
+    """A launch config compiles once: not again for one token, nor for a token
+    count that is (or is not) a multiple of 16. Serving reaches the latter
+    first in a step above the largest CUDA graph size, after the warmup."""
+    from vllm.models.qwen3_5.nvidia.ops import fused_norm_quant
+
+    def num_compiled() -> int:
+        kernel = fused_norm_quant._gemma_add_rms_norm_quant_kernel
+        return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
+    def run(num_tokens: int) -> None:
+        x = torch.zeros((num_tokens, 2048), dtype=torch.bfloat16, device="cuda")
+        fused_norm_quant.gemma_add_rms_norm_quant(
+            x, x.clone(), x[0].clone(), 1e-6, None, kFp8Dynamic128Sym
+        )
+
+    # (first token count, others) of each launch config: 16 warps with the
+    # early trigger, 16 warps, 8 warps.
+    for first, others in ((2, (1, 16, 17)), (384, (129, 383)), (1024, (385, 1025))):
+        run(first)
+        compiled = num_compiled()
+        for num_tokens in others:
+            run(num_tokens)
+        assert num_compiled() == compiled
+
+
 def test_gemma_add_rms_norm_int8_token_edge_cases():
     """All-zero rows produce zero codes/scales (no NaN) and M=0 succeeds."""
     from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
