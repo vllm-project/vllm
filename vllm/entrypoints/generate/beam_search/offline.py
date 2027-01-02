@@ -94,7 +94,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
         tokenizer = self.renderer.get_tokenizer()
 
-        engine_inputs = self._preprocess_cmpl(prompts)
+        engine_inputs = self._preprocess_cmpl(prompts, skip_mm_cache=True)
         lora_requests = self._lora_request_to_seq(lora_request, len(engine_inputs))
         priorities = self._priority_to_seq(priority, len(engine_inputs))
 

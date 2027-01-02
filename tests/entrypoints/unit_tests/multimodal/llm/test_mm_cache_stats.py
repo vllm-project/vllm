@@ -8,6 +8,7 @@ import regex as re
 
 from tests.entrypoints.unit_tests.multimodal.conftest import TEST_IMAGE_ASSETS
 from vllm import LLM
+from vllm.multimodal.utils import fetch_image
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.v1.metrics import loggers as stat_loggers
 from vllm.v1.metrics.reader import Counter, Metric
@@ -75,6 +76,16 @@ def test_mm_cache_stats(
         runner.llm.chat(_make_messages(image_urls[0]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (1, 0)
         assert _get_mm_cache_log(runner.llm, caplog_vllm) == pytest.approx(0.0)
+
+        # A beam search reuses its own image across steps, outside the IPC cache.
+        [(beams, _)] = runner.generate_beam_search(
+            ["USER: <image>\nDescribe.\nASSISTANT:"],
+            beam_width=2,
+            max_tokens=2,
+            images=[fetch_image(image_urls[0])],
+        )
+        assert len(beams) == 2
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (1, 0)
 
         runner.llm.chat(_make_messages(image_urls[1]))
         assert _get_mm_cache_stats(runner.llm.get_metrics()) == (2, 0)

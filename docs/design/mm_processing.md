@@ -38,6 +38,8 @@ Some HF processors, such as the one for Qwen2-VL, are [very slow](https://github
 
 When new data is passed in, we first check which items are in the cache, and which ones are missing. The missing items are passed into the HF processor in a single batch and cached, before being merged with the existing items in the cache.
 
+Python beam search renders media once and submits it to the engine at every step. The IPC cache expects one submission per render, so beam search uses a separate processor-only cache that retains the full media. When switching between ordinary generation and beam search, send the media with its UUID again unless the destination cache already holds it.
+
 ## Speeding Up Multi‑Modal Data Processing
 
 ### Fused Normalisation on the Device
