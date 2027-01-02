@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 NUM_EXPERTS, TOP_K, HIDDEN_SIZE, VOCAB_SIZE = 8, 2, 256, 64
+ROUTER_LOGITS_DTYPE = torch.float32
 # Crosses every tile size AITER picks for this layer and both of its sorts.
 MAX_TOKENS = 264
 
@@ -42,7 +43,7 @@ def _w4a16_layer(hash_routing: bool) -> MoERunner:
                 if hash_routing
                 else None
             ),
-            router_logits_dtype=torch.float32,
+            router_logits_dtype=ROUTER_LOGITS_DTYPE,
         )
         experts = runner.routed_experts
         for param in experts.parameters(recurse=False):
@@ -76,7 +77,9 @@ def test_warmup_leaves_no_token_count_to_compile(
         lambda **kwargs: compiled.append(kwargs["fn"].name),
     )
     x = torch.randn(MAX_TOKENS, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda")
-    logits = torch.randn(MAX_TOKENS, NUM_EXPERTS, device="cuda")
+    logits = torch.randn(
+        MAX_TOKENS, NUM_EXPERTS, dtype=ROUTER_LOGITS_DTYPE, device="cuda"
+    )
     input_ids = torch.randint(
         0, VOCAB_SIZE, (MAX_TOKENS,), dtype=torch.int32, device="cuda"
     )

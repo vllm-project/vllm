@@ -15,16 +15,29 @@ import socket
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, NamedTuple
 
 import lm_eval
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 from transformers import Gemma2Config
 
 import vllm.envs as envs
-from tests.models.utils import TokensTextLogprobs, check_logprobs_close
+from tests.distributed.aux_output_connector.utils import FileObjectStore
+from tests.models.deepseek_v32.test_shardq_sequence_parallel import (
+    shardq_checkpoint as shardq_checkpoint,
+)
+from tests.models.deepseek_v32.test_shardq_sequence_parallel import (
+    shardq_mtp_checkpoint as shardq_mtp_checkpoint,
+)
+from tests.models.utils import (
+    TokensTextLogprobs,
+    check_logprobs_close,
+    check_logprobs_shift,
+)
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
@@ -33,9 +46,10 @@ from tests.utils import (
     multi_gpu_only,
     multi_gpu_test,
 )
-from vllm import SamplingParams, TextPrompt, TokensPrompt
+from vllm import LLM, SamplingParams, TextPrompt, TokensPrompt
 from vllm.config import ECTransferConfig, KVTransferConfig
 from vllm.config.model import RunnerOption
+from vllm.distributed.aux_output_connector.object_store import read_aux_rows
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -54,7 +68,6 @@ CP_TEST_MODELS = [
     # [LANGUAGE GENERATION]
     "deepseek-ai/DeepSeek-V2-Lite-Chat",
     "Qwen/Qwen2.5-1.5B-Instruct",
-    "Qwen/Qwen3.5-0.8B",  # hybrid attention model
 ]
 
 # GSM8K eval configuration
@@ -68,7 +81,6 @@ MIN_ACCURACY = {
     "deepseek-ai/DeepSeek-V2-Lite-Chat": 0.64,
     # .buildkite/lm-eval-harness/configs/Qwen2.5-1.5B-Instruct.yaml
     "Qwen/Qwen2.5-1.5B-Instruct": 0.52,
-    "Qwen/Qwen3.5-0.8B": 0.33,
 }
 
 
@@ -180,6 +192,7 @@ class CPTestSettings:
                 )
 
 
+CUDA_CP_GENERATION_MODELS: dict[str, list[CPTestSettings]] = {}
 if current_platform.is_rocm():
     CP_TEXT_GENERATION_MODELS = {
         "deepseek-ai/DeepSeek-V2-Lite-Chat": [
@@ -195,11 +208,10 @@ elif current_platform.is_xpu():
             CPTestSettings.detailed(dcp_multipliers=[1]),
         ],
     }
-
 else:
-    CP_TEXT_GENERATION_MODELS = {
+    CP_TEXT_GENERATION_MODELS = {}
+    CUDA_CP_GENERATION_MODELS = {
         "deepseek-ai/DeepSeek-V2-Lite-Chat": [
-            CPTestSettings.detailed(dcp_multipliers=[1]),
             CPTestSettings.detailed(
                 dcp_multipliers=[0.5],
                 cp_kv_cache_interleave_size=64,
@@ -248,8 +260,6 @@ def _test_cp_gsm8k(
         chunked_prefill,
     ) = parallel_setup
 
-    multi_node_only, attn_backend, dcp_comm_backend = test_options
-
     model_info = HF_EXAMPLE_MODELS.find_hf_info(model_id)
     model_info.check_transformers_version(on_fail="skip")
 
@@ -266,13 +276,8 @@ def _test_cp_gsm8k(
             "Skipping multi-node pipeline parallel test for "
             "multiprocessing distributed backend"
         )
-    if multi_node_only and not VLLM_MULTI_NODE:
+    if test_options.multi_node_only and not VLLM_MULTI_NODE:
         pytest.skip("Not in multi-node setting")
-    if (
-        dcp_comm_backend == "flashinfer_a2a_fused"
-        and not has_flashinfer_dcp_a2a_lse_reduce()
-    ):
-        pytest.skip("Needs FlashInfer >= 0.7.6.")
 
     server_args = [
         # use half precision for speed and memory savings in CI environment
@@ -306,17 +311,12 @@ def _test_cp_gsm8k(
             str(pp_size),
             "--decode-context-parallel-size",
             str(dcp_size),
-            "--dcp-kv-cache-interleave-size",
+            "--cp-kv-cache-interleave-size",
             str(cp_kv_cache_interleave_size),
             "--distributed-executor-backend",
             distributed_backend,
         ]
     )
-
-    if attn_backend:
-        server_args.append(f"--attention-backend={attn_backend}")
-    if dcp_comm_backend:
-        server_args.append(f"--dcp-comm-backend={dcp_comm_backend}")
 
     with RemoteOpenAIServer(
         model_id,
@@ -346,54 +346,563 @@ def _test_cp_gsm8k(
         )
 
 
+if CP_TEXT_GENERATION_MODELS:
+
+    @pytest.mark.parametrize(
+        (
+            "model_id",
+            "parallel_setup",
+            "distributed_backend",
+            "runner",
+            "test_options",
+        ),
+        [
+            params
+            for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
+            for setting in settings
+            for params in setting.iter_params(model_id)
+            if model_id in CP_TEST_MODELS
+        ],
+    )
+    @create_new_process_for_each_test()
+    def test_cp_generation(
+        model_id: str,
+        parallel_setup: ParallelSetup,
+        distributed_backend: str,
+        runner: RunnerOption,
+        test_options: CPTestOptions,
+        num_gpus_available,
+    ):
+        if current_platform.is_xpu():
+            pass
+        elif (
+            model_id == "deepseek-ai/DeepSeek-V2-Lite-Chat"
+            and torch.cuda.get_device_capability() < (9, 0)
+        ):
+            pytest.skip(reason="MLA+DCP requires compute capability of 9.0 or higher")
+        elif (
+            model_id == "Qwen/Qwen2.5-1.5B-Instruct"
+            and torch.cuda.get_device_capability() != (9, 0)
+        ):
+            pytest.skip(reason="GQA+DCP currently requires compute capability of 9.0")
+
+        _test_cp_gsm8k(
+            model_id,
+            parallel_setup,
+            distributed_backend,
+            runner,
+            test_options,
+            num_gpus_available,
+            method="generate",
+            is_multimodal=False,
+        )
+
+
+def _cp_generate(
+    llm: LLM, prompts: list[TokensPrompt], *, cached: int | None = None
+) -> list[TokensTextLogprobs]:
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = llm.generate(prompts, params, use_tqdm=False)
+    outputs = []
+    for prompt, result in zip(prompts, results, strict=True):
+        assert result.prompt_token_ids == prompt["prompt_token_ids"]
+        if cached is not None:
+            assert result.num_cached_tokens == cached
+        (output,) = result.outputs
+        assert len(output.token_ids) == params.max_tokens
+        assert output.logprobs is not None
+        for token, step in zip(output.token_ids, output.logprobs, strict=True):
+            assert token in step and len(step) >= 5
+            assert all(math.isfinite(lp.logprob) for lp in step.values())
+        outputs.append((list(output.token_ids), output.text, output.logprobs))
+    return outputs
+
+
+def _compare_cp_outputs(
+    reference: list[TokensTextLogprobs], actual: list[TokensTextLogprobs], dcp_size: int
+):
+    name = f"DCP={dcp_size}"
+    check_logprobs_close(
+        outputs_0_lst=reference, outputs_1_lst=actual, name_0="DCP=1", name_1=name
+    )
+    # Bound drift over shared contexts separately for each request.
+    for ref, out in zip(reference, actual, strict=True):
+        check_logprobs_shift(
+            outputs_0_lst=[ref],
+            outputs_1_lst=[out],
+            name_0="DCP=1",
+            name_1=name,
+            num_logprobs=5,
+            max_mean_shift=0.1,
+            max_shift=0.5,
+        )
+
+
+def _natural_cp_prompts(model_id: str, lengths: tuple[int, ...]) -> list[TokensPrompt]:
+    """Build exact-length natural-text prompts so BF16 logits stay peaked."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    places = (
+        "Willow Park",
+        "River Street",
+        "Holly Hill",
+        "Cedar Lane",
+        "Oak Meadow",
+        "Spring Garden",
+        "North Point",
+        "Mill Road",
+    )
+    times = (
+        "Monday morning",
+        "Tuesday evening",
+        "Wednesday afternoon",
+        "Thursday morning",
+        "Friday afternoon",
+        "Saturday evening",
+    )
+    specs = (
+        (
+            "Once a harbor lamp guided ships home.",
+            "the visibility of the harbor lamp",
+            1,
+            "…\n\nOnce a harbor",
+        ),
+        (
+            "Long ago, the library opened early.",
+            "the use of the reading room",
+            2,
+            "…\n\nLong ago, the",
+        ),
+        (
+            "The water department checks well water monthly.",
+            "the quality of drinking water",
+            3,
+            "…\n\nThe water department",
+        ),
+    )
+    prompts = []
+    for num_tokens, (intro, subject, start, ending) in zip(lengths, specs, strict=True):
+        parts = [intro, " "]
+        for i in range(48):
+            location = places[(start + i) % len(places)]
+            when = times[(i // len(places) + i) % len(times)]
+            parts.append(
+                f"On {when}, our team visited {location} to study {subject}. "
+                f"We took notes at {i + 2} locations and compared the results "
+                "with the observations made during our previous visit. "
+            )
+        body = encode("".join(parts))
+        tail = encode(ending)
+        use_tail = tail if len(encode(intro)) + len(tail) <= num_tokens else []
+        ids = body[: num_tokens - len(use_tail)] + use_tail
+        assert len(ids) == num_tokens
+        prompts.append(TokensPrompt(prompt_token_ids=ids))
+    return prompts
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="Four-GPU GQA and MLA comparison on Hopper",
+)
 @pytest.mark.parametrize(
-    (
-        "model_id",
-        "parallel_setup",
-        "distributed_backend",
-        "runner",
-        "test_options",
-    ),
+    "model_id,setup,options",
     [
-        params
-        for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
+        pytest.param(
+            model_id,
+            setup,
+            opts,
+            id=f"{model_id}-{opts.attn_backend}-dcp{setup.dcp_size}",
+        )
+        for model_id, settings in CUDA_CP_GENERATION_MODELS.items()
         for setting in settings
-        for params in setting.iter_params(model_id)
-        if model_id in CP_TEST_MODELS
+        for _, setup, _, _, opts in setting.iter_params(model_id)
     ],
 )
-@create_new_process_for_each_test()
-def test_cp_generation(
+@multi_gpu_test(num_gpus=4)
+def test_cuda_cp_generation_short(
+    vllm_runner,
+    monkeypatch,
     model_id: str,
-    parallel_setup: ParallelSetup,
-    distributed_backend: str,
-    runner: RunnerOption,
-    test_options: CPTestOptions,
-    num_gpus_available,
+    setup: ParallelSetup,
+    options: CPTestOptions,
 ):
-    if current_platform.is_xpu():
-        pass
-    elif (
-        model_id == "deepseek-ai/DeepSeek-V2-Lite-Chat"
-        and torch.cuda.get_device_capability() < (9, 0)
+    """Compare CUDA backends with the same TP layout and DCP off."""
+    if (
+        options.dcp_comm_backend == "flashinfer_a2a_fused"
+        and not has_flashinfer_dcp_a2a_lse_reduce()
     ):
-        pytest.skip(reason="MLA+DCP requires compute capability of 9.0 or higher")
-    elif (
-        model_id == "Qwen/Qwen2.5-1.5B-Instruct"
-        and torch.cuda.get_device_capability() != (9, 0)
-    ):
-        pytest.skip(reason="GQA+DCP currently requires compute capability of 9.0")
-
-    _test_cp_gsm8k(
-        model_id,
-        parallel_setup,
-        distributed_backend,
-        runner,
-        test_options,
-        num_gpus_available,
-        method="generate",
-        is_multimodal=False,
+        pytest.skip("Needs FlashInfer >= 0.7.6.")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    interleave = setup.cp_kv_cache_interleave_size
+    prompts = _natural_cp_prompts(
+        model_id, (max(1, interleave - 1), interleave + 1, 513)
     )
+    outputs = []
+    for dcp_size in (1, setup.dcp_size):
+        with vllm_runner(
+            model_id,
+            dtype="bfloat16",
+            tensor_parallel_size=setup.tp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            block_size=64 if options.attn_backend == "FLASHMLA" else 16,
+            attention_config={"backend": options.attn_backend},
+            enable_flashinfer_autotune=False,
+            dcp_comm_backend=options.dcp_comm_backend,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            enable_prefix_caching=False,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=256,
+            max_num_seqs=4,
+            max_model_len=1024,
+        ) as runner:
+            parallel = runner.llm.llm_engine.vllm_config.parallel_config
+            assert parallel.decode_context_parallel_size == dcp_size
+            assert parallel.cp_kv_cache_interleave_size == interleave
+            outputs.append(_cp_generate(runner.llm, prompts))
+    _compare_cp_outputs(outputs[0], outputs[1], setup.dcp_size)
+
+
+PCP_ROUTED_EXPERTS_MAX_TOKENS = 8
+# The short prompt decodes while the long prompt is still prefilling.
+PCP_ROUTED_EXPERTS_PROMPT_TOKENS = (1000, 40)
+
+
+def _collect_pcp_routing_rows(
+    vllm_runner, tp_size: int, pcp_size: int, enable_ep: bool
+) -> list[tuple[np.ndarray, list[int]]]:
+    """Return the cold rows and sampled tokens of each prompt after checking
+    prefix-cache and CPU-reload rows."""
+    model_info = HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL)
+    params = SamplingParams(
+        temperature=0, max_tokens=PCP_ROUTED_EXPERTS_MAX_TOKENS, ignore_eos=True
+    )
+    rng = np.random.default_rng(0)
+    prompts = [
+        _random_prompt(rng, num_tokens)
+        for num_tokens in PCP_ROUTED_EXPERTS_PROMPT_TOKENS
+    ]
+    with vllm_runner(
+        ROUTED_EXPERTS_MODEL,
+        trust_remote_code=model_info.trust_remote_code,
+        dtype="bfloat16",
+        max_model_len=2048,
+        block_size=64,
+        tensor_parallel_size=tp_size,
+        distributed_executor_backend="mp",
+        prefill_context_parallel_size=pcp_size,
+        enable_expert_parallel=enable_ep,
+        # Decodes replay FULL CUDA graphs; prefills run PIECEWISE.
+        enforce_eager=False,
+        compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"},
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=256,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+        num_gpu_blocks_override=64,
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 4 << 30},
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+
+        def generate(
+            prompts: list[TokensPrompt],
+        ) -> list[tuple[np.ndarray, list[int], int]]:
+            outputs = llm.generate(prompts, params, use_tqdm=False)
+            rows = []
+            for prompt, output in zip(prompts, outputs, strict=True):
+                prompt_rows = output.outputs[0].routed_experts
+                assert prompt_rows is not None
+                assert prompt_rows.dtype == np.uint8
+                num_tokens = (
+                    len(prompt["prompt_token_ids"]) + PCP_ROUTED_EXPERTS_MAX_TOKENS - 1
+                )
+                assert prompt_rows.shape[0] == num_tokens
+                assert prompt_rows.max() < NUM_ROUTED_EXPERTS
+                assert not prompt_rows[:, :FIRST_MOE_LAYER].any()
+                token_ids = list(output.outputs[0].token_ids)
+                rows.append((prompt_rows, token_ids, output.num_cached_tokens or 0))
+            return rows
+
+        cold = [(rows, token_ids) for rows, token_ids, _ in generate(prompts)]
+        cold_rows = cold[0][0]
+
+        ((gpu_rows, _, num_cached),) = generate(prompts[:1])
+        assert num_cached > 0, "Expected a GPU prefix-cache hit"
+        np.testing.assert_array_equal(
+            gpu_rows[:num_cached],
+            cold_rows[:num_cached],
+            err_msg=f"Rows changed within the {num_cached}-token GPU hit",
+        )
+
+        # The AuxOutput connector retains rows for twice the GPU block count
+        # with a KV connector: 1.5x the GPU cache evicts the prompt from the
+        # GPU and keeps its rows. Prefix-cache resets would drop the rows.
+        cache_config = llm.llm_engine.vllm_config.cache_config
+        assert cache_config.num_gpu_blocks is not None
+        gpu_tokens = cache_config.num_gpu_blocks * cache_config.block_size
+        num_fillers = -(-int(gpu_tokens * 1.5) // ROUTED_EXPERTS_FILLER_TOKENS)
+        llm.generate(
+            [
+                _random_prompt(rng, ROUTED_EXPERTS_FILLER_TOKENS)
+                for _ in range(num_fillers)
+            ],
+            SamplingParams(max_tokens=1),
+            use_tqdm=False,
+        )
+        deadline = time.monotonic() + 30
+        while _offload_metric(llm, MetricName.PENDING_STORE_BLOCKS, Gauge):
+            assert time.monotonic() < deadline, "CPU stores did not finish"
+            llm.generate(
+                [TokensPrompt(prompt_token_ids=[1000])], params, use_tqdm=False
+            )
+
+        loaded_before = _loaded_cpu_blocks(llm)
+        ((cpu_rows, _, num_cached),) = generate(prompts[:1])
+        assert _loaded_cpu_blocks(llm) > loaded_before, "Expected a CPU KV reload"
+        assert num_cached > 0
+        np.testing.assert_array_equal(
+            cpu_rows[:num_cached],
+            cold_rows[:num_cached],
+            err_msg=f"Rows changed within the {num_cached}-token CPU reload",
+        )
+    return cold
+
+
+@pytest.mark.skipif(
+    VLLM_MULTI_NODE, reason="Routed-expert replay uses a single-node engine"
+)
+@pytest.mark.parametrize("enable_ep", [False, True], ids=["no-ep", "ep"])
+@pytest.mark.parametrize(
+    "tp_size",
+    [
+        pytest.param(1, marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(2, marks=multi_gpu_marks(num_gpus=4)),
+    ],
+)
+def test_pcp_routed_experts_match_tp(vllm_runner, tp_size, enable_ep, monkeypatch):
+    """Match cached routing rows and compare cold rows under PCP."""
+    if not (current_platform.is_cuda() and current_platform.has_device_capability(90)):
+        pytest.skip("MLA+PCP requires CUDA compute capability 9.0 or higher")
+    HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL).check_available_online(
+        on_fail="skip"
+    )
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    envs.disable_envs_cache()
+
+    pcp_size = 2
+    tp_rows = _collect_pcp_routing_rows(
+        vllm_runner, tp_size=tp_size * pcp_size, pcp_size=1, enable_ep=enable_ep
+    )
+    pcp_rows = _collect_pcp_routing_rows(
+        vllm_runner, tp_size=tp_size, pcp_size=pcp_size, enable_ep=enable_ep
+    )
+
+    # PCP changes the attention reduction order, so a near-tied expert may
+    # flip, and a near-tied greedy token may too. Compare rows up to the first
+    # sampled token that differs: later rows route a different context. A row
+    # shifted by one token shares far fewer experts.
+    for (tp_prompt_rows, tp_tokens), (pcp_prompt_rows, pcp_tokens), prompt_len in zip(
+        tp_rows, pcp_rows, PCP_ROUTED_EXPERTS_PROMPT_TOKENS, strict=True
+    ):
+        num_same_tokens = next(
+            (i for i, (a, b) in enumerate(zip(tp_tokens, pcp_tokens)) if a != b),
+            PCP_ROUTED_EXPERTS_MAX_TOKENS,
+        )
+        # The row of sampled token i routes the next forward, so rows up to
+        # the first differing token share the same context.
+        num_rows = prompt_len + num_same_tokens
+        tp_moe = tp_prompt_rows[:num_rows, FIRST_MOE_LAYER:]
+        pcp_moe = pcp_prompt_rows[:num_rows, FIRST_MOE_LAYER:]
+        overlap = _topk_overlap(pcp_moe, tp_moe)
+        shifted = _topk_overlap(pcp_moe[1:], tp_moe[:-1])
+        assert overlap.mean() >= 0.9, f"{overlap.mean()=}"
+        assert overlap.mean(axis=-1).min() >= 0.5, f"{overlap.mean(axis=-1).min()=}"
+        assert shifted.mean() < 0.8 * overlap.mean(), f"{shifted.mean()=}"
+
+
+@pytest.fixture
+def sparse_pcp_args(monkeypatch):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    envs.disable_envs_cache()
+    return dict(
+        prefill_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+        disable_log_stats=False,
+        max_model_len=1536,
+        max_num_batched_tokens=256,
+        max_num_seqs=8,
+        block_size=64,
+        num_gpu_blocks_override=32,
+        kv_cache_dtype="fp8_ds_mla",
+        attention_config={"backend": "FLASHMLA_SPARSE"},
+        kernel_config={
+            "enable_jit_warmup": False,
+            "enable_flashinfer_autotune": False,
+        },
+    )
+
+
+@pytest.mark.skipif(
+    VLLM_MULTI_NODE or not current_platform.is_device_capability_family(100),
+    reason="The sparse MLA replay fixture uses single-node Blackwell GPUs.",
+)
+@multi_gpu_test(num_gpus=2)
+def test_pcp_dcp_routed_expert_objects_with_cpu_offloading(
+    vllm_runner, shardq_checkpoint, sparse_pcp_args, tmp_path, monkeypatch
+):
+    """Read exact PCP+DCP routing rows from objects after both cache paths."""
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0")
+    rng = np.random.default_rng(0)
+
+    def prompt(length):
+        return TokensPrompt(prompt_token_ids=rng.integers(2, 1024, length).tolist())
+
+    prompts = [prompt(1025), prompt(33)]
+    params = SamplingParams(
+        temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
+    )
+    store = FileObjectStore.create(str(tmp_path))
+    with vllm_runner(
+        shardq_checkpoint,
+        **sparse_pcp_args,
+        decode_context_parallel_size=2,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+        },
+        kv_offloading_size=0.25,
+        aux_output_config={
+            "object_key_prefix": "pcp-replay",
+            "object_store": f"{FileObjectStore.__module__}.FileObjectStore",
+            "object_store_extra_config": {"directory": str(tmp_path)},
+        },
+    ) as runner:
+        llm = runner.get_llm()
+        kv_transfer = llm.llm_engine.vllm_config.kv_transfer_config
+        assert kv_transfer.kv_connector == "OffloadingConnector"
+
+        def generate(requests):
+            results = []
+            for request, output in zip(
+                requests, llm.generate(requests, params, use_tqdm=False), strict=True
+            ):
+                completion = output.outputs[0]
+                assert completion.aux_objects
+                parts = []
+                position = 0
+                for key, start, end in completion.aux_objects:
+                    assert start == position
+                    part = read_aux_rows(store, [key], "routed_experts", timeout_s=30)
+                    assert len(part) >= end - start > 0
+                    parts.append(part[: end - start])
+                    position = end
+                rows = np.concatenate(parts)
+                assert rows.shape == (len(request["prompt_token_ids"]) + 3, 2, 2)
+                assert rows.dtype == np.uint8
+                assert rows.max() < 4
+                assert not rows[:, 0].any()
+                results.append((rows, output.num_cached_tokens or 0))
+            return results
+
+        cold, _ = generate(prompts)[0]
+        external_hit_metric = "vllm:external_prefix_cache_hits"
+        external_before = _offload_metric(llm, external_hit_metric, Counter)
+        ((gpu_rows, cached),) = generate(prompts[:1])
+        assert cached > 0
+        assert _offload_metric(llm, external_hit_metric, Counter) == external_before
+        np.testing.assert_array_equal(gpu_rows[:cached], cold[:cached])
+
+        llm.generate(
+            [prompt(1024) for _ in range(8)],
+            SamplingParams(max_tokens=1, detokenize=False),
+            use_tqdm=False,
+        )
+        deadline = time.monotonic() + 30
+        while not _offload_metric(llm, "vllm:kv_offload_store_bytes", Counter):
+            assert time.monotonic() < deadline, "CPU stores did not finish"
+            llm.generate([prompt(33)], params, use_tqdm=False)
+
+        load_metric = "vllm:kv_offload_load_bytes"
+        loaded_before = _offload_metric(llm, load_metric, Counter)
+        ((cpu_rows, cached),) = generate(prompts[:1])
+        assert cached > 0
+        assert _offload_metric(llm, external_hit_metric, Counter) > external_before
+        assert _offload_metric(llm, load_metric, Counter) > loaded_before
+        np.testing.assert_array_equal(cpu_rows[:cached], cold[:cached])
+
+
+@pytest.fixture
+def pcp_mtp_checkpoint(shardq_mtp_checkpoint, tmp_path):
+    # Give both heads the same greedy prediction while keeping the seeded MoE
+    # weights, so this test exercises accepted drafts on every run.
+    source = Path(shardq_mtp_checkpoint)
+    weights = load_file(source / "model.safetensors")
+    for name in ("lm_head.weight", "model.layers.2.shared_head.head.weight"):
+        weights[name] = torch.zeros_like(weights[name])
+    save_file(weights, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    (tmp_path / "config.json").write_bytes((source / "config.json").read_bytes())
+    return str(tmp_path)
+
+
+@pytest.mark.skipif(
+    VLLM_MULTI_NODE or not current_platform.is_device_capability_family(100),
+    reason="The sparse MLA replay fixture uses single-node Blackwell GPUs.",
+)
+@multi_gpu_test(num_gpus=2)
+def test_pcp_routed_expert_replay_with_mtp(
+    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args
+):
+    """Keep PCP routing rows aligned with accepted MTP tokens on replay."""
+    prompt = TokensPrompt(prompt_token_ids=[2 + i % 997 for i in range(1025)])
+    params = SamplingParams(
+        temperature=0, max_tokens=16, ignore_eos=True, detokenize=False
+    )
+    with vllm_runner(
+        pcp_mtp_checkpoint,
+        **sparse_pcp_args,
+        enforce_eager=True,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "index_share_for_mtp_iteration": True,
+        },
+    ) as runner:
+        llm = runner.get_llm()
+        accepted_metric = "vllm:spec_decode_num_accepted_tokens"
+        accepted_before = _offload_metric(llm, accepted_metric, Counter)
+        (cold,) = llm.generate([prompt], params, use_tqdm=False)
+        accepted = _offload_metric(llm, accepted_metric, Counter) - accepted_before
+        drafts = _offload_metric(llm, "vllm:spec_decode_num_draft_tokens", Counter)
+        assert accepted > 0, f"MTP accepted no tokens from {drafts} drafts"
+        cold_rows = cold.outputs[0].routed_experts
+        assert cold_rows is not None
+        assert cold_rows.shape == (1025 + 16 - 1, 2, 2)
+        assert cold_rows.dtype == np.uint8 and cold_rows.max() < 4
+
+        (replay,) = llm.generate([prompt], params, use_tqdm=False)
+        replay_rows = replay.outputs[0].routed_experts
+        assert replay_rows is not None and replay_rows.shape == cold_rows.shape
+        cached = replay.num_cached_tokens or 0
+        assert cached > 0
+        np.testing.assert_array_equal(replay_rows[:cached], cold_rows[:cached])
 
 
 def _mooncake_control_port() -> int:
@@ -1063,3 +1572,220 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
             name_0="tp",
             name_1=name,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Canonical DCP secondary-tier KV offload test requires CUDA",
+)
+@pytest.mark.parametrize("family", ["gqa", "mla"])
+@create_new_process_for_each_test()
+def test_canonical_dcp_secondary_tier_cross_topology_reuse(
+    vllm_runner,
+    tmp_path,
+    num_gpus_available,
+    family: Literal["gqa", "mla"],
+):
+    """Persist canonical KV under (TP=2, DCP=2) and reload across topologies."""
+    from safetensors.torch import save_file
+    from transformers import (
+        DeepseekV2Config,
+        DeepseekV2ForCausalLM,
+        LlamaConfig,
+        LlamaForCausalLM,
+    )
+
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    model_dir = tmp_path / f"{family}_model"
+    model_dir.mkdir()
+    vocab_size = 256
+    if family == "gqa":
+        config = LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            vocab_size=vocab_size,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            max_position_embeddings=1024,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = LlamaForCausalLM(config).to(torch.bfloat16)
+        writer_topo = (2, 2, 16, 2)  # (tp, dcp, block_size, interleave) -> 32 logical
+        reader_topo = (1, 1, 32, 1)  # cross-TP, cross-DCP, and cross-interleave
+    else:
+        config = DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            vocab_size=vocab_size,
+            hidden_size=512,
+            intermediate_size=1024,
+            moe_intermediate_size=256,
+            num_hidden_layers=2,
+            first_k_dense_replace=2,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=512,
+            q_lora_rank=None,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            max_position_embeddings=2048,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = DeepseekV2ForCausalLM(config).to(torch.bfloat16)
+        writer_topo = (2, 2, 64, 1)  # replicated_layout=False -> 128 logical
+        reader_topo = (2, 1, 128, 1)  # replicated_layout=True on mp -> 128 logical
+
+    config.save_pretrained(model_dir)
+    save_file(hf_model.state_dict(), model_dir / "model.safetensors")
+    del hf_model
+
+    logical_block_size = writer_topo[2] * writer_topo[1]
+    assert logical_block_size == reader_topo[2] * reader_topo[1]
+    num_prefix_chunks = 3
+    rng = np.random.default_rng(74558)
+    prefix = rng.integers(
+        16, vocab_size, size=num_prefix_chunks * logical_block_size
+    ).tolist()
+    tail = [9, 11, 13]
+    prompt = TokensPrompt(prompt_token_ids=prefix + tail)
+    sampling_params = SamplingParams(
+        temperature=0,
+        max_tokens=6,
+        ignore_eos=True,
+        logprobs=vocab_size,
+    )
+
+    def _transfer_config(root_dir) -> KVTransferConfig:
+        return KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 64 << 20,
+                "spec_name": "TieringOffloadingSpec",
+                "canonical_layout": True,
+                "secondary_tiers": [{"type": "fs", "root_dir": str(root_dir)}],
+            },
+        )
+
+    def _extract_tokens_and_logprobs(req_output) -> tuple[list[int], torch.Tensor]:
+        out = req_output.outputs[0]
+        assert out.logprobs is not None
+        vec = torch.tensor(
+            [[step[tok].logprob for tok in range(vocab_size)] for step in out.logprobs],
+            dtype=torch.float32,
+        )
+        return list(out.token_ids), vec
+
+    def _run_once(
+        topo: tuple[int, int, int, int],
+        fs_root,
+        *,
+        wait_for_fs_chunks: int = 0,
+    ) -> tuple[int, float, list[int], torch.Tensor]:
+        tp_size, dcp_size, block_size, interleave = topo
+        with vllm_runner(
+            str(model_dir),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=tp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            distributed_executor_backend="mp",
+            block_size=block_size,
+            max_model_len=1024,
+            max_logprobs=vocab_size,
+            logprobs_mode="raw_logprobs",
+            max_num_seqs=2,
+            max_num_batched_tokens=1024,
+            kv_cache_memory_bytes=64 << 20,
+            enable_prefix_caching=True,
+            enforce_eager=True,
+            disable_log_stats=False,
+            kv_transfer_config=_transfer_config(fs_root),
+        ) as runner:
+            llm = runner.llm
+            before_ext = _offload_metric(
+                llm, "vllm:external_prefix_cache_hits", Counter
+            )
+            [res] = llm.generate([prompt], sampling_params, use_tqdm=False)
+            ext_hits = (
+                _offload_metric(llm, "vllm:external_prefix_cache_hits", Counter)
+                - before_ext
+            )
+            if wait_for_fs_chunks > 0:
+                dummy_prompt = [TokensPrompt(prompt_token_ids=[5])]
+                dummy_params = SamplingParams(max_tokens=1)
+                deadline = time.monotonic() + 30.0
+                while sum(1 for _ in fs_root.rglob("*.bin")) < wait_for_fs_chunks:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for {wait_for_fs_chunks} FS chunks "
+                            f"in {fs_root}"
+                        )
+                    llm.generate(dummy_prompt, dummy_params, use_tqdm=False)
+                    time.sleep(0.05)
+            toks, lps = _extract_tokens_and_logprobs(res)
+            assert res.num_cached_tokens is not None
+            return res.num_cached_tokens, ext_hits, toks, lps
+
+    # 1. Cold reader baseline on an isolated empty directory.
+    cold_cached, cold_ext, cold_tokens, cold_logprobs = _run_once(
+        reader_topo, tmp_path / "cold_fs"
+    )
+    assert cold_cached == 0
+    assert cold_ext == 0
+
+    # 2. Writer persists canonical v3 chunks under (TP=2, DCP=2).
+    shared_fs = tmp_path / "shared_fs"
+    writer_cached, _, _, _ = _run_once(
+        writer_topo, shared_fs, wait_for_fs_chunks=num_prefix_chunks
+    )
+    assert writer_cached == 0
+    bin_files = sorted(shared_fs.rglob("*.bin"))
+    assert len(bin_files) == num_prefix_chunks
+    config_files = sorted(shared_fs.rglob("config.json"))
+    assert len(config_files) == 1
+    persisted_cfg = json.loads(config_files[0].read_text())
+    assert str(persisted_cfg["canonical_format"]).startswith("v3-")
+    assert persisted_cfg["tp_size"] == 1
+    assert persisted_cfg["dcp_size"] == 1
+
+    # 3. Cross-topology reader hits the persisted secondary-tier chunks.
+    warm_cached, warm_ext, warm_tokens, warm_logprobs = _run_once(
+        reader_topo, shared_fs
+    )
+    assert warm_cached == len(prefix)
+    assert warm_ext == len(prefix)
+    assert warm_tokens == cold_tokens
+    torch.testing.assert_close(warm_logprobs, cold_logprobs, atol=5e-2, rtol=5e-2)
+
+    # 4. Fault injection: corrupt persisted KV bytes in place (keeping exact
+    # file sizes so short-read unlinking does not trigger) and confirm a fresh
+    # reader consumes the corrupted disk KV rather than recomputing prefill.
+    pattern = b"\x00\x41\x00\xc1"  # finite BF16 (+8.0, -8.0)
+    for bin_path in bin_files:
+        raw = bytearray(bin_path.read_bytes())
+        start = (len(raw) // 4) & ~3
+        end = ((3 * len(raw)) // 4) & ~3
+        span = end - start
+        assert span >= len(pattern)
+        raw[start:end] = (pattern * (span // len(pattern) + 1))[:span]
+        bin_path.write_bytes(raw)
+
+    corrupt_cached, corrupt_ext, _, corrupt_logprobs = _run_once(reader_topo, shared_fs)
+    assert corrupt_cached == len(prefix)
+    assert corrupt_ext == len(prefix)
+    max_logprob_shift = (corrupt_logprobs - warm_logprobs).abs().max().item()
+    assert max_logprob_shift > 0.1, (
+        "Expected corrupted disk KV to perturb reader logprobs, "
+        f"got {max_logprob_shift}"
+    )

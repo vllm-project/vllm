@@ -281,12 +281,21 @@ class ExtensibleTensor:
                 f"max_num_bytes ({max_num_bytes})."
             )
 
+        accelerator = torch.accelerator.current_accelerator()
+        if accelerator is None:
+            raise ValueError(
+                f"ExtensibleTensor requires an accelerator device, got {device}."
+            )
         if device is None:
             device = torch.accelerator.current_device_index()
-        dev = device if isinstance(device, torch.device) else torch.device(device)
-        if dev.type not in ("cuda", "xpu"):
+        dev = (
+            torch.device(accelerator.type, device)
+            if isinstance(device, int)
+            else torch.device(device)
+        )
+        if dev.type != accelerator.type:
             raise ValueError(
-                f"ExtensibleTensor requires a cuda or xpu device, got {dev}."
+                f"ExtensibleTensor requires a {accelerator.type} device, got {dev}."
             )
         self._device_type: str = dev.type
         self._device_index: int = (

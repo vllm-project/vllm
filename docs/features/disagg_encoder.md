@@ -348,7 +348,7 @@ vllm serve Qwen/Qwen2.5-VL-3B-Instruct --ec-transfer-config '{
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
 - If the GPU evicts an embedding while its local CPU save is in flight, the scheduler can process tokens before the image. It retries the image on subsequent steps and reloads the embedding once the worker reports completion. A missing or invalidated CPU entry still allows local encoding.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
-- The region is unlinked from `/dev/shm` in `shutdown()`.
+- The region is unlinked from `/dev/shm` in `shutdown()`. Ray kills workers without calling `shutdown()`, so with Ray the scheduler unlinks the region as soon as it has mapped it. Existing mappings stay valid until the processes exit.
 
 ### Usage With P2P NIXL
 
@@ -518,7 +518,7 @@ See the [protocol](#protocol) for timeout and retry behavior.
 ### Limitations
 
 - A producer can evict an embedding before the consumer requests it. The consumer detects this through `NACK_MISSING`.
-- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually. With Ray, this only happens before the scheduler maps the region, or on nodes that do not run the scheduler.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
 - If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.
@@ -646,7 +646,7 @@ Producer and consumer must use the same `mooncake_protocol`.
 | --------- | ------- | --------- | ------- |
 | `mooncake_protocol` | `ec_connector_extra_config` | `rdma` | Set `tcp` when no verbs device is available. With TCP, also export `MC_FORCE_TCP=1`. |
 | `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | ZMQ control host and base port. Each PCP/TP shard on the first pipeline stage listens on `ec_port + (dp_index * pcp_size + pcp_rank) * tp_size + tp_rank`. |
-| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, proactive eviction makes slots reusable after the requests using them finish, subject to outstanding pushes needed by waiting requests. |
+| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Size in bytes of each registered transfer buffer (receive arena on consumers, staging pool on producers). On `ec_consumer` and `ec_both`, proactive eviction makes receive slots reusable after the requests using them finish, subject to outstanding pushes needed by waiting requests and in-flight outbound pushes. |
 | `control_timeout_s` | `ec_connector_extra_config` | `30` | Reservation RPC timeout. |
 | `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. Requests without `ec_transfer_params` do not wait and are encoded locally. |
 | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |
@@ -657,10 +657,15 @@ Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
 followed by one image needs just one entry for the image. Token-level EPD
 still uses the full feature index for `transfer_id_prefix` (index 1 here).
 
-If the producer limits a modality to zero items, its embeddings still count
-as media in `ec_items`, but the producer skips the push. Send these embeddings
-directly to the consumer without `ec_transfer_params`. Otherwise, the consumer
-waits for the missing push until `push_wait_timeout_s` expires.
+If the producer limits a modality to zero items, it skips the push for that
+modality. Send the full embedding tensors directly to the consumer. If all
+items are local, omit `ec_transfer_params`.
+
+For mixed requests, list only remote items in `ec_items` and include both
+`mm_hash` and `transfer_id` for each entry. Items with only placeholder
+metadata still require a remote embedding. Listing a local item for which
+the producer skips the push can cause the consumer to wait until
+`push_wait_timeout_s` expires.
 
 ### 1E + 1P + 1D
 

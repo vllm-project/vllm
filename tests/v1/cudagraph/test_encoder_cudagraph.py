@@ -1915,6 +1915,7 @@ class TestFlashInferCuSeqlensPadding:
         from vllm.model_executor.models.qwen3_vl import (
             Qwen3VLForConditionalGeneration,
         )
+        from vllm.models.kimi_k3.nvidia.model import KimiK3ForConditionalGeneration
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         backend = (
@@ -1922,13 +1923,17 @@ class TestFlashInferCuSeqlensPadding:
             if flashinfer
             else AttentionBackendEnum.FLASH_ATTN
         )
-        if model == "kimi_k25":
-            cls = KimiK25ForConditionalGeneration
+        if model.startswith("kimi"):
+            cls = {
+                "kimi_k25": KimiK25ForConditionalGeneration,
+                "kimi_k3": KimiK3ForConditionalGeneration,
+            }[model]
             attn = SimpleNamespace(attn_backend=backend)
             encoder = SimpleNamespace(blocks=[SimpleNamespace(attn=attn)])
             stub = SimpleNamespace(
                 vision_tower=SimpleNamespace(encoder=encoder),
                 config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=8)),
+                hidden_size=8,
             )
         else:
             cls = {
@@ -1960,7 +1965,7 @@ class TestFlashInferCuSeqlensPadding:
         [
             *(
                 (m, fi)
-                for m in ("qwen3_vl", "glm4v", "kimi_k25")
+                for m in ("qwen3_vl", "glm4v", "kimi_k25", "kimi_k3")
                 for fi in (True, False)
             ),
             ("qwen2_vl", False),  # no FlashInfer ViT path
@@ -2269,6 +2274,9 @@ class TestKimiVLCaptureMaxSeqlen:
                 vision_config=SimpleNamespace(merge_kernel_size=(2, 2), patch_size=14)
             ),
             vision_tower=SimpleNamespace(
+                patch_embed=SimpleNamespace(
+                    input_norm=SimpleNamespace(input_dtype=None)
+                ),
                 encoder=SimpleNamespace(
                     rope_2d=SimpleNamespace(max_height=512, max_width=512)
                 ),

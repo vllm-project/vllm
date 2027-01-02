@@ -73,10 +73,10 @@ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     is_hip_gdn_supported,
 )
 from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER_LEN
+from vllm.model_executor.layers.mamba.ops.replayssm_plan import maybe_plan_replay_decode
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -1199,8 +1199,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
-        # Triton plans each decode step in one layer per cache group.
-        self._plans_replayssm_decode = True
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1236,6 +1234,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
         num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+        logical_window = self.replayssm_buffer_len
+        assert logical_window is not None
 
         def materialize(num_reqs: int) -> None:
             gdn_replayssm_materialize(
@@ -1249,6 +1249,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
                 ring_buffer_len=ring_buffer_len,
+                logical_window=logical_window,
             )
 
         return materialize
@@ -1744,6 +1745,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         qkvz_input: QuantizedActivation | None = None,
+        *,
+        output_projection: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass with three parts:
         1. Input projection
@@ -1752,6 +1755,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
+        `output_projection` replaces the BF16 projection after fused gated norm.
         """
         num_tokens = hidden_states.size(0)
         # ============================================================
@@ -1795,6 +1799,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out,
                 layer_name=_encode_layer_name(self.prefix),
             )
+            if output_projection is not None:
+                return output_projection(core_attn_out.flatten(-2))
             output, _ = self.out_proj(core_attn_out.flatten(-2))
             return output
 
@@ -1857,12 +1863,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 norm_before_gate=self.norm.norm_before_gate,
                 activation=self.norm.activation,
             )
+            if output_projection is not None:
+                assert isinstance(out_proj_input, torch.Tensor)
+                return output_projection(out_proj_input)
             output, _ = self.out_proj(out_proj_input)
             return output
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
+        assert output_projection is None
         return self._output_projection(core_attn_out, z)
 
     def forward_xpu(
@@ -2752,6 +2762,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             kv_cache = self.kv_cache
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
+            tracker = self._replayssm_tracker
             gdn_replayssm_verify(
                 mixed_qkv_spec,
                 a_spec,
@@ -2762,8 +2773,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 kv_cache[2],
                 kv_cache[3],
                 kv_cache[4],
-                self._replayssm_ring_start,
-                self._replayssm_prev_num_accepted,
+                tracker.ring_start,
+                tracker.num_committed,
                 spec_state_indices_tensor[:num_spec_decodes, 0],
                 spec_query_start_loc[: num_spec_decodes + 1],
                 spec_out,
@@ -3431,19 +3442,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint state is rewritten only on flush. The group's planner layer
         first fills this step's `write_pos`/`is_flush` rows.
         """
-        assert attn_metadata.write_pos_d is not None
-        assert attn_metadata.is_flush_d is not None
-        if self._plans_replayssm_decode:
-            assert self.replayssm_buffer_len is not None
-            plan_replayssm_decode(
-                self._replayssm_ring_start,
-                state_indices,
-                attn_metadata.write_pos_d,
-                attn_metadata.is_flush_d,
-                buffer_len=self.replayssm_buffer_len,
-                seq_lens=attn_metadata.replayssm_seq_lens_d,
-                align_block_size=attn_metadata.replayssm_align_block_size,
-            )
+        plan = attn_metadata.replay_decode_plan
+        assert plan is not None and self.replayssm_buffer_len is not None
+        maybe_plan_replay_decode(
+            plan,
+            self._replayssm_cursor,
+            state_indices,
+            logical_window=self.replayssm_buffer_len,
+        )
         _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
@@ -3458,8 +3464,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             g_cache=g_cache,
             out=out,
             ssm_state_indices=state_indices,
-            write_pos=attn_metadata.write_pos_d,
-            is_flush=attn_metadata.is_flush_d,
+            write_pos=plan.write_pos,
+            is_flush=plan.is_flush,
             use_qk_l2norm_in_kernel=True,
         )
 
@@ -3608,24 +3614,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         out: torch.Tensor,
     ) -> None:
         from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            layer_norm_fwd,
+            rms_norm_gated_per_head,
         )
 
-        num_tokens, num_heads, head_dim = x.shape
-        assert output_gate.shape == x.shape
-        assert out.shape == x.shape
-        # A row per token, a group per head: reads the strided gate in place.
-        layer_norm_fwd(
-            x.view(num_tokens, num_heads * head_dim),
-            self.norm.weight.expand(num_heads, head_dim),
-            self.norm.bias,
+        rms_norm_gated_per_head(
+            x,
+            output_gate,
+            self.norm.weight,
             self.norm.eps,
-            z=output_gate.flatten(-2),
-            out=out.view(num_tokens, num_heads * head_dim),
-            group_size=head_dim,
-            norm_before_gate=self.norm.norm_before_gate,
-            is_rms_norm=True,
-            activation=self.norm.activation,
+            self.norm.norm_before_gate,
+            self.norm.activation,
+            bias=self.norm.bias,
+            out=out,
         )
 
     def _forward_core_fused_norm(

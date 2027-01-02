@@ -449,7 +449,11 @@ def test_resid_bitwise():
 
 @cuda
 def test_glue_bitwise():
-    d = {**check_relu2((1, 6, 129, 1024)), **check_gnorm((1, 6, 129, 1024))}
+    # Include partial tiles, scale padding and both sides of each cutoff.
+    d = check_relu2((1, 6, 129, 1024))
+    d.update(check_relu2((12, 127, 128, 129), hs=(896, 1792, 7168)))
+    d.update(check_relu2((512, 513), hs=(2048,)))
+    d.update(check_gnorm((1, 6, 129, 144, 1024, 3276, 3277)))
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
 
 

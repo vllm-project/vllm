@@ -543,17 +543,15 @@ def test_worker_rejects_mismatched_capture_profile(routing):
     [
         (4, [4, 5, 6], 6),
         (0, [0], 2),
-        (None, [], 3),
     ],
-    ids=["overlap", "gap", "unaligned-initial-capture"],
+    ids=["overlap", "gap"],
 )
 def test_logical_buffer_rejects_noncontiguous_capture(
     initial_start, initial_rows, invalid_start
 ):
     buffer = RoutedExpertsBuffer(np.dtype("uint8"), (1,), 4, 1, 4, 1)
-    if initial_start is not None:
-        rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
-        assert buffer.capture("request", initial_start, rows) == []
+    rows = np.asarray(initial_rows, dtype=np.uint8).reshape(-1, 1)
+    assert buffer.capture("request", initial_start, rows) == []
 
     with pytest.raises(AssertionError, match="not contiguous"):
         buffer.capture(
@@ -1970,18 +1968,45 @@ def test_prompt_end_offset_through_worker_and_scheduler(chunk_size, max_tokens):
         worker.close()
 
 
-def test_worker_skips_initial_partial_block():
+@pytest.mark.parametrize("num_keys", [0, 2])
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [(5, 6, 0, 1), (6, 7, 0, 1), (7, 8, 0, 1), (8, 9, 0, 1)],
+        [(5, 10, 0, 1)],
+        [(5, 7, 0, 0), (7, 10, 0, 1), (10, 11, 0, 1)],
+        [(5, 6, 0, 0), (6, 7, 0, 0), (7, 8, 0, 1), (8, 9, 0, 1)],
+        [(6, 7, 0, 0), (7, 13, 0, 1)],
+        [(5, 7, 0, 0), (7, 11, 4, 0), (7, 10, 0, 1)],
+    ],
+    ids=["decode", "one-step", "chunked", "within-block", "past-blocks", "rejected"],
+)
+def test_worker_emits_initial_partial_block(steps, num_keys):
+    """KV loaded up to mid-block: that block's rows go to the request alone."""
     worker = _make_worker(1)
-    rows = np.arange(9 * 6, dtype=_DTYPE).reshape(9, *_SHAPE)
+    rows = np.arange(13 * 6, dtype=_DTYPE).reshape(13, *_SHAPE)
+    keys = [bytes([index]) * 32 for index in range(num_keys)]
+    emit = 6
     try:
-        for start in range(5, 9):
-            emit = max(6, start)
-            step = _metadata(0, [_request_metadata("decode", start, 1, emit, [])], {})
+        for start, end, rejected, sampled in steps:
+            step = _metadata(
+                0, [_request_metadata("request", start, end - start, emit, keys)], {}
+            )
+            keys = []
             output = _process_output(
-                worker, step, rows[start : start + 1], ["decode"], np.array([0])
-            )["decode"]
-            assert output.token_start == emit
-            np.testing.assert_array_equal(output.rows, rows[emit : start + 1])
+                worker,
+                step,
+                rows[start:end],
+                ["request"],
+                np.array([rejected]),
+                np.array([sampled], dtype=np.int32),
+            )
+            if not sampled:
+                assert not output
+                continue
+            assert output["request"].token_start == emit
+            np.testing.assert_array_equal(output["request"].rows, rows[emit:end])
+            emit = max(emit, end)
     finally:
         worker.close()
 
@@ -2114,6 +2139,17 @@ def test_retained_objects_follow_max_bytes(
     assert retained_objects(vllm_config, kv_cache_config) == (expected, 8)
 
 
+@pytest.fixture
+def four_kib_offload_pages(monkeypatch):
+    """The CPU offload budgets below are sized for 4 KiB host pages; CPU offload
+    aligns chunks to `mmap.PAGESIZE`, which is 64 KiB on some aarch64 hosts."""
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+    for spec in (CPUOffloadingSpec, TieringOffloadingSpec):
+        monkeypatch.setattr(spec, "BLOCK_SIZE_ALIGNMENT", 4096)
+
+
 def _offload_test_configs(
     kv_transfer_config: KVTransferConfig,
     *,
@@ -2165,6 +2201,7 @@ def _offload_test_configs(
         cache_config=SimpleNamespace(
             enable_prefix_caching=enable_prefix_caching,
             block_size=block_size,
+            prefix_caching_hash_algo="sha256",
             prefix_cache_retention_interval=None,
             prefix_match_unit=None,
             cache_dtype="auto",
@@ -2220,6 +2257,7 @@ def _offload_test_configs(
     ],
     ids=["cpu", "cpu-blocks-per-chunk", "tiering-cpu-primary", "fs-disk-zero"],
 )
+@pytest.mark.usefixtures("four_kib_offload_pages")
 def test_retained_objects_size_for_offloading_connector_specs(
     extra_config, expected_objects
 ):
@@ -2287,6 +2325,7 @@ def test_retained_objects_size_for_simple_cpu_offload_connector(
     assert retained_objects(vllm_config, kv_cache_config) == (expected_objects, 16)
 
 
+@pytest.mark.usefixtures("four_kib_offload_pages")
 def test_retained_objects_size_for_multi_connector():
     transfer = KVTransferConfig(
         kv_connector="MultiConnector",
@@ -2347,8 +2386,22 @@ def test_connector_forgets_loaded_blocks_once_evicted():
 
 @pytest.mark.parametrize(
     "prompt_start,num_external,refused",
-    [(0, 16, True), (0, 14, True), (16, 16, False), (0, 0, False)],
-    ids=["missing-rows", "mid-block", "within-prompt-start", "no-external-hit"],
+    [
+        (0, 16, True),
+        (0, 14, True),
+        (16, 16, False),
+        (16, 17, False),
+        (15, 17, True),
+        (0, 0, False),
+    ],
+    ids=[
+        "missing-rows",
+        "mid-block",
+        "within-prompt-start",
+        "whole-prompt-last-token",
+        "whole-prompt-before-last-token",
+        "no-external-hit",
+    ],
 )
 def test_connector_warns_when_refusing_external_hit(
     prompt_start, num_external, refused

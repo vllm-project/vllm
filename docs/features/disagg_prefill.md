@@ -52,6 +52,8 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+A prefill or decode request carries one prompt. When `kv_transfer_params` sets `do_remote_prefill` or `do_remote_decode`, a `/v1/completions` request with several prompts, or a `/v1/chat/completions/batch` request with several conversations, fails with HTTP 400; send one request per prompt.
+
 ## Benchmarking long-prefix prefill
 
 `PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
@@ -93,6 +95,12 @@ compressor state, selects a source the same way: that source restores the
 group's state at the end of the prefix. Models without a full-attention group,
 and legacy hybrid loaders, use the existing single-source load path, with
 bounded replay handled by the backend.
+
+## Where NIXL and Mooncake resume decoding
+
+For a model with sliding-window, chunked local attention, or Mamba cache groups, the prefiller stops before the last prompt token. The decoder computes that token with the window or recurrent state it needs. MTP, a Mamba checkpoint, or a trailing multimodal item can move the cut earlier. If no prefix can be transferred, the decoder processes the prompt locally.
+
+Use the decoder's response for generated tokens. A token sampled by the prefiller can come from a shortened prompt. Upgrade both peers together. For push transfers, use matching MTP and Mamba checkpoint settings on both peers. For multimodal prompts, both peers need the same placeholder ranges and the decoder must be able to process any items in the remaining prompt.
 
 ## Reusing prefill token ids on decode
 

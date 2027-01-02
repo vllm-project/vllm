@@ -183,13 +183,14 @@ class PCPManager:
             and model_config.architecture
             in (
                 "DeepseekV41ForCausalLM",
+                "GlmLoopForConditionalGeneration",
                 "KimiVLForConditionalGeneration",
                 "KimiK25ForConditionalGeneration",
             )
         ):
             raise NotImplementedError(
                 "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
-                "Kimi-VL, and Kimi-K2.5/K2.6."
+                "GLM-5.4, Kimi-VL, and Kimi-K2.5/K2.6."
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -710,6 +711,14 @@ class PCPManager:
             out=gathered_kv_slot_mappings,
         )
         return gathered_kv_slot_mappings
+
+    def restore_buffer(self, buf: torch.Tensor) -> None:
+        """Restore global batch rows in `buf` from each PCP rank's padded rows."""
+        if self._padded_gather_idx is None:
+            return
+        num_local = self._padded_gather_idx.shape[0] // self.pcp_world_size
+        rows = self.restore_hidden_states(buf[:num_local])
+        buf[: len(rows)] = rows
 
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._hidden_restore_idx is None:

@@ -7,7 +7,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never, cast
 
-import huggingface_hub
 from typing_extensions import TypeVar
 
 from vllm import envs
@@ -17,6 +16,7 @@ from vllm.transformers_utils.repo_utils import (
     any_pattern_in_repo_files,
     get_non_weight_snapshot_path,
     is_mistral_model_repo,
+    maybe_download_from_modelscope,
 )
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -60,7 +60,7 @@ _VLLM_TOKENIZERS = {
     "kimi_k3": ("hf", "CachedHfTokenizer"),
     "minicpmo5_5": ("hf", "CachedHfTokenizer"),
     "mistral": ("mistral", "MistralTokenizer"),
-    "qwen4": ("hf", "CachedHfTokenizer"),
+    "qwen4": ("qwen4", "Qwen4Tokenizer"),
     # Inkling uses the plain HF tokenizer for token operations; the "inkling"
     # mode exists to select the InklingRenderer, which renders chat to
     # token ids natively (Inkling has no Jinja chat template).
@@ -120,28 +120,16 @@ def resolve_tokenizer_args(
     revision: str | None = kwargs.get("revision")
     download_dir: str | None = kwargs.get("download_dir")
 
-    if envs.VLLM_USE_MODELSCOPE:
-        # download model from ModelScope hub,
-        # lazy import so that modelscope is not required for normal use.
-        from modelscope.hub.snapshot_download import snapshot_download
-
-        # avoid circular import
-        from vllm.model_executor.model_loader.weight_utils import get_lock
-
-        # Only set the tokenizer here, model will be downloaded on the workers.
-        if not Path(tokenizer_name).exists():
-            # Use file lock to prevent multiple processes from
-            # downloading the same file at the same time.
-            with get_lock(tokenizer_name, download_dir):
-                tokenizer_path = snapshot_download(
-                    model_id=str(tokenizer_name),
-                    cache_dir=download_dir,
-                    revision=revision,
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-                    # Ignore weights - we only need the tokenizer.
-                    ignore_file_pattern=[".*.pt", ".*.safetensors", ".*.bin"],
-                )
-                tokenizer_name = tokenizer_path
+    if envs.VLLM_USE_MODELSCOPE and not Path(tokenizer_name).exists():
+        # Only download the tokenizer here; model weights are downloaded on workers.
+        downloaded = maybe_download_from_modelscope(
+            tokenizer_name,
+            revision=revision,
+            download_dir=download_dir,
+            ignore_patterns=[".*.pt", ".*.safetensors", ".*.bin"],
+        )
+        if downloaded:
+            tokenizer_name = downloaded
 
     if "truncation_side" not in kwargs:
         if runner_type == "generate" or runner_type == "draft":

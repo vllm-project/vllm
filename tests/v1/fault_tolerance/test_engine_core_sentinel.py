@@ -4,12 +4,20 @@
 
 from collections import deque
 from concurrent.futures import Future
+from queue import Queue
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
+import pytest
+import torch.distributed as dist
+
+from vllm.config import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import EngineStatusType
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.outputs import ModelRunnerOutput
 
 
@@ -30,10 +38,19 @@ def _done_future(result=None, exception=None) -> Future:
 
 def _make_sentinel(batch_queue: deque) -> tuple[EngineCoreSentinel, MagicMock]:
     scheduler = MagicMock()
-    sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
-    sentinel.engine = SimpleNamespace(
-        batch_queue=batch_queue, scheduler=scheduler, deferred_step=None
+    engine = SimpleNamespace(
+        engine_index=0,
+        batch_queue=batch_queue,
+        scheduler=scheduler,
+        deferred_step=None,
+        model_executor=MagicMock(failure_callback=None, is_failed=False),
+        dp_group=object(),
+        output_queue=Queue(),
     )
+    config = ParallelConfig(
+        data_parallel_size=2, _data_parallel_master_port_list=[29500]
+    )
+    sentinel = EngineCoreSentinel(engine, config)
     return sentinel, scheduler
 
 
@@ -99,3 +116,66 @@ def test_clear_contaminated_blocks_evicts_in_flight_range():
 
     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
     kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
+
+
+@pytest.mark.parametrize("executor_failed", [False, True])
+def test_recovery_cannot_resurrect_dead_executor(executor_failed):
+    sentinel, _ = _make_sentinel(deque())
+    sentinel.status_type = EngineStatusType.UNHEALTHY
+    sentinel.resumed.clear()
+    if executor_failed:
+        cast(MagicMock, sentinel.engine.model_executor).is_failed = True
+    else:
+        sentinel.on_executor_failed()
+
+    with pytest.raises(
+        RuntimeError, match="Executor failed before recovery could complete"
+    ):
+        sentinel._mark_healthy(FaultToleranceRequest("retry", {}))
+
+    assert sentinel.status_type == EngineStatusType.DEAD
+    assert not sentinel.resumed.is_set()
+    _, outputs = sentinel.engine.output_queue.get_nowait()
+    assert outputs.utility_output.result.result["status"] == "dead"
+
+
+@pytest.mark.parametrize(
+    ("local_error", "vote_error", "terminal"),
+    [
+        (RuntimeError("worker failed"), TimeoutError("vote timed out"), False),
+        (None, TimeoutError("vote timed out"), False),
+        (None, None, True),
+    ],
+)
+def test_recovery_vote_preserves_failure_context(
+    monkeypatch, local_error, vote_error, terminal
+):
+    sentinel, _ = _make_sentinel(deque())
+    sentinel.status_type = EngineStatusType.UNHEALTHY
+    sentinel.resumed.clear()
+    monkeypatch.setattr(sentinel, "_reinit_groups", lambda _: None)
+    executor = cast(MagicMock, sentinel.engine.model_executor)
+    executor.collective_rpc.side_effect = local_error
+
+    def vote(success, **kwargs):
+        if vote_error is not None:
+            raise vote_error
+        success.zero_()
+
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    error = (
+        local_error or vote_error or RuntimeError("Recovery rejected by another engine")
+    )
+    instruction = "scale_down" if terminal else "retry"
+    with pytest.raises(type(error), match=str(error)) as exc_info:
+        sentinel._recover_and_vote(FaultToleranceRequest(instruction, {}), terminal)
+
+    if local_error is not None or vote_error is not None:
+        assert exc_info.value is error
+    if terminal:
+        _, outputs = sentinel.engine.output_queue.get_nowait()
+        assert outputs.utility_output.result.result["status"] == "dead"
+        assert sentinel.fault_info == "Recovery failed; full restart required"
+    else:
+        assert sentinel.status_type == EngineStatusType.UNHEALTHY
+    assert not sentinel.resumed.is_set()

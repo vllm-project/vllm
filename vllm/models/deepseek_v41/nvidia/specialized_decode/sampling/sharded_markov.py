@@ -62,7 +62,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     from ...dspark import DSparkDeepseekV4ForCausalLM
-    from ...ops.fused_markov import FusedMarkovSampler
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     _DRAFT_NOISE_SALT,
@@ -70,6 +69,8 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform32,
     spec_step_seed,
 )
+
+from ...ops.fused_markov import FusedMarkovSampler, write_draft_confidences
 
 logger = init_logger(__name__)
 
@@ -518,6 +519,7 @@ class ShardedMarkovSampling:
             spec.draft_logits.values,
             spec.draft_tokens,
         )
+        write_draft_confidences(spec, num_reqs, sample_hidden)
         return True
 
 

@@ -138,7 +138,7 @@ class MultiModalFeatures(BaseModel):
     the token sequence each multimodal item lives.
     """
 
-    mm_hashes: dict[str, list[str]]
+    mm_hashes: dict[str, list[Annotated[str, Field(min_length=1)]]]
     """Per-modality item hashes, e.g. `{"image": ["abc", "def"]}`."""
 
     mm_placeholders: dict[str, list[PlaceholderRangeInfo]]

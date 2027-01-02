@@ -100,13 +100,18 @@ class XPUwNa16LinearKernel(MPLinearKernel):
     ) -> torch.Tensor:
         reshaped_x = x.reshape(-1, x.shape[-1])
         w_q, w_s, w_zp = self._get_weight_params(layer)
+        group_size = (
+            self.config.partition_weight_shape[0]
+            if self.config.group_size == -1
+            else self.config.group_size
+        )
         out = torch.ops._xpu_C.int4_gemm_w4a16(
             reshaped_x,
             w_q.t(),
             bias if bias is not None else None,
             w_s,
             w_zp,
-            self.config.group_size,
+            group_size,
             None,  # Retained by the external XPU op ABI.
         )
         return out
@@ -204,6 +209,11 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
             reshaped_x, True, 8
         )
 
+        group_size = (
+            self.config.partition_weight_shape[0]
+            if self.config.group_size == -1
+            else self.config.group_size
+        )
         out = torch.ops._xpu_C.int4_gemm_w4a8(
             quant_x,
             x_scale,
@@ -211,7 +221,7 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
             layer.weight_packed.t(),
             layer.weight_scale,
             layer.weight_zero_point,
-            self.config.group_size,
+            group_size,
             None,  # Retained by the external XPU op ABI.
             bias,
         )
