@@ -149,17 +149,21 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # engine itself can sleep is validated by MooncakeConnector.
             return True
         config = MooncakeStoreConfig.load_from_config()
+        # TCP registers a range without pinning it and copies by virtual
+        # address, so registering again after a wake is enough.
+        explicit_rdma = config.protocol == "rdma" and bool(
+            config.device_name or config.device_name_per_gpu
+        )
         if (
-            config.protocol != "rdma"
-            or not (config.device_name or config.device_name_per_gpu)
+            not (explicit_rdma or config.protocol == "tcp")
             or os.getenv("MC_MS_AUTO_DISC", "0") != "0"
             or any(v in os.environ for v in ("MC_USE_TENT", "MC_USE_TEV1"))
         ):
             raise ValueError(
-                "MooncakeStoreConnector sleep requires protocol='rdma', "
-                "device_name or device_name_per_gpu set, MC_MS_AUTO_DISC=0 "
-                "or unset, and MC_USE_TENT/MC_USE_TEV1 unset. "
-                "Sleep with NVLink Fabric is not supported yet."
+                "MooncakeStoreConnector sleep requires protocol='tcp', or "
+                "protocol='rdma' with device_name or device_name_per_gpu set, "
+                "and MC_MS_AUTO_DISC=0 or unset and MC_USE_TENT/MC_USE_TEV1 "
+                "unset. Sleep with NVLink Fabric is not supported yet."
             )
         return True
 
