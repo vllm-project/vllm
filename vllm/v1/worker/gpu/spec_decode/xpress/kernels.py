@@ -63,7 +63,9 @@ def _xpress_add_argmax_partial_kernel(
     a = tl.load(base_ptr + row * stride_base_r + offs, mask=mask, other=0.0)
     b = tl.load(bias_ptr + row * stride_bias_r + offs, mask=mask, other=0.0)
     s = (a + b).to(base_ptr.dtype.element_ty).to(tl.float32)
-    s = tl.where(mask, s, -float("inf"))
+    # Map NaN to -inf alongside padding lanes so tl.argmax stays in-vocab
+    # and never propagates NaN into stage 2 or clobbers finite logits.
+    s = tl.where(mask & (s == s), s, float("-inf"))
     val = tl.max(s, axis=0)
     idx = tl.argmax(s, axis=0)
     tl.store(out_val_ptr + row * stride_ov_r + pid_v, val)
@@ -319,10 +321,16 @@ def _xpress_add_argmax_reduce_to_blk_kernel(
         vals = tl.load(
             out_val_ptr + row * stride_ov_r + offs, mask=mask, other=-float("inf")
         )
+        # Map NaN to -inf so tl.argmax never selects a padding lane (pos >= N - start).
+        vals = tl.where(mask & (vals == vals), vals, float("-inf"))
         pos = tl.argmax(vals, axis=0)
         val = tl.max(vals, axis=0)
-        idx = tl.load(out_idx_ptr + row * stride_oi_r + start + pos)
-        take = val > best_val
+        idx = tl.load(
+            out_idx_ptr + row * stride_oi_r + start + pos,
+            mask=start + pos < N,
+            other=0,
+        )
+        take = (val > best_val) | (start == 0)
         best_val = tl.where(take, val, best_val)
         best_idx = tl.where(take, idx, best_idx)
     n = row // Bm1
@@ -418,9 +426,10 @@ def _xpress_topc_argmax_to_blk_kernel(
     # full-vocab epilogue does: the reference spelling adds two bf16 tensors, so
     # keeping fp32 precision here would break ties differently and change the draft.
     s = (a + b).to(base_ptr.dtype.element_ty).to(tl.float32)
-    s = tl.where(mask, s, float("-inf"))
+    # Map NaN to -inf alongside padding lanes so tl.argmax stays in [0, C).
+    s = tl.where(mask & (s == s), s, float("-inf"))
     best = tl.argmax(s, axis=0)
-    tok = tl.load(cand_ptr + row * C + best)
+    tok = tl.load(cand_ptr + row * C + best, mask=best < C, other=0)
     n = row // (B - 1)
     j = row % (B - 1)
     tl.store(blk_ptr + n * B + j + 1, tok)
