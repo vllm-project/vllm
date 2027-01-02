@@ -33,7 +33,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     native_next_n_supported,
 )
-from vllm.utils.math_utils import round_down
+from vllm.utils.math_utils import round_down, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -934,7 +934,16 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     return max_model_len * (576 * 2 // 132) * factor
 
 
-def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
+# Only long KV spans amortize packing a narrower DeepGEMM input.
+MIN_PACKED_MQA_KEYS = 32768
+
+
+def dense_logits_rows(
+    max_seqlen_k: int,
+    max_logits_bytes: int | None = None,
+    *,
+    prefill_mqa_heads: int | None = None,
+) -> int:
     """Query rows per dense MQA-logits call whose fp32 [rows, max_seqlen_k]
     logits fit max_logits_bytes (default: VLLM_SPARSE_INDEXER_MAX_LOGITS_MB).
 
@@ -944,6 +953,12 @@ def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) ->
     """
     if max_logits_bytes is None:
         max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    if prefill_mqa_heads is not None and max_seqlen_k >= MIN_PACKED_MQA_KEYS:
+        # SM12x DeepGEMM allocates whole 128 token-head tiles and rounds
+        # each FP32 logits row up to a 1024-byte stride before narrowing.
+        stride = round_up(max_seqlen_k, 256)
+        rows = max_logits_bytes // (4 * stride)
+        return max(1, round_down(rows, 128 // prefill_mqa_heads))
     return max(1, max_logits_bytes // (4 * max(1, max_seqlen_k)))
 
 
@@ -1068,6 +1083,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         layers = [context.get(name) for name in self.layer_names]
         use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
         self.use_shardq = self.dcp_world_size == 1 and use_shardq
+        self.prefill_mqa_heads = next(
+            filter(None, (getattr(m, "prefill_mqa_heads", None) for m in layers)), None
+        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1475,6 +1493,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         max_logits_bytes: int,
         request_offset: int = 0,
         fused_mqa_topk_eligible: bool = False,
+        prefill_mqa_heads: int | None = None,
     ) -> list[tuple[slice, slice]]:
         """Split this step's prefill requests into chunks, respecting:
         - N constraint: total_seq_lens <= workspace_size (existing O(N)
@@ -1532,7 +1551,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             req_slice = slice(start + request_offset, end + request_offset)
             max_q = (
-                dense_logits_rows(chunk_n, max_logits_bytes)
+                dense_logits_rows(
+                    chunk_n, max_logits_bytes, prefill_mqa_heads=prefill_mqa_heads
+                )
                 if chunk_n > 0
                 else max(1, chunk_m)
             )
@@ -1700,6 +1721,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     max_logits_bytes,
                     request_offset=num_decodes,
                     fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
+                    prefill_mqa_heads=self.prefill_mqa_heads,
                 )
 
             chunks = []

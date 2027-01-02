@@ -79,6 +79,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    MIN_PACKED_MQA_KEYS,
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
@@ -868,6 +869,11 @@ def sparse_attn_indexer(
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
+        prefill_heads = getattr(
+            forward_context.no_compile_layers.get(k_cache_prefix),
+            "prefill_mqa_heads",
+            None,
+        )
         indices = prefill_metadata.shardq_gather_indices
         if dcp_world_size > 1 and (
             dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
@@ -976,7 +982,9 @@ def sparse_attn_indexer(
             # cu_seqlen_ks[i]. None means every row starts at column zero.
             row_starts: torch.Tensor | None = None
             # Rows per dense logits call under the logits budget.
-            dense_rows = dense_logits_rows(chunk.max_seqlen_k)
+            dense_rows = dense_logits_rows(
+                chunk.max_seqlen_k, prefill_mqa_heads=prefill_heads
+            )
             use_deep_select = False
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
@@ -1091,8 +1099,17 @@ def sparse_attn_indexer(
                             logits_dtype,
                         )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        q_rows = q_slice_cast[rows]
+                        if (
+                            prefill_heads is not None
+                            and chunk.max_seqlen_k >= MIN_PACKED_MQA_KEYS
+                        ):
+                            q_rows = q_rows[:, :prefill_heads].contiguous()
+                            chunk_weights = chunk_weights[
+                                :, :prefill_heads
+                            ].contiguous()
                         logits = fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
+                            (q_rows, q_scale_rows),
                             (k_quant_cast, k_scale_cast),
                             chunk_weights,
                             cu_seqlen_ks[rows],

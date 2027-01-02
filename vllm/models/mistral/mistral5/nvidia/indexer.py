@@ -31,7 +31,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+from vllm.utils.deep_gemm import _import_deep_gemm, mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -49,8 +49,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-# DeepGEMM instantiates its MQA-logits kernels only for these indexer head
-# counts (`csrc/apis/attention.hpp` asserts num_heads == 32 or 64).
+# Portable head counts for DeepGEMM, including the paged decode path.
 _DEEP_GEMM_MQA_LOGITS_NUM_HEADS = (32, 64)
 
 DEFAULT_DSA_FP8_INDEXER_Q_AMAX_FLOOR = 1e-10
@@ -532,6 +531,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         self_addressed: bool = True,
     ) -> None:
         super().__init__()
+        self.prefill_mqa_heads: int | None = None
         self.self_addressed = self_addressed
         self.kv_cache = torch.tensor([], dtype=dtype)
         self.head_dim = head_dim
@@ -569,7 +569,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
 
 
 class Mistral5Indexer(nn.Module):
-    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, 8 heads padded to 32)."""
+    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, padded FP8 heads)."""
 
     quant_block_size = 128
 
@@ -639,6 +639,19 @@ class Mistral5Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             self_addressed=True,
         )
+        # SM12x DeepGEMM accepts 16 heads. Nano has four live heads, and
+        # the fused quantizer zeroes the remaining query and weight columns.
+        if (
+            self.use_fused_fp8
+            and self.n_heads == 4
+            and self.n_heads_padded == 32
+            and self.topk_tokens == 2048
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and current_platform.is_device_capability_family(120)
+            and getattr(_import_deep_gemm(), "__name__", None)
+            == "vllm.third_party.deep_gemm"
+        ):
+            self.k_cache.prefill_mqa_heads = 16
         max_total_seq_len = _max_prefill_buffer_size(
             vllm_config, cache_head_dim, cache_dtype
         )

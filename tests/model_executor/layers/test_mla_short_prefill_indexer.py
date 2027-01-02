@@ -11,6 +11,7 @@ import torch
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
 )
@@ -178,16 +179,11 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
 
     observed: dict[str, object] = {}
 
-    monkeypatch.setattr(
-        sparse_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={
-                INDEXER_LAYER: indexer_metadata,
-                MLA_LAYER: mla_metadata,
-            },
-            cudagraph_runtime_mode=runtime_mode,
-        ),
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={INDEXER_LAYER: indexer_metadata, MLA_LAYER: mla_metadata},
+        slot_mapping={INDEXER_LAYER: slot_mapping},
+        cudagraph_runtime_mode=runtime_mode,
     )
     monkeypatch.setattr(
         sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
@@ -227,6 +223,7 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     k = torch.arange(28, dtype=torch.float32).reshape(7, 4)
     topk_indices = torch.full((7, 2048), 17, dtype=torch.int32)
 
+    @override_forward_context(context)
     def run_indexer():
         assert DeepseekV32Attention.supports_dense_mha_prefill
         return sparse_indexer.sparse_attn_indexer(
@@ -1444,7 +1441,6 @@ def test_candidate_indexer_matches_dense(
         create_vllm_config,
     )
     from vllm.config import SpeculativeConfig, set_current_vllm_config
-    from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
