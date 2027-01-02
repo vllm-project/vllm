@@ -9,6 +9,7 @@ each rank, and summing the per-rank outputs (what the all-reduce does)
 reconstructs a full-table lookup.
 """
 
+import math
 from unittest.mock import Mock
 
 import pytest
@@ -166,3 +167,46 @@ def test_embedding_optionally_reduces_output(dtype, use_fused, default_vllm_conf
                     atol=0,
                     rtol=0,
                 )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize(
+    "vocab_size,org_vocab_size", [(154880, 154880), (154896, 154880)]
+)
+def test_non_power_of_two_tp_vocab_padding(
+    tp_size, vocab_size, org_vocab_size, default_vllm_config
+):
+    """Ensure non-power-of-2 TP sizes pad vocab to lcm(padding_size, tp_size)."""
+    expected_pad = math.lcm(64, tp_size) if tp_size > 1 else 64
+    org_covered = 0
+    added_covered = 0
+
+    for tp_rank in range(tp_size):
+        group = Mock(world_size=tp_size, rank_in_group=tp_rank)
+        embedding = VocabParallelEmbedding(
+            vocab_size,
+            4,
+            org_num_embeddings=org_vocab_size,
+            params_dtype=torch.float32,
+            parallel_group=group,
+        )
+        assert embedding.padding_size == expected_pad
+        assert embedding.org_vocab_size_padded % tp_size == 0
+        assert embedding.num_embeddings_padded % tp_size == 0
+        assert embedding.num_embeddings_padded % 64 == 0
+        assert (
+            embedding.num_embeddings_per_partition
+            == embedding.num_embeddings_padded // tp_size
+        )
+        org_covered += embedding.num_org_embeddings_per_partition
+        added_covered += embedding.num_added_embeddings_per_partition
+        if tp_rank == 0:
+            mapping = embedding.get_sharded_to_full_mapping()
+            if tp_size > 1:
+                assert mapping is not None
+                assert sorted(mapping) == list(range(embedding.num_embeddings_padded))
+            else:
+                assert mapping is None
+
+    assert org_covered == org_vocab_size
+    assert added_covered == vocab_size - org_vocab_size
