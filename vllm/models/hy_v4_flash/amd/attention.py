@@ -183,7 +183,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
             prefix=f"{prefix}.attn",
             kv_b_proj=self.kv_b_proj,
             use_sparse=True,
-            indexer=self.indexer,
+            # Window layers own no rows: the backend remaps them once per KV
+            # cache group.
+            indexer=None if self.is_window_layer else self.indexer,
             topk_indices_buffer=self.indexer.topk_indices_buffer,
             attn_backend=FlashSWABackend
             if self.is_window_layer

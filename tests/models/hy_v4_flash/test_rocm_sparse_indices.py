@@ -207,3 +207,47 @@ def test_window_indexer_cuda_graph_replay():
             seq_lens, starts, rows, rows, window, out.shape[1]
         )
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_window_indexers_share_one_row_view():
+    """Window indexers over one scratch buffer expose the same tensor, the key
+    under which the backend reuses a KV cache group's remap across its layers."""
+    buffer = torch.empty(16, 1024, dtype=torch.int32, device=DEVICE)
+    first = swa.FlashWindowIndexer(512, buffer, "a.attn")
+    second = swa.FlashWindowIndexer(512, buffer, "b.attn")
+    assert first.topk_indices_buffer is second.topk_indices_buffer
+    assert first.topk_indices_buffer.data_ptr() == buffer.data_ptr()
+    assert first.topk_indices_buffer.shape == (16, 512)
+    other = swa.FlashWindowIndexer(512, torch.empty_like(buffer), "c.attn")
+    assert other.topk_indices_buffer is not first.topk_indices_buffer
+
+
+def test_window_indexer_skips_rows_its_group_already_remapped():
+    """Once a group's metadata holds the remap of the window rows, the group's
+    later window layers leave the scratch alone; a fresh metadata (the next
+    step, or another KV cache group) gets its rows written again."""
+    window, rows = 100, 17
+    buffer = torch.full((64, 256), 7, dtype=torch.int32, device=DEVICE)
+    indexer = swa.FlashWindowIndexer(window, buffer, "layer.attn")
+    seq_lens, query_lens = [9, 700, 0, 130], [9, 1, 0, 3]
+    metadata, starts = _window_metadata(seq_lens, query_lens, 12)
+    expected = _window_rows_reference(seq_lens, starts, 12, rows, window, 128)
+
+    out = _run_window_indexer(indexer, metadata, rows)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    # The backend remapped these rows; a sparse layer then reused the scratch.
+    metadata.remapped_buf = indexer.topk_indices_buffer
+    buffer.fill_(7)
+    out = _run_window_indexer(indexer, metadata, rows)
+    assert bool((out == 7).all())
+
+    # A remap of another buffer does not cover these rows.
+    metadata.remapped_buf = buffer
+    out = _run_window_indexer(indexer, metadata, rows)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    buffer.fill_(7)
+    fresh, _ = _window_metadata(seq_lens, query_lens, 12)
+    out = _run_window_indexer(indexer, fresh, rows)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
