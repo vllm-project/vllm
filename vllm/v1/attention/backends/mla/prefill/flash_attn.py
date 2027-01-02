@@ -648,11 +648,6 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
         if self._is_aiter_triton_fa and lse is not None:
             lse = lse.transpose(0, 1).contiguous()
 
-        # Upstream flash_attn on ROCm may return a head-major output.
-        # merge_attn_states needs token-major partials, so normalize it here.
-        if attn_out.stride(0) != attn_out.shape[1] * attn_out.stride(1):
-            attn_out = attn_out.contiguous()
-
         # Remain consistent with old `flash_attn_varlen_func` where there
         # is only one output tensor if `return_softmax_lse` is False.
         if return_softmax_lse:

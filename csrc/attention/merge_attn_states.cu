@@ -1,6 +1,7 @@
-#include <optional>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "../torch_utils.h"
 #include "../dispatch_utils.h"
@@ -11,28 +12,65 @@
 
 namespace vllm {
 
+template <typename scalar_t, uint PACK_SIZE, bool ALIGNED>
+__device__ __forceinline__ uint4 load_input_pack(const scalar_t* head_ptr,
+                                                 uint pack_idx) {
+  if constexpr (ALIGNED) {
+    return reinterpret_cast<const uint4*>(head_ptr)[pack_idx];
+  } else {
+    uint4 pack;
+    const scalar_t* src = head_ptr + pack_idx * PACK_SIZE;
+    scalar_t* dst = reinterpret_cast<scalar_t*>(&pack);
+#pragma unroll
+    for (uint i = 0; i < PACK_SIZE; ++i) {
+      dst[i] = src[i];
+    }
+    return pack;
+  }
+}
+
+template <typename output_t, typename output_pack_t, uint PACK_SIZE,
+          bool ALIGNED>
+__device__ __forceinline__ void store_output_pack(output_t* head_ptr,
+                                                  uint pack_idx,
+                                                  output_pack_t pack) {
+  if constexpr (ALIGNED) {
+    reinterpret_cast<output_pack_t*>(head_ptr)[pack_idx] = pack;
+  } else {
+    output_t* dst = head_ptr + pack_idx * PACK_SIZE;
+    const output_t* src = reinterpret_cast<const output_t*>(&pack);
+#pragma unroll
+    for (uint i = 0; i < PACK_SIZE; ++i) {
+      dst[i] = src[i];
+    }
+  }
+}
+
 // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
 // can be used to combine partial attention results (in the split-KV case)
 template <typename scalar_t, typename output_t, const uint NUM_THREADS,
-          bool USE_FP8_OUTPUT>
+          bool USE_FP8_OUTPUT, bool ALIGNED>
 __global__ void merge_attn_states_kernel(
     output_t* output, float* output_lse, const scalar_t* prefix_output,
     const float* prefix_lse, const scalar_t* suffix_output,
     const float* suffix_lse, const uint num_tokens, const uint num_heads,
-    const uint head_size, const uint prefix_head_stride,
-    const uint output_head_stride, const uint prefix_lse_head_stride,
-    const uint prefix_lse_token_stride, const uint suffix_lse_head_stride,
-    const uint suffix_lse_token_stride, const uint output_lse_head_stride,
-    const uint output_lse_token_stride, const uint prefix_num_tokens,
+    const uint head_size, const int64_t prefix_token_stride,
+    const int64_t prefix_head_stride, const int64_t suffix_token_stride,
+    const int64_t suffix_head_stride, const int64_t output_token_stride,
+    const int64_t output_head_stride, const int64_t prefix_lse_head_stride,
+    const int64_t prefix_lse_token_stride, const int64_t suffix_lse_head_stride,
+    const int64_t suffix_lse_token_stride, const int64_t output_lse_head_stride,
+    const int64_t output_lse_token_stride, const uint prefix_num_tokens,
     const float* output_scale) {
-  // Inputs always load 128-bit packs (pack_size elements of scalar_t).
+  // Inputs always load 128-bit packs (pack_size elements of scalar_t) when
+  // aligned, or scalar elements otherwise.
   // Outputs store pack_size elements of output_t, which is smaller for FP8.
   using input_pack_t = uint4;
   using output_pack_t =
       std::conditional_t<USE_FP8_OUTPUT,
                          std::conditional_t<sizeof(scalar_t) == 4, uint, uint2>,
                          uint4>;
-  const uint pack_size = 16 / sizeof(scalar_t);
+  constexpr uint pack_size = 16 / sizeof(scalar_t);
   const uint threads_per_head = head_size / pack_size;
 
   const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;
@@ -46,14 +84,18 @@ __global__ void merge_attn_states_kernel(
 
   const uint token_idx = token_head_idx / num_heads;
   const uint head_idx = token_head_idx % num_heads;
+  const int64_t token_idx64 = static_cast<int64_t>(token_idx);
+  const int64_t head_idx64 = static_cast<int64_t>(head_idx);
 
   const uint pack_offset = pack_idx * pack_size;  // (0~15)*8, etc.
-  const uint src_head_offset = token_idx * num_heads * prefix_head_stride +
-                               head_idx * prefix_head_stride;
-  const uint dst_head_offset = token_idx * num_heads * output_head_stride +
-                               head_idx * output_head_stride;
-  const scalar_t* prefix_head_ptr = prefix_output + src_head_offset;
-  const scalar_t* suffix_head_ptr = suffix_output + src_head_offset;
+  const int64_t prefix_head_offset =
+      token_idx64 * prefix_token_stride + head_idx64 * prefix_head_stride;
+  const int64_t suffix_head_offset =
+      token_idx64 * suffix_token_stride + head_idx64 * suffix_head_stride;
+  const int64_t dst_head_offset =
+      token_idx64 * output_token_stride + head_idx64 * output_head_stride;
+  const scalar_t* prefix_head_ptr = prefix_output + prefix_head_offset;
+  const scalar_t* suffix_head_ptr = suffix_output + suffix_head_offset;
   output_t* output_head_ptr = output + dst_head_offset;
 
   // Pre-invert scale: multiplication is faster than division
@@ -65,8 +107,9 @@ __global__ void merge_attn_states_kernel(
   // If token_idx >= prefix_num_tokens, just copy from suffix
   if (token_idx >= prefix_num_tokens) {
     if (pack_offset < head_size) {
-      input_pack_t s_out_pack = reinterpret_cast<const input_pack_t*>(
-          suffix_head_ptr)[pack_offset / pack_size];
+      input_pack_t s_out_pack =
+          load_input_pack<scalar_t, pack_size, ALIGNED>(suffix_head_ptr,
+                                                        pack_idx);
 
       if constexpr (USE_FP8_OUTPUT) {
         output_t o_out_pack[pack_size];
@@ -78,28 +121,28 @@ __global__ void merge_attn_states_kernel(
         }
         vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
             o_out_pack, val, fp8_scale_inv);
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] =
-            *reinterpret_cast<output_pack_t*>(o_out_pack);
+        store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+            output_head_ptr, pack_idx,
+            *reinterpret_cast<output_pack_t*>(o_out_pack));
       } else {
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] = s_out_pack;
+        store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+            output_head_ptr, pack_idx, s_out_pack);
       }
     }
     if (output_lse != nullptr && pack_idx == 0) {
-      float s_lse = suffix_lse[head_idx * suffix_lse_head_stride +
-                               token_idx * suffix_lse_token_stride];
-      output_lse[head_idx * output_lse_head_stride +
-                 token_idx * output_lse_token_stride] = s_lse;
+      float s_lse = suffix_lse[head_idx64 * suffix_lse_head_stride +
+                               token_idx64 * suffix_lse_token_stride];
+      output_lse[head_idx64 * output_lse_head_stride +
+                 token_idx64 * output_lse_token_stride] = s_lse;
     }
     return;
   }
 
   // For tokens within prefix range, merge prefix and suffix
-  float p_lse = prefix_lse[head_idx * prefix_lse_head_stride +
-                           token_idx * prefix_lse_token_stride];
-  float s_lse = suffix_lse[head_idx * suffix_lse_head_stride +
-                           token_idx * suffix_lse_token_stride];
+  float p_lse = prefix_lse[head_idx64 * prefix_lse_head_stride +
+                           token_idx64 * prefix_lse_token_stride];
+  float s_lse = suffix_lse[head_idx64 * suffix_lse_head_stride +
+                           token_idx64 * suffix_lse_token_stride];
   p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
   s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
 
@@ -115,8 +158,9 @@ __global__ void merge_attn_states_kernel(
   */
   if (std::isinf(max_lse)) {
     if (pack_offset < head_size) {
-      input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
-          prefix_head_ptr)[pack_offset / pack_size];
+      input_pack_t p_out_pack =
+          load_input_pack<scalar_t, pack_size, ALIGNED>(prefix_head_ptr,
+                                                        pack_idx);
 
       if constexpr (USE_FP8_OUTPUT) {
         // Convert prefix values to FP8 (since -inf means no data,
@@ -130,18 +174,18 @@ __global__ void merge_attn_states_kernel(
         }
         vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
             o_out_pack, val, fp8_scale_inv);
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] =
-            *reinterpret_cast<output_pack_t*>(o_out_pack);
+        store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+            output_head_ptr, pack_idx,
+            *reinterpret_cast<output_pack_t*>(o_out_pack));
       } else {
-        reinterpret_cast<output_pack_t*>(
-            output_head_ptr)[pack_offset / pack_size] = p_out_pack;
+        store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+            output_head_ptr, pack_idx, p_out_pack);
       }
     }
     // We only need to write to output_lse once per head.
     if (output_lse != nullptr && pack_idx == 0) {
-      output_lse[head_idx * output_lse_head_stride +
-                 token_idx * output_lse_token_stride] = max_lse;
+      output_lse[head_idx64 * output_lse_head_stride +
+                 token_idx64 * output_lse_token_stride] = max_lse;
     }
     return;
   }
@@ -155,10 +199,12 @@ __global__ void merge_attn_states_kernel(
   const float s_scale = s_se / out_se;
 
   if (pack_offset < head_size) {
-    input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
-        prefix_head_ptr)[pack_offset / pack_size];
-    input_pack_t s_out_pack = reinterpret_cast<const input_pack_t*>(
-        suffix_head_ptr)[pack_offset / pack_size];
+    input_pack_t p_out_pack =
+        load_input_pack<scalar_t, pack_size, ALIGNED>(prefix_head_ptr,
+                                                      pack_idx);
+    input_pack_t s_out_pack =
+        load_input_pack<scalar_t, pack_size, ALIGNED>(suffix_head_ptr,
+                                                      pack_idx);
 
     // Compute merged values in float32
     float o_out_f[pack_size];
@@ -176,9 +222,9 @@ __global__ void merge_attn_states_kernel(
       output_t o_out_pack[pack_size];
       vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
           o_out_pack, o_out_f, fp8_scale_inv);
-      reinterpret_cast<output_pack_t*>(
-          output_head_ptr)[pack_offset / pack_size] =
-          *reinterpret_cast<output_pack_t*>(o_out_pack);
+      store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+          output_head_ptr, pack_idx,
+          *reinterpret_cast<output_pack_t*>(o_out_pack));
     } else {
       output_pack_t o_out_pack;
 #pragma unroll
@@ -186,15 +232,15 @@ __global__ void merge_attn_states_kernel(
         vllm::from_float(reinterpret_cast<scalar_t*>(&o_out_pack)[i],
                          o_out_f[i]);
       }
-      reinterpret_cast<output_pack_t*>(
-          output_head_ptr)[pack_offset / pack_size] = o_out_pack;
+      store_output_pack<output_t, output_pack_t, pack_size, ALIGNED>(
+          output_head_ptr, pack_idx, o_out_pack);
     }
   }
   // We only need to write to output_lse once per head.
   if (output_lse != nullptr && pack_idx == 0) {
     float out_lse = logf(out_se) + max_lse;
-    output_lse[head_idx * output_lse_head_stride +
-               token_idx * output_lse_token_stride] = out_lse;
+    output_lse[head_idx64 * output_lse_head_stride +
+               token_idx64 * output_lse_token_stride] = out_lse;
   }
 }
 
@@ -216,22 +262,35 @@ __global__ void merge_attn_states_kernel(
     }                                                                       \
   }
 
+#define LAUNCH_MERGE_ATTN_STATES_IMPL(scalar_t, output_t, NUM_THREADS,       \
+                                      USE_FP8_OUTPUT, ALIGNED)               \
+  {                                                                          \
+    vllm::merge_attn_states_kernel<scalar_t, output_t, NUM_THREADS,          \
+                                   USE_FP8_OUTPUT, ALIGNED>                  \
+        <<<grid, block, 0, stream>>>(                                        \
+            reinterpret_cast<output_t*>(output.data_ptr()), output_lse_ptr,  \
+            reinterpret_cast<scalar_t*>(prefix_output.data_ptr()),           \
+            reinterpret_cast<float*>(prefix_lse.data_ptr()),                 \
+            reinterpret_cast<scalar_t*>(suffix_output.data_ptr()),           \
+            reinterpret_cast<float*>(suffix_lse.data_ptr()), num_tokens,     \
+            num_heads, head_size, prefix_token_stride, prefix_head_stride,   \
+            suffix_token_stride, suffix_head_stride, output_token_stride,    \
+            output_head_stride, prefix_lse_head_stride,                      \
+            prefix_lse_token_stride, suffix_lse_head_stride,                 \
+            suffix_lse_token_stride, output_lse_head_stride,                 \
+            output_lse_token_stride, prefix_num_tokens, output_scale_ptr);   \
+  }
+
 #define LAUNCH_MERGE_ATTN_STATES(scalar_t, output_t, NUM_THREADS,           \
                                  USE_FP8_OUTPUT)                            \
   {                                                                         \
-    vllm::merge_attn_states_kernel<scalar_t, output_t, NUM_THREADS,         \
-                                   USE_FP8_OUTPUT>                          \
-        <<<grid, block, 0, stream>>>(                                       \
-            reinterpret_cast<output_t*>(output.data_ptr()), output_lse_ptr, \
-            reinterpret_cast<scalar_t*>(prefix_output.data_ptr()),          \
-            reinterpret_cast<float*>(prefix_lse.data_ptr()),                \
-            reinterpret_cast<scalar_t*>(suffix_output.data_ptr()),          \
-            reinterpret_cast<float*>(suffix_lse.data_ptr()), num_tokens,    \
-            num_heads, head_size, prefix_head_stride, output_head_stride,   \
-            prefix_lse_head_stride, prefix_lse_token_stride,                \
-            suffix_lse_head_stride, suffix_lse_token_stride,                \
-            output_lse_head_stride, output_lse_token_stride,                \
-            prefix_num_tokens, output_scale_ptr);                           \
+    if (is_aligned) {                                                       \
+      LAUNCH_MERGE_ATTN_STATES_IMPL(scalar_t, output_t, NUM_THREADS,        \
+                                    USE_FP8_OUTPUT, true);                  \
+    } else {                                                                \
+      LAUNCH_MERGE_ATTN_STATES_IMPL(scalar_t, output_t, NUM_THREADS,        \
+                                    USE_FP8_OUTPUT, false);                 \
+    }                                                                       \
   }
 
 /*@brief Merges the attention states from prefix and suffix
@@ -267,17 +326,27 @@ void merge_attn_states_launcher(
   const uint num_tokens = output.size(0);
   const uint num_heads = output.size(1);
   const uint head_size = output.size(2);
-  const uint prefix_head_stride = prefix_output.stride(1);
-  const uint output_head_stride = output.stride(1);
+  const int64_t prefix_token_stride = prefix_output.stride(0);
+  const int64_t prefix_head_stride = prefix_output.stride(1);
+  const int64_t suffix_token_stride = suffix_output.stride(0);
+  const int64_t suffix_head_stride = suffix_output.stride(1);
+  const int64_t output_token_stride = output.stride(0);
+  const int64_t output_head_stride = output.stride(1);
+  STD_TORCH_CHECK(output.stride(2) == 1,
+                  "output must be contiguous in the head dimension");
+  STD_TORCH_CHECK(prefix_output.stride(2) == 1,
+                  "prefix_output must be contiguous in the head dimension");
+  STD_TORCH_CHECK(suffix_output.stride(2) == 1,
+                  "suffix_output must be contiguous in the head dimension");
   // lse tensors are [NUM_HEADS, NUM_TOKENS] but may be non-contiguous views
   // (e.g. a transpose of a backend's [NUM_TOKENS, NUM_HEADS] output), so index
   // them by their actual strides rather than assuming a contiguous layout.
-  const uint prefix_lse_head_stride = prefix_lse.stride(0);
-  const uint prefix_lse_token_stride = prefix_lse.stride(1);
-  const uint suffix_lse_head_stride = suffix_lse.stride(0);
-  const uint suffix_lse_token_stride = suffix_lse.stride(1);
-  uint output_lse_head_stride = 0;
-  uint output_lse_token_stride = 0;
+  const int64_t prefix_lse_head_stride = prefix_lse.stride(0);
+  const int64_t prefix_lse_token_stride = prefix_lse.stride(1);
+  const int64_t suffix_lse_head_stride = suffix_lse.stride(0);
+  const int64_t suffix_lse_token_stride = suffix_lse.stride(1);
+  int64_t output_lse_head_stride = 0;
+  int64_t output_lse_token_stride = 0;
   if (output_lse.has_value()) {
     output_lse_head_stride = output_lse.value().stride(0);
     output_lse_token_stride = output_lse.value().stride(1);
@@ -294,6 +363,27 @@ void merge_attn_states_launcher(
   STD_TORCH_CHECK(prefix_num_tokens <= num_tokens,
                   "prefix_num_tokens must be <= num_tokens");
 
+  // Process one pack elements per thread. for float, the
+  // pack_size is 4 for half/bf16, the pack_size is 8.
+  const uint threads_per_head = head_size / pack_size;
+  const uint total_threads = num_tokens * num_heads * threads_per_head;
+  if (total_threads == 0) {
+    return;
+  }
+
+  const auto is_pack_aligned = [&](const torch::stable::Tensor& t,
+                                   size_t pack_bytes) -> bool {
+    const int64_t ps = static_cast<int64_t>(pack_size);
+    return (reinterpret_cast<uintptr_t>(t.data_ptr()) % pack_bytes == 0) &&
+           (num_tokens <= 1 || t.stride(0) % ps == 0) &&
+           (num_heads <= 1 || t.stride(1) % ps == 0);
+  };
+  const size_t output_pack_bytes =
+      output_scale.has_value() ? static_cast<size_t>(pack_size) : 16;
+  const bool is_aligned = is_pack_aligned(prefix_output, 16) &&
+                          is_pack_aligned(suffix_output, 16) &&
+                          is_pack_aligned(output, output_pack_bytes);
+
   float* output_lse_ptr = nullptr;
   if (output_lse.has_value()) {
     output_lse_ptr = output_lse.value().mutable_data_ptr<float>();
@@ -302,10 +392,6 @@ void merge_attn_states_launcher(
   if (output_scale.has_value()) {
     output_scale_ptr = output_scale.value().mutable_data_ptr<float>();
   }
-  // Process one pack elements per thread. for float, the
-  // pack_size is 4 for half/bf16, the pack_size is 8.
-  const uint threads_per_head = head_size / pack_size;
-  const uint total_threads = num_tokens * num_heads * threads_per_head;
 
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
