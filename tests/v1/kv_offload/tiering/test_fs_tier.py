@@ -1499,7 +1499,7 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     tiers = []
     tensors = []
     try:
-        versions = (2, canonical_mapping.CANONICAL_FORMAT_VERSION)
+        versions = (3, canonical_mapping.CANONICAL_FORMAT_VERSION)
         for version, fill_value in zip(versions, (17, 93)):
             with monkeypatch.context() as patch:
                 patch.setattr(canonical_mapping, "CANONICAL_FORMAT_VERSION", version)
@@ -1536,8 +1536,8 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
                 assert Path(tier.file_mapper.get_file_name(k)).read_bytes() == (
                     tensors[i][0].numpy().tobytes()
                 )
-        assert old.file_mapper.fields["canonical_format"] == f"v2-{family}"
-        assert new.file_mapper.fields["canonical_format"] == f"v3-{family}"
+        assert old.file_mapper.fields["canonical_format"] == f"v3-{family}"
+        assert new.file_mapper.fields["canonical_format"] == f"v4-{family}"
         assert old.file_mapper.base_path != new.file_mapper.base_path
     finally:
         for tier in tiers:

@@ -16,14 +16,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
+    canonical_total_kv_heads,
     certify_canonical_layer,
     derive_canonical_mappings,
 )
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheLayout,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -41,6 +44,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.worker import CopyPlanner
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.worker.utils import allocate_kv_cache
 
 NUM_BLOCKS = 3
 
@@ -56,14 +60,20 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, block_size: int = 4, **kwargs) -> AttentionSpec:
+def _full_spec(
+    num_kv_heads: int = 2,
+    block_size: int = 4,
+    head_size: int = 64,
+    dtype: torch.dtype = torch.int8,
+    **kwargs,
+) -> AttentionSpec:
     # Default: block_size=4, head_dim=64, int8
     return TritonAttentionBackend.customize_spec(
         AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
-            head_size=64,
-            dtype=torch.int8,
+            head_size=head_size,
+            dtype=dtype,
             **kwargs,
         )
     )
@@ -99,14 +109,14 @@ def _split_hnd_cache(spec) -> torch.Tensor:
 
 
 def _packed_nhd_cache(spec) -> torch.Tensor:
-    """Logical (num_blocks, heads, block_size, 2 * head_size) over an NHD
+    """Logical (num_blocks, heads, block_size, head_size + head_size_v) over an NHD
     physical layout — the FlashAttention/FlashInfer/Triton/Flex form."""
     return torch.zeros(
         NUM_BLOCKS,
         spec.block_size,
         spec.num_kv_heads,
-        2 * spec.head_size,
-        dtype=torch.int8,
+        spec.head_size + spec.head_size_v,
+        dtype=spec.dtype,
     ).permute(0, 2, 1, 3)
 
 
@@ -115,8 +125,8 @@ def _packed_hnd_cache(spec) -> torch.Tensor:
         NUM_BLOCKS,
         spec.num_kv_heads,
         spec.block_size,
-        2 * spec.head_size,
-        dtype=torch.int8,
+        spec.head_size + spec.head_size_v,
+        dtype=spec.dtype,
     )
 
 
@@ -447,20 +457,22 @@ def test_sliding_window_cross_tp_store_load(
             )
 
 
-def _reference_page(form, tokens, heads, head_size) -> bytes:
+def _reference_page(form, tokens, heads, head_size, head_size_v=None) -> bytes:
     """Serialize logical K/V, token, head, and dimension coordinates."""
+    hv = head_size if head_size_v is None else head_size_v
     if form.endswith("nhd"):
         token_heads = [(token, head) for token in tokens for head in heads]
     else:
         token_heads = [(token, head) for head in heads for token in tokens]
     if form.startswith("split"):
+        assert hv == head_size
         cells = ((kv, token, head) for kv in range(2) for token, head in token_heads)
     else:
         cells = ((kv, token, head) for token, head in token_heads for kv in range(2))
     return bytes(
         (31 * token + 13 * head + 5 * kv + dim) % 251
         for kv, token, head in cells
-        for dim in range(head_size)
+        for dim in range(head_size if kv == 0 else hv)
     )
 
 
@@ -698,6 +710,55 @@ def test_replica_rotation_round_trip():
         assert _store_all(mappings, pages, 256, block_id) == reference
 
 
+@pytest.mark.parametrize("form", ["packed_nhd", "packed_hnd"])
+@pytest.mark.parametrize(
+    ("head_size", "head_size_v"), [(192, 128), (64, 128)], ids=["k>v", "v>k"]
+)
+def test_asymmetric_kv_cross_tp_and_dcp_round_trip(form, head_size, head_size_v):
+    """Packed DiffKV pages (head_size_v != head_size) round-trip across TP and DCP."""
+    spec = _full_spec(
+        num_kv_heads=1, block_size=4, head_size=head_size, head_size_v=head_size_v
+    )
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(spec, cache, _ctx(rank, tp=4, dcp=2, total=2)) for rank in range(4)
+    ]
+    pages = [
+        _reference_page(
+            form, _DCP2_TOKENS[1][rank % 2], (rank // 2,), head_size, head_size_v
+        )
+        for rank in range(4)
+    ]
+    reference = _reference_page(form, range(8), (0, 1), head_size, head_size_v)
+    _verify_tiling(f"asym-{form}-dcp", mappings)
+    stored = _assert_round_trip(mappings, pages, reference)
+
+    for tp in (2, 1):
+        r_spec = _full_spec(
+            num_kv_heads=2 // tp,
+            block_size=8,
+            head_size=head_size,
+            head_size_v=head_size_v,
+        )
+        r_cache = CACHE_BUILDERS[form](r_spec)
+        r_mappings = [
+            _mapping(r_spec, r_cache, _ctx(rank, tp=tp, dcp=1, total=2))
+            for rank in range(tp)
+        ]
+        r_pages = [
+            _reference_page(
+                form,
+                range(8),
+                range(rank * (2 // tp), (rank + 1) * (2 // tp)),
+                head_size,
+                head_size_v,
+            )
+            for rank in range(tp)
+        ]
+        assert [_load_one(m, stored) for m in r_mappings] == r_pages
+        assert _store_all(r_mappings, r_pages, len(reference)) == reference
+
+
 # ---------------------------------------------------------------------------
 # Fail-closed gates
 # ---------------------------------------------------------------------------
@@ -822,20 +883,28 @@ def test_fail_closed_cases():
         _try_mapping(custom_content_spec, _packed_hnd_cache(spec), _ctx(0, tp=4))
         is None
     )
-    # Asymmetric K/V head sizes (e.g. MiMo-V2-Flash with K=192, V=128) must
-    # also fail closed.
-    asym_kv_spec = AttentionSpec(
-        block_size=4,
-        num_kv_heads=2,
-        head_size=192,
-        head_size_v=128,
-        dtype=torch.int8,
-    )
-    asym_kv_cache = torch.zeros(NUM_BLOCKS, 2, 4, 192 + 128, dtype=torch.int8)
-    assert _try_mapping(asym_kv_spec, asym_kv_cache, _ctx(0, tp=4, total=8)) is None
-    asym_kv_packed_cache = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
+    # Asymmetric K/V head sizes fail closed on wrong packed width, 5D split
+    # layout, or zero V head dimension.
+    asym_kv_spec = _full_spec(head_size=192, head_size_v=128)
+    asym_kv_wrong_width = torch.zeros(NUM_BLOCKS, 2, 4, 2 * 192, dtype=torch.int8)
     assert (
-        _try_mapping(asym_kv_spec, asym_kv_packed_cache, _ctx(0, tp=4, total=8)) is None
+        _try_mapping(asym_kv_spec, asym_kv_wrong_width, _ctx(0, tp=4, total=8)) is None
+    )
+    asym_kv_split = torch.zeros(NUM_BLOCKS, 2, 4, 2, 192, dtype=torch.int8)
+    assert _try_mapping(asym_kv_spec, asym_kv_split, _ctx(0, tp=4, total=8)) is None
+    zero_v_spec = _full_spec(head_size_v=0)
+    assert (
+        _try_mapping(
+            zero_v_spec, _packed_hnd_cache(zero_v_spec), _ctx(0, tp=4, total=8)
+        )
+        is None
+    )
+    zero_k_spec = _full_spec(head_size=0, head_size_v=64)
+    assert (
+        _try_mapping(
+            zero_k_spec, _packed_hnd_cache(zero_k_spec), _ctx(0, tp=4, total=8)
+        )
+        is None
     )
 
 
@@ -914,6 +983,86 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        KVCacheLayout.LBNHC,
+        KVCacheLayout.LBHNC,
+        KVCacheLayout.BLNHC,
+        KVCacheLayout.BLHNC,
+    ],
+)
+def test_derive_asymmetric_kv_allocated_layouts(layout):
+    """Allocated bfloat16 DiffKV views certify across block-compact layouts."""
+    spec = _full_spec(head_size=192, head_size_v=128, dtype=torch.bfloat16)
+    cfg = _vllm_config(tp=4, total_kv_heads=8)
+    cfg.attention_config.hisparse_config = None
+    cfg.cache_config.kv_cache_layout = layout.name
+    cfg.cache_config.get_resolved_kv_cache_layout.return_value = layout
+    kv_config = get_kv_cache_config_from_groups(
+        cfg, [make_kv_cache_group(["l0", "l1"], spec)], NUM_BLOCKS
+    )
+    kv_caches = allocate_kv_cache(kv_config, torch.device("cpu"), layout)
+    mappings = derive_canonical_mappings(cfg, kv_config, kv_caches)
+    assert set(mappings) == {"l0", "l1"}
+    page = spec.real_page_size_bytes
+    for m in mappings.values():
+        assert m.parallelism_agnostic
+        assert m.canonical_page_size_bytes == 4 * page
+        assert sum(n for _, _, n in _triples(m.runs)) == page
+
+
+def test_derive_heterogeneous_kv_heads_gating():
+    """Heterogeneous models fail closed when a layer's KV head count does not
+    divide the model total (e.g. MiMo-V2 GA=4, SWA=8), while Gemma4-style 8/4
+    divisors stay certified at TP>=8 and fail the spec check at smaller TP."""
+    ga_spec = _full_spec(num_kv_heads=1, head_size=192, head_size_v=128)
+    swa_spec = sliding_window_layer(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=192,
+        head_size_v=128,
+        dtype=torch.int8,
+        sliding_window=16,
+    )
+    kv_cache_config = _kv_cache_config(
+        [
+            make_kv_cache_group(["ga"], ga_spec),
+            make_kv_cache_group(["swa"], swa_spec),
+        ]
+    )
+    kv_caches = {
+        "ga": _packed_hnd_cache(ga_spec),
+        "swa": _packed_hnd_cache(swa_spec.spec),
+    }
+
+    cfg = _vllm_config(tp=8, total_kv_heads=4)
+    cfg.model_config.hf_text_config.swa_num_key_value_heads = 8
+    mappings = derive_canonical_mappings(cfg, kv_cache_config, kv_caches)
+    assert set(mappings) == {"ga", "swa"}
+    assert not any(m.parallelism_agnostic for m in mappings.values())
+
+    # Gemma4-style 8/4 divisor certifies at TP=8 and TP=16, fails at TP=4.
+    for tp, expected in ((4, False), (8, True), (16, True)):
+        cfg_gemma = _vllm_config(tp=tp, total_kv_heads=8)
+        cfg_gemma.model_config.model_arch_config.per_layer_overrides = [
+            {"total_num_kv_heads": 4}
+        ]
+        m_gemma = derive_canonical_mappings(cfg_gemma, kv_cache_config, kv_caches)
+        assert set(m_gemma) == {"ga", "swa"}
+        assert all(m.parallelism_agnostic is expected for m in m_gemma.values())
+
+    # Matching SWA/GA count certifies; non-divisor overrides fail closed.
+    cfg_uniform = _vllm_config(tp=8, total_kv_heads=8)
+    cfg_uniform.model_config.hf_text_config.swa_num_key_value_heads = 8
+    assert canonical_total_kv_heads(cfg_uniform) == 8
+    cfg_non_divisor = _vllm_config(tp=8, total_kv_heads=8)
+    cfg_non_divisor.model_config.model_arch_config.per_layer_overrides = [
+        {"total_num_kv_heads": 6}
+    ]
+    assert canonical_total_kv_heads(cfg_non_divisor) == 0
 
 
 def test_mla_validates_tensor_view_shape_and_strides():

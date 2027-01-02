@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 3
+CANONICAL_FORMAT_VERSION = 4
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -177,7 +177,7 @@ def _packed_kv_regions(
     """K and V adjacent per (token, head), in NHD or HND stride order."""
     bs, heads = spec.block_size, spec.num_kv_heads
     elem = kv_cache.element_size()
-    head_elems = 2 * spec.head_size
+    head_elems = spec.head_size + spec.head_size_v
     if heads * bs * head_elems * elem != spec.real_page_size_bytes:
         return None
     _, head_stride, token_stride, inner_stride = kv_cache.stride()
@@ -273,7 +273,7 @@ def _attention_byte_regions(
     """Byte regions of an attention page, given this rank's head shard.
     None when the physical layout is not recognized (fail closed)."""
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
-    if tuple(kv_cache.shape) == (num_blocks, heads, bs, 2 * head_size):
+    if tuple(kv_cache.shape) == (num_blocks, heads, bs, head_size + spec.head_size_v):
         return _packed_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
     if tuple(kv_cache.shape) == (num_blocks, 2, bs, heads, head_size):
         return _split_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
@@ -349,7 +349,8 @@ def certify_canonical_layer(
     if (
         spec.num_head_slots is not None
         or spec.state_content_bytes is not None
-        or spec.head_size_v != spec.head_size
+        or spec.head_size <= 0
+        or spec.head_size_v <= 0
     ):
         return None
     if total_kv_heads <= 0 or spec.num_kv_heads != max(1, total_kv_heads // tp_size):
@@ -509,6 +510,35 @@ def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
     return None
 
 
+def canonical_total_kv_heads(vllm_config: "VllmConfig") -> int:
+    """Model-wide KV head count when every layer's count divides it, else 0.
+
+    Layers whose head count divides `total` (e.g. Gemma4 8/4) stay safe at
+    TP >= total where every layer has 1 local head, while smaller TP fails
+    the per-layer spec check.
+    """
+    model_config = vllm_config.model_config
+    total = model_config.get_total_num_kv_heads()
+    if total <= 0:
+        return 0
+    counts = {total}
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    swa_heads = getattr(hf_text_config, "swa_num_key_value_heads", None)
+    if type(swa_heads) is int:
+        counts.add(swa_heads)
+    arch_config = getattr(model_config, "model_arch_config", None)
+    overrides = getattr(arch_config, "per_layer_overrides", None)
+    if isinstance(overrides, (list, tuple)):
+        for layer in overrides:
+            if isinstance(layer, dict):
+                layer_heads = layer.get("total_num_kv_heads")
+                if type(layer_heads) is int:
+                    counts.add(layer_heads)
+    if min(counts) <= 0 or any(total % c != 0 for c in counts):
+        return 0
+    return total
+
+
 def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
@@ -526,13 +556,15 @@ def derive_canonical_mappings(
     if parallel_config.world_size != group_size:
         return {}
 
+    total_kv_heads = canonical_total_kv_heads(vllm_config)
+
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
             dcp_size=parallel_config.max_dcp_size,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
-            total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
+            total_kv_heads=total_kv_heads,
             rank=rank,
         )
 

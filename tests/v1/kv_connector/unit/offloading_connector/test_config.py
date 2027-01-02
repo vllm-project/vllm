@@ -1407,7 +1407,7 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
                     dtype=torch.float32,
                 )
             ),
-            False,
+            True,
             id="asymmetric-kv-head-size",
         ),
     ],
@@ -1727,6 +1727,7 @@ def test_canonical_dcp_certification_gates():
         interleave: int = 1,
         total_kv_heads: int = 1,
         kv_cache_layout: str | None = None,
+        swa_kv_heads: int | None = None,
     ) -> bool:
         cfg = _make_vllm_config(
             tensor_parallel_size=tp,
@@ -1737,6 +1738,8 @@ def test_canonical_dcp_certification_gates():
         get_kv_heads = cfg.model_config.get_total_num_kv_heads
         assert isinstance(get_kv_heads, MagicMock)
         get_kv_heads.return_value = total_kv_heads
+        if swa_kv_heads is not None:
+            cfg.model_config.hf_text_config.swa_num_key_value_heads = swa_kv_heads
         first = specs[0].spec if isinstance(specs[0], KVCacheLayerConfig) else specs[0]
         cfg.cache_config.block_size = first.block_size
         if kv_cache_layout is not None:
@@ -1813,7 +1816,9 @@ def test_canonical_dcp_certification_gates():
         assert not _certifies(
             [replace(attn_1h, state_content_bytes=512)], tp=2, dcp=dcp
         )
-        assert not _certifies([replace(attn_1h, head_size_v=64)], tp=2, dcp=dcp)
+        assert _certifies([replace(attn_1h, head_size_v=64)], tp=2, dcp=dcp)
+        assert not _certifies([replace(attn_1h, head_size=0)], tp=2, dcp=dcp)
+        assert not _certifies([replace(attn_1h, head_size_v=0)], tp=2, dcp=dcp)
         assert not _certifies(
             [replace(attn_1h, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
         )
@@ -1830,6 +1835,12 @@ def test_canonical_dcp_certification_gates():
         assert not _certifies(
             [replace(padded_mla, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
         )
+
+    # Heterogeneous per-layer KV heads (e.g. GA=4, SWA=8) fail closed at TP=8.
+    asym_1h = replace(attn_1h, head_size=192, head_size_v=128)
+    asym_swa = SlidingWindowManager.layer_config(asym_1h, sliding_window=128)
+    assert not _certifies([asym_1h, asym_swa], tp=8, total_kv_heads=4, swa_kv_heads=8)
+    assert _certifies([asym_1h, asym_swa], tp=8, total_kv_heads=8, swa_kv_heads=8)
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
@@ -2575,10 +2586,10 @@ def test_block_outer_replicated_groups_roundtrip(
 @pytest.mark.parametrize(
     "layout,expected",
     [
-        ("LBNHC", "v3-nhd"),
-        ("LBHNC", "v3-hnd"),
-        ("BLHNC", "v3-blhnc"),
-        ("BLNHC", "v3-blnhc"),
+        ("LBNHC", "v4-nhd"),
+        ("LBHNC", "v4-hnd"),
+        ("BLHNC", "v4-blhnc"),
+        ("BLNHC", "v4-blnhc"),
     ],
 )
 def test_build_offloading_config_resolves_canonical_format(layout, expected):
