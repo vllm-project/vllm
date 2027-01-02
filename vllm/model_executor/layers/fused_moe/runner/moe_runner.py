@@ -234,6 +234,11 @@ def _unpack(
         return (None, result)
 
 
+DeferredExperts = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor], UnfinalizedMoEOutput | None
+]
+
+
 class MoERunner(MoERunnerInterface):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
@@ -627,6 +632,7 @@ class MoERunner(MoERunnerInterface):
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
+        deferred_experts: DeferredExperts | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -685,13 +691,19 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
+            fused_out = (
+                deferred_experts(hidden_states, topk_ids, topk_weights)
+                if deferred_experts is not None
+                else None
             )
+            if fused_out is None:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -963,6 +975,7 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        deferred_experts: DeferredExperts | None = None,
     ) -> (
         torch.Tensor
         | UnfinalizedMoEOutput
@@ -980,6 +993,9 @@ class MoERunner(MoERunnerInterface):
 
         Returns routed output, optionally paired with shared-expert output. A
         fused consumer may request the routed output in deferred-finalize form.
+        For that path, deferred_experts can supply the modular expert computation
+        on the hidden states and the router's top-k IDs and weights. Returning
+        None keeps the configured modular backend.
         """
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
@@ -1018,6 +1034,7 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_input=shared_experts_input,
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
+                deferred_experts=deferred_experts,
                 hidden_states_scale=hidden_states_scale,
             )
 

@@ -25,6 +25,15 @@ The following are the supported quantization formats for vLLM:
 - [TorchAO](torchao.md) (deprecated)
 - [FP8 ViT Encoder Attention](fp8_vit_attn.md)
 
+## DeepSeek-V4.1 MXFP4 decode on SM100
+
+With automatic MoE backend selection, DeepSeek-V4.1 can use CuTe DSL routed
+expert GEMMs on SM100 GPUs with tensor parallel size 4. This applies to full
+decode graphs with up to 16 rows where the next mHC boundary handles the
+top-k reduction. The router and shared experts stay on their usual paths.
+Prefill, larger graphs and incompatible layers keep the configured backend.
+Explicit MoE backend selection disables this automatic substitution.
+
 ## Selecting Linear Backends
 
 To choose the kernel backend of quantized linear layers, for all of them with
