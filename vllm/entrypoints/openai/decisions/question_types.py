@@ -149,7 +149,7 @@ def label_softmax(logprobs: list[float]) -> list[float]:
     """Softmax of the label logprobs."""
     if (
         not logprobs
-        or any(math.isnan(lp) for lp in logprobs)
+        or any(math.isnan(lp) or lp == math.inf for lp in logprobs)
         or not any(math.isfinite(lp) for lp in logprobs)
     ):
         raise ValueError("no finite label logprob")

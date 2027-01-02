@@ -215,6 +215,10 @@ def test_label_softmax_keeps_finite_mass_when_some_labels_are_impossible():
         [math.nan, math.nan],
         [0.0, math.nan],
         [math.nan, 0.0],
+        [math.inf],
+        [math.inf, 0.0],
+        [0.0, math.inf],
+        [math.inf, -math.inf],
     ],
 )
 def test_label_softmax_rejects_unusable_logprobs(logprobs):
