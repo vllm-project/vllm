@@ -8,6 +8,7 @@ from typing import Any, TypeAlias
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -37,12 +38,26 @@ def set_default_max_concurrency(n: int) -> None:
 
 
 class UvaBuffer:
-    def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
+    def __init__(
+        self,
+        size: int | Sequence[int],
+        dtype: torch.dtype,
+        allow_hip_vmm: bool = False,
+    ):
         if not is_uva_available():
             raise RuntimeError("UVA is not available")
-        self.cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+        views = None
+        # Off for pool slots: they are reallocated while serving, and a freed
+        # HIP VMM buffer is unmapped at once instead of cached like pinned memory.
+        if allow_hip_vmm and envs.VLLM_ROCM_UVA_HIP_VMM and current_platform.is_rocm():
+            from vllm.platforms.rocm_host_memory import alloc_uva_tensors
+
+            views = alloc_uva_tensors(size, dtype)
+        if views is None:
+            cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+            views = cpu, current_platform.get_accelerator_view_from_cpu_tensor(cpu)
+        self.cpu, self._uva = views
         self.np = self.cpu.numpy()
-        self._uva = current_platform.get_accelerator_view_from_cpu_tensor(self.cpu)
 
     def uva(self, n: int | None = None) -> torch.Tensor:
         return self._uva[:n] if n is not None else self._uva
@@ -196,7 +211,7 @@ class StagedWriteTensor:
         else:
             # For a large but not-frequently-accessed tensor, we can use UVA instead of
             # GPU to save GPU memory
-            self._uva_buf = UvaBuffer(size, dtype)
+            self._uva_buf = UvaBuffer(size, dtype, allow_hip_vmm=True)
             self.gpu = self._uva_buf.uva()
 
         self._staged_write_indices: list[int] = []
