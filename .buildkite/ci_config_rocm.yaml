@@ -36,3 +36,4 @@ run_all_patterns:
 run_all_exclude_patterns:
   - "csrc/cpu/"
   - "cmake/cpu_extension.cmake"
+  - "cmake/kernels/cuda/"
