@@ -223,6 +223,7 @@ if TYPE_CHECKING:
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DCP_Q_REPLICATE: bool = False
+    VLLM_DIRECT_DCP_TIMEOUT_SECONDS: int | None = None
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
@@ -2542,6 +2543,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(
         int(os.getenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0"))
     ),
+    # Override the distributed timeout for direct DCP peer waits.
+    "VLLM_DIRECT_DCP_TIMEOUT_SECONDS": lambda: maybe_convert_int(
+        os.getenv("VLLM_DIRECT_DCP_TIMEOUT_SECONDS")
+    ),
     # Direct DCP ops default on when applicable. Set to 1 to bypass feature
     # heuristics (but not topology safety), or 0 to disable.
     "VLLM_USE_DIRECT_DCP_A2A": lambda: maybe_convert_bool(
@@ -2716,6 +2721,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_MAX_TOKENIZE_TOKENS",
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
+        "VLLM_DIRECT_DCP_TIMEOUT_SECONDS",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
