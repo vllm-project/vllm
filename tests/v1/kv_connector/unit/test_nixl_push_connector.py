@@ -175,6 +175,27 @@ class TestPushScheduler:
         assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
         assert request.num_prompt_tokens == original_len - 1
 
+    def test_lookahead_without_transfer_id_keeps_request_state(self):
+        """Admission turns this request into a local prefill; the lookahead
+        reports its count and leaves its params alone."""
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_consumer"
+        )
+        sched = create_scheduler(cfg)
+        assert sched.connector is not None
+        request = create_request(num_tokens=64, do_remote_prefill=True)
+        sched.add_request(request)
+        assert request.kv_transfer_params is not None
+        params = dict(request.kv_transfer_params)
+
+        num_tokens = sched.connector.lookahead_num_new_matched_tokens(
+            request, 0, may_start_lookup=False
+        )
+
+        assert request.kv_transfer_params == params
+        assert num_tokens == sched.connector.get_num_new_matched_tokens(request, 0)[0]
+        assert request.kv_transfer_params != params
+
     def test_d_side_update_state_after_alloc_stages_registration(self):
         """D scheduler stashes registration data + arms watchdog deadline."""
         sched = make_nixl_push_scheduler()

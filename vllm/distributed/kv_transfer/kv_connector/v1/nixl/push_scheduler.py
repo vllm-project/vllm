@@ -154,6 +154,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             return count, True
         return 0, False
 
+    def lookahead_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int:
+        params = request.kv_transfer_params
+        if params is None or get_transfer_id(params) is None:
+            # Admission clears do_remote_prefill for this request; leave that to it.
+            return 0
+        return super().lookahead_num_new_matched_tokens(request, num_computed_tokens)
+
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):

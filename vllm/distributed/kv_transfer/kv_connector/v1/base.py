@@ -701,6 +701,22 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int, *, may_start_lookup: bool
+    ) -> int | None:
+        """The number of new tokens `get_num_new_matched_tokens(request,
+        num_computed_tokens)` would report for a waiting request that admission
+        has not reached yet, or None while it is unknown. 0 is a known miss.
+
+        The scheduler may ask for many waiting requests in every step, to order
+        them or to estimate their prefill, so it must not block. With
+        `may_start_lookup=False` it only reads what the connector knows, e.g.
+        from `kv_transfer_params` or a finished lookup, and changes no state.
+        With `may_start_lookup=True` it may also start a lookup, provided a
+        later `get_num_new_matched_tokens` with the same arguments uses it.
+        """
+        return None
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

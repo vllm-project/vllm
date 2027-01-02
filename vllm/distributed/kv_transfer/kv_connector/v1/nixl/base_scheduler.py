@@ -582,6 +582,11 @@ class NixlBaseConnectorScheduler:
     def has_pending_push_work(self) -> bool:
         return False
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)[0]
+
     ############################################################
     # Abstract methods that subclasses must implement
     ############################################################
