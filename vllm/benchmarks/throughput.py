@@ -13,7 +13,12 @@ from typing import Any
 import torch
 import uvloop
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
+from transformers import (
+    AutoModelForCausalLM,
+    PreTrainedTokenizerBase,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
 
 from vllm.benchmarks.datasets import (
     BenchmarkDataset,
@@ -447,15 +452,31 @@ def run_hf(
 
 
 def _count_hf_output_tokens(
-    sequences: list[list[int]], prompt_width: int, eos_token_ids: set[int]
+    sequences: list[list[int]],
+    prompt_width: int,
+    eos_token_ids: set[int],
+    max_output_lengths: list[int] | None = None,
 ) -> int:
     count = 0
-    for sequence in sequences:
-        for token_id in sequence[prompt_width:]:
+    for i, sequence in enumerate(sequences):
+        end = (
+            prompt_width + max_output_lengths[i]
+            if max_output_lengths is not None
+            else None
+        )
+        for token_id in sequence[prompt_width:end]:
             count += 1
             if token_id in eos_token_ids:
                 break
     return count
+
+
+class _RequestLengthCriteria(StoppingCriteria):
+    def __init__(self, max_lengths: torch.Tensor):
+        self.max_lengths = max_lengths
+
+    def __call__(self, input_ids, scores, **kwargs):
+        return input_ids.shape[-1] >= self.max_lengths
 
 
 def _run_hf_requests(
@@ -473,6 +494,7 @@ def _run_hf_requests(
     pbar = tqdm(total=len(requests))
     start = time.perf_counter()
     batch: list[str] = []
+    output_lengths: list[int] = []
     max_prompt_len = 0
     max_output_len = 0
     for i in range(len(requests)):
@@ -482,16 +504,25 @@ def _run_hf_requests(
         # Add the prompt to the batch.
         assert isinstance(prompt, str), "Prompt must be a string for HF backend"
         batch.append(prompt)
+        output_lengths.append(output_len)
         max_prompt_len = max(max_prompt_len, prompt_len)
         max_output_len = max(max_output_len, output_len)
         if len(batch) < max_batch_size and i != len(requests) - 1:
             # Check if we can add more requests to the batch.
             next_prompt_len = requests[i + 1].prompt_len
             next_output_len = requests[i + 1].expected_output_len
+            # HF only pads finished sequences when EOS stopping is enabled.
+            compatible_lengths = (
+                bool(eos_token_ids) or next_output_len == max_output_len
+            )
             if (
-                max(max_prompt_len, next_prompt_len)
-                + max(max_output_len, next_output_len)
-            ) <= 2048:
+                compatible_lengths
+                and (
+                    max(max_prompt_len, next_prompt_len)
+                    + max(max_output_len, next_output_len)
+                )
+                <= 2048
+            ):
                 # We can add more requests to the batch.
                 continue
 
@@ -503,8 +534,22 @@ def _run_hf_requests(
             return_attention_mask=True,
             return_tensors="pt",
         )
+        input_ids = inputs.input_ids.to(current_platform.device_type)
+        # Generation expands each prompt into n consecutive rows.
+        max_lengths_per_sequence = [
+            length for length in output_lengths for _ in range(n)
+        ]
+        stopping_criteria = None
+        if min(output_lengths) != max_output_len:
+            max_lengths = torch.tensor(
+                [input_ids.shape[-1] + length for length in max_lengths_per_sequence],
+                device=input_ids.device,
+            )
+            stopping_criteria = StoppingCriteriaList(
+                [_RequestLengthCriteria(max_lengths)]
+            )
         outputs = llm.generate(
-            input_ids=inputs.input_ids.to(current_platform.device_type),
+            input_ids=input_ids,
             attention_mask=inputs.attention_mask.to(current_platform.device_type),
             pad_token_id=tokenizer.pad_token_id,
             do_sample=True,
@@ -513,6 +558,7 @@ def _run_hf_requests(
             top_p=1.0,
             use_cache=True,
             max_new_tokens=max_output_len,
+            stopping_criteria=stopping_criteria,
         )
         sequences = outputs if isinstance(outputs, torch.Tensor) else outputs.sequences
         decoded_ids = None
@@ -526,19 +572,25 @@ def _run_hf_requests(
         prompt_width = inputs.input_ids.shape[1]
         if not eos_token_ids:
             output_tokens += sequences.shape[0] * (sequences.shape[1] - prompt_width)
-        elif decoded_ids is None:
-            output_tokens += _count_hf_output_tokens(
-                sequences[:, prompt_width:].tolist(), 0, eos_token_ids
-            )
         else:
-            output_tokens += _count_hf_output_tokens(
-                decoded_ids, prompt_width, eos_token_ids
-            )
+            # Length-stopped rows can have padding before the first EOS.
+            if decoded_ids is None:
+                output_tokens += _count_hf_output_tokens(
+                    sequences[:, prompt_width:].tolist(),
+                    0,
+                    eos_token_ids,
+                    max_lengths_per_sequence,
+                )
+            else:
+                output_tokens += _count_hf_output_tokens(
+                    decoded_ids, prompt_width, eos_token_ids, max_lengths_per_sequence
+                )
         accounting_time += time.perf_counter() - accounting_start
         pbar.update(len(batch))
 
         # Clear the batch.
         batch = []
+        output_lengths = []
         max_prompt_len = 0
         max_output_len = 0
     pbar.close()

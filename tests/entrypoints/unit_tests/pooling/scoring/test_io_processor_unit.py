@@ -4,13 +4,19 @@
 
 import asyncio
 import json
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from io import BytesIO
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import (
@@ -22,7 +28,9 @@ from transformers import (
 
 from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
-from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.connections import HTTPConnection, MediaRequestDownloadSizeExceededError
+from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
@@ -35,6 +43,7 @@ from vllm.entrypoints.pooling.scoring.protocol import (
     ScoreDataRequest,
     ScoreQueriesDocumentsRequest,
 )
+from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,6 +52,7 @@ from vllm.entrypoints.pooling.scoring.types import (
 from vllm.entrypoints.pooling.scoring.utils import (
     compress_token_type_ids,
     score_data_to_prompts,
+    score_data_to_prompts_async,
 )
 from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
@@ -51,10 +61,10 @@ from vllm.entrypoints.pooling.types import (
     PoolingServeContext,
     ScoringRenderParams,
 )
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.media.connector import MediaConnector, merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import TokenizeParams
@@ -70,6 +80,7 @@ from vllm.renderers.chat_utils.item_tracker import (
 from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
+from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -129,6 +140,43 @@ def llm_reranker_processor(tmp_path, scoring_tokenizer):
         yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
     finally:
         renderer.shutdown()
+
+
+def test_rerank_keeps_first_document_tied_at_cutoff(llm_reranker_processor):
+    documents = ["first tie", "best", "later tie"]
+    outputs = [
+        PoolingRequestOutput(
+            request_id=str(i),
+            outputs=PoolingOutput(data=torch.tensor(score)),
+            prompt_token_ids=[1],
+            num_cached_tokens=0,
+            finished=True,
+        )
+        for i, score in enumerate([0.5, 1.0, 0.5])
+    ]
+    processor = llm_reranker_processor
+    engine = Mock(
+        spec=EngineClient,
+        model_config=processor.model_config,
+        vllm_config=processor.vllm_config,
+        renderer=processor.renderer,
+        input_processor=InputProcessor(processor.vllm_config, processor.renderer),
+    )
+    serving = ServingScores(
+        engine,
+        OpenAIServingModels(engine, []),
+        supported_tasks=("classify",),
+        request_logger=None,
+        chat_template_config=ChatTemplateConfig(),
+    )
+    response = serving._request_output_to_rerank_response(
+        outputs, "req", "model", documents, 2, 3, return_documents=True
+    )
+    results = json.loads(response.body)["results"]
+    assert [(r["index"], r["document"]["text"]) for r in results] == [
+        (1, "best"),
+        (0, "first tie"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -194,6 +242,10 @@ async def test_pooling_workers_share_only_their_request_media_budget(
     prompt = accepted["prompts"]
     assert prompt["type"] == "token"
     assert prompt["prompt_token_ids"] == [3]
+    with pytest.raises(error_type, match=limit_env):
+        await asyncio.to_thread(
+            processor.render_batch, [params, params], MediaRequestBudgets(), Event()
+        )
     assert getattr(MultiModalItemTracker(processor.model_config), budget_attr).used == 0
 
 
@@ -645,7 +697,8 @@ def test_string_scoring_templates_keep_model_placeholders(
 
 
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
-def test_scoring_reuses_renderer_mm_processor(
+@pytest.mark.asyncio
+async def test_scoring_reuses_renderer_mm_processor(
     multimodal_reranker_processor, monkeypatch
 ):
     """Only the renderer builds a processor; scoring requests must not build more."""
@@ -675,7 +728,7 @@ def test_scoring_reuses_renderer_mm_processor(
         )
     )
     request = ScoreDataRequest(data_1={"content": [image]}, data_2={"content": [image]})
-    bi_encoder.get_request_factory_online(
+    resolve = bi_encoder.prepare_requests(
         PoolingServeContext(
             request=request,
             model_name="model",
@@ -686,6 +739,8 @@ def test_scoring_reuses_renderer_mm_processor(
             prompt_extras=None,
         )
     )
+    assert not isinstance(resolve, Sequence)
+    assert len(await resolve()) == 2
     cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
 
     # Without a usable chat template, the pair is parsed a second time
@@ -914,6 +969,12 @@ def _make_rgba_score_data():
     ]
 
 
+def _png_bytes(size: int = 2) -> bytes:
+    encoded = BytesIO()
+    Image.new("RGB", (size, size)).save(encoded, "PNG", compress_level=0)
+    return encoded.getvalue()
+
+
 def _call_score_data_to_prompts(
     processor: CrossEncoderIOProcessor,
     data: ScoreData,
@@ -932,9 +993,270 @@ def _call_score_data_to_prompts(
     )
 
 
+@pytest.mark.asyncio
+async def test_media_cancellation_is_local_to_one_connection(monkeypatch):
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", "")
+
+    async def serve_image(request):
+        return web.Response(body=_png_bytes(), content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/image", serve_image)
+    async with TestServer(app) as media:
+        url = str(media.make_url("/image"))
+
+        def load_images():
+            scoring = HTTPConnection()
+            other = HTTPConnection()
+            cancelled = Event()
+            cancelled.set()
+            scoring.media_fetch_cancel_event.set(cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                MediaConnector(connection=scoring).fetch_image(url)
+            with other.get_sync_client():
+                return MediaConnector(connection=other).fetch_image(url)
+
+        image = await asyncio.wait_for(asyncio.to_thread(load_images), timeout=3)
+        assert image.size == (2, 2)
+
+
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
 class TestScoreDataMediaIoKwargs:
     """Request media options override model defaults before image loading."""
+
+    @pytest.mark.asyncio
+    async def test_online_mixed_prompts_match_offline(
+        self, multimodal_reranker_processor
+    ):
+        query = _make_rgba_score_data()
+        query[0]["uuid"] = "query-image"
+        doc = _make_rgba_score_data()
+        doc[0]["uuid"] = "document-image"
+        media_kwargs = {"image": {"image_mode": None}}
+        config = multimodal_reranker_processor.model_config
+        data = ScoringData(data_1=[query], data_2=["a", doc])
+        expected = score_data_to_prompts(data.data_1, "query", config, media_kwargs)
+        expected += score_data_to_prompts(data.data_2, "document", config, media_kwargs)
+        budgets = MediaRequestBudgets()
+        with use_media_request_budgets(budgets):
+            prompts = await score_data_to_prompts_async(data, config, media_kwargs)
+
+        assert prompts == expected
+        assert budgets.decoded.used == 2 * (2 * 2 * 4)
+
+    @pytest.mark.asyncio
+    async def test_online_prompts_cannot_exceed_shared_decode_budget(
+        self, multimodal_reranker_processor, monkeypatch
+    ):
+        monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "16")
+        image = _make_rgba_score_data()
+        budgets = MediaRequestBudgets()
+        with (
+            use_media_request_budgets(budgets),
+            pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"),
+        ):
+            await score_data_to_prompts_async(
+                ScoringData([image], [image]),
+                multimodal_reranker_processor.model_config,
+            )
+        assert budgets.decoded.used == 16
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cache_case", ["across_prompts", "in_query", "warm"])
+    async def test_cached_image_downloaded_once_but_decoded_per_prompt(
+        self, multimodal_reranker_processor, tmp_path, monkeypatch, cache_case
+    ):
+        warm = cache_case == "warm"
+        has_small = cache_case != "across_prompts"
+        monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path / "media"))
+        monkeypatch.setenv("VLLM_MEDIA_CACHE_MAX_SIZE_MB", "1")
+        monkeypatch.setenv(
+            "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", "1" if warm else "2"
+        )
+        monkeypatch.setenv("VLLM_MEDIA_LOADING_THREAD_COUNT", "2")
+        # Only one large image fits in the cache.
+        image = _png_bytes(512)
+        small = _png_bytes()
+        between_reads = asyncio.Event()
+        paths = []
+
+        async def serve_image(request):
+            paths.append(request.raw_path)
+            async with asyncio.timeout(3):
+                if request.path == "/other" and has_small:
+                    await between_reads.wait()
+                elif request.path in {"/other", "/small"}:
+                    # Let a concurrent document finish before the query proceeds.
+                    between_reads.set()
+                    await asyncio.get_running_loop().run_in_executor(pool, lambda: None)
+            body = small if request.path == "/small" else image
+            return web.Response(body=body, content_type="image/png")
+
+        app = web.Application()
+        app.router.add_get("/{role}", serve_image)
+        budgets = MediaRequestBudgets()
+        async with TestServer(app) as media:
+
+            def part(url: str) -> ScoreContentPartParam:
+                return {"type": "image_url", "image_url": {"url": url}}
+
+            other = part(str(media.make_url("/other")))
+            url = f"{media.make_url('/image')}?ref=one%2Ftwo%3Athree"
+            item = part(url)
+            config = multimodal_reranker_processor.model_config
+            if has_small:
+                middle = part(str(media.make_url("/small")))
+                if warm:
+                    await score_data_to_prompts_async(
+                        ScoringData(["warmup"], [[item]]), config
+                    )
+                    data = ScoringData([[middle, item]], [[other]])
+                else:
+                    data = ScoringData([[item, middle, item]], [[other]])
+            else:
+                data = ScoringData([[other]], [[item], [item]])
+            with (
+                ThreadPoolExecutor(max_workers=2) as pool,
+                use_media_request_budgets(budgets),
+            ):
+                monkeypatch.setattr(
+                    "vllm.entrypoints.pooling.scoring.utils.global_thread_pool", pool
+                )
+                await score_data_to_prompts_async(data, config)
+        expected = ["/image?ref=one%2Ftwo%3Athree", "/other"]
+        if has_small:
+            expected.append("/small")
+        assert sorted(paths) == expected
+        downloads = 1 if warm else 2
+        assert budgets.download.used == downloads * len(image) + (
+            len(small) if has_small else 0
+        )
+        assert budgets.decoded.used == (downloads + 1) * (512 * 512 * 4) + (
+            16 if has_small else 0
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_error", "slow_status"),
+        [("query", 200), ("query", 302), ("query", 503), ("document", 200)],
+    )
+    async def test_query_error_takes_precedence_and_stops_later_fetches(
+        self,
+        multimodal_reranker_processor,
+        monkeypatch,
+        first_error,
+        slow_status,
+    ):
+        monkeypatch.setenv("VLLM_MEDIA_CACHE", "")
+        budgets = MediaRequestBudgets()
+        workers = 3 if first_error == "document" else 2
+        pool = ThreadPoolExecutor(max_workers=workers)
+        monkeypatch.setattr(
+            "vllm.entrypoints.pooling.scoring.utils.global_thread_pool", pool
+        )
+        monkeypatch.setenv("VLLM_MEDIA_LOADING_THREAD_COUNT", str(workers))
+        monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "2")
+        monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "1")
+        image_bytes = _png_bytes()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        paths = []
+
+        async def serve_image(request):
+            paths.append(request.path)
+            async with asyncio.timeout(5):
+                if request.path == "/slow":
+                    started.set()
+                    await release.wait()
+                    if slow_status == 302:
+                        raise web.HTTPFound(location="/redirect")
+                    return web.Response(
+                        status=slow_status, body=image_bytes, content_type="image/png"
+                    )
+                await started.wait()
+                if request.path == "/query" and first_error == "document":
+                    loop = asyncio.get_running_loop()
+                    # The first document must have failed to free this worker.
+                    await loop.run_in_executor(pool, lambda: None)
+                    release.set()
+                    # Keep the query pending until both document workers finish.
+                    barrier = Barrier(2, timeout=3)
+                    await asyncio.gather(
+                        *(loop.run_in_executor(pool, barrier.wait) for _ in range(2))
+                    )
+            return web.Response(status=404)
+
+        app = web.Application()
+        app.router.add_get("/{role}", serve_image)
+        async with TestServer(app) as media:
+
+            def image(role: str) -> ScoreContentPartParam:
+                url = str(media.make_url(f"/{role}"))
+                return {"type": "image_url", "image_url": {"url": url}}
+
+            documents: list[ScoreData] = [[image("slow"), image("later")]]
+            if first_error == "document":
+                documents.insert(0, [image("document")])
+            data = ScoringData([[image("query")]], documents)
+            try:
+                with (
+                    use_media_request_budgets(budgets),
+                    pytest.raises(VLLMUnprocessableEntityError) as error,
+                ):
+                    async with asyncio.timeout(3):
+                        await score_data_to_prompts_async(
+                            data, multimodal_reranker_processor.model_config
+                        )
+                assert error.value.value == str(media.make_url("/query"))
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.to_thread(pool.shutdown), timeout=5)
+        expected = ["/query", "/slow"]
+        if first_error == "document":
+            expected.append("/document")
+        assert sorted(paths) == sorted(expected)
+        assert budgets.decoded.used == 0
+
+    @pytest.mark.asyncio
+    async def test_cancelled_score_does_not_cache_pending_response(
+        self, multimodal_reranker_processor, monkeypatch, tmp_path
+    ):
+        cache = tmp_path / "media"
+        monkeypatch.setenv("VLLM_MEDIA_CACHE", str(cache))
+        pool = ThreadPoolExecutor(max_workers=1)
+        monkeypatch.setattr(
+            "vllm.entrypoints.pooling.scoring.utils.global_thread_pool", pool
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def serve_image(request):
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=5)
+            return web.Response(body=_png_bytes(), content_type="image/png")
+
+        app = web.Application()
+        app.router.add_get("/image", serve_image)
+        async with TestServer(app) as media:
+            url = str(media.make_url("/image"))
+            item: ScoreData = [{"type": "image_url", "image_url": {"url": url}}]
+            task = asyncio.create_task(
+                score_data_to_prompts_async(
+                    ScoringData(["query"], [item]),
+                    multimodal_reranker_processor.model_config,
+                )
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=3)
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.wait_for(asyncio.to_thread(pool.shutdown), timeout=5)
+        assert not list(cache.iterdir())
 
     def test_default_image_mode_converts_rgba_to_rgb(
         self, multimodal_reranker_processor

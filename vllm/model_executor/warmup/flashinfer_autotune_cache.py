@@ -176,6 +176,8 @@ def flashinfer_autotune_config_hash(
                 enable_chunked_prefill=vllm_config.scheduler_config.enable_chunked_prefill,
             )
         )
+    if vllm_config.parallel_config.data_parallel_size > 1:
+        factors = {**factors, "dp_gathered_moe_buckets": True}
     # DP runs with padding skip tune TRT-LLM MoE's precomputed-routing ops
     # instead of the logits ops; a cache from before lacks them, and a hit
     # skips all tuning.

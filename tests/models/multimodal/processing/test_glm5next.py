@@ -50,15 +50,29 @@ def test_rust_engine_processor_rejects_python_media(monkeypatch, modality):
         processor.apply(inputs, TimingContext(enabled=False))
 
 
-@pytest.mark.parametrize("modality,count", [("image", 2), ("video", 1)])
-def test_rust_engine_profiles_synthetic_patches(monkeypatch, modality, count):
-    """Synthetic patch rows and placeholder lengths agree without HF media IO."""
+@pytest.mark.parametrize(
+    "modality,count,mm_processor_kwargs",
+    [
+        ("image", 2, {"max_pixels": 1568 * 100}),
+        ("video", 1, {"max_pixels": 1568 * 100}),
+        pytest.param(
+            "video",
+            1,
+            {"videos_kwargs": {"max_image_tokens": 100}},
+            id="video-scoped-token-budget",
+        ),
+    ],
+)
+def test_rust_engine_profiles_synthetic_patches(
+    monkeypatch, modality, count, mm_processor_kwargs
+):
+    """Synthetic patches and placeholders fit the configured vision budget."""
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     ctx = build_model_context(
         "zai-org/GLM-5.3-Flash",
         model_config_kwargs={"max_model_len": 256},
         limit_mm_per_prompt={modality: count},
-        mm_processor_kwargs={"max_pixels": 1568 * 100},
+        mm_processor_kwargs=mm_processor_kwargs,
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     inputs = processor.get_dummy_mm_inputs({modality: count})

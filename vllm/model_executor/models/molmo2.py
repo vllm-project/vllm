@@ -469,12 +469,23 @@ class Molmo2VisionBlockCollection(nn.Module):
             ]
         )
 
-    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
-        hidden_states = []
-        for r in self.resblocks:
+    def forward(
+        self,
+        x: torch.Tensor,
+        output_layers: Sequence[int] | None = None,
+    ) -> list[torch.Tensor]:
+        if output_layers is None:
+            output_layers = range(len(self.resblocks))
+
+        # Keep only the requested layers' outputs so the others can be freed
+        # as soon as the next block runs.
+        wanted = set(output_layers)
+        hidden_states: dict[int, torch.Tensor] = {}
+        for idx, r in enumerate(self.resblocks):
             x = r(x)
-            hidden_states.append(x)
-        return hidden_states
+            if idx in wanted:
+                hidden_states[idx] = x
+        return [hidden_states[layer] for layer in output_layers]
 
 
 class Molmo2VisionTransformer(nn.Module):
@@ -538,6 +549,7 @@ class Molmo2VisionTransformer(nn.Module):
         self,
         x: torch.Tensor,
         patch_num: tuple[int, int] | None = None,
+        output_layers: Sequence[int] | None = None,
     ) -> list[torch.Tensor]:
         """: param x: (batch_size, num_patch, n_pixels)."""
         if patch_num is None:
@@ -547,7 +559,7 @@ class Molmo2VisionTransformer(nn.Module):
 
         x = self.add_pos_emb(x, patch_num)
 
-        hidden_states = self.transformer(x)
+        hidden_states = self.transformer(x, output_layers=output_layers)
         return hidden_states
 
 
@@ -850,12 +862,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         """: param images: (batch_size, num_crops, num_patch, n_pixels)."""
         B, T, N, D = images.shape
         images = images.view(B * T, N, D)
-        image_features = self.image_vit(images)
-
-        features = []
-        for layer in self.vit_layers:
-            features.append(image_features[layer])
-        image_features = torch.cat(features, dim=-1)
+        image_features = self.image_vit(images, output_layers=self.vit_layers)
+        image_features = torch.cat(image_features, dim=-1)
 
         if self.num_prefix_tokens > 0:
             image_features = image_features[:, 1:]

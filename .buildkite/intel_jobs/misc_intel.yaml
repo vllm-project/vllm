@@ -227,7 +227,7 @@ steps:
         limit: 1
   parallelism: 4
 
-- label: ":intel: (BMG) CPU Offload"
+- label: ":intel: (BMG) V1 KV Offload"
   key: xpu-cpu-offload
   timeout_in_minutes: 60
   device: intel_gpu
@@ -669,7 +669,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   no_plugin: true
   working_dir: "."
   env:

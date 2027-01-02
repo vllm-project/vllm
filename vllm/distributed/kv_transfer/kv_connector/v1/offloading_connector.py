@@ -49,7 +49,11 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -188,15 +192,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             num_computed_tokens,
             max_num_new_tokens=self._max_loadable_tokens(request, num_computed_tokens),
-            num_free_gpu_blocks=self._num_free_gpu_blocks(),
+            commit_readable_hits=self._commit_readable_hits(),
         )
 
-    def _num_free_gpu_blocks(self) -> int | None:
-        """Free GPU blocks, or None if an allocation may reclaim more."""
+    def _commit_readable_hits(self) -> bool:
+        """Whether to commit a hit that is readable now. Without block
+        reclaim, `prepare_load` pins it when its GPU blocks are allocated."""
         manager = self._kv_cache_manager
-        if manager is None or manager.reclaim_blocks is not None:
-            return None
-        return manager.get_num_free_blocks()
+        return manager is None or manager.reclaim_blocks is not None
 
     def _max_loadable_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -236,21 +239,39 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return False
         groups = self.scheduler.config.kv_group_configs
-        return len(groups) == len(self._kv_cache_config.kv_cache_groups) and all(
-            g.manager_cls is FullAttentionManager for g in groups
+        offloaded = {g.group_idx for g in groups}
+        return (
+            any(g.manager_cls is FullAttentionManager for g in groups)
+            and all(
+                g.manager_cls
+                in (FullAttentionManager, SlidingWindowManager, MambaManager)
+                for g in groups
+            )
+            and all(
+                i in offloaded or not issubclass(g.manager_cls, FullAttentionManager)
+                for i, g in enumerate(self._kv_cache_config.kv_cache_groups)
+            )
+        )
+
+    def get_loadable_window_group_ids(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_loadable_window_group_ids(
+            request, end_token
         )
 
     def update_state_after_alloc_for_range(
         self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
     ) -> None:
-        # The CPU worker can skip blocks within a chunk, so scheduler block
-        # alignment suffices even with multiple GPU blocks per CPU chunk.
-        assert self.supports_load_range and not load_range.window_group_ids
+        # The worker can skip blocks within a chunk, so scheduler block
+        # alignment suffices even with multiple GPU blocks per chunk.
+        assert self.supports_load_range
         self.scheduler.update_state_after_alloc(
             request,
             blocks,
             load_range.num_tokens,
-            load_start_token=load_range.start_token,
+            load_range=load_range,
         )
 
     def build_connector_meta(

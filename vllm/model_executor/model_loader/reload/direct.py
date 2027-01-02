@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
 import torch
+from torch.nn.parameter import UninitializedParameter
 
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config_or_none
@@ -288,32 +289,43 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
     return None
 
 
-def record_checkpoint_layout(model: torch.nn.Module) -> None:
+def record_checkpoint_layout(
+    model: torch.nn.Module, *, from_meta: bool = False
+) -> None:
     """Cold start, before post-load processing: remember each tensor's
     checkpoint layout and loader metadata, which tensors this model owns (those
     no other model recorded first), and which parameter names hold checkpoint
     tensors.
+
+    With `from_meta=True`, records the pre-PWAL layout from a meta-initialized
+    model before pre-processed peer weights are installed.
     Runs once; reloads reuse the cold-start record."""
     if hasattr(model, "_ckpt_param_names"):
         return
-    reason: str | None
-    if is_weights_pre_processed():
+    reason: str | None = None
+    if not from_meta and is_weights_pre_processed():
         reason = "pre-processed weights"  # already in runtime layout
     elif (reason := _module_refusal(model)) and envs.VLLM_RELOAD_MODE == "direct":
         raise RuntimeError(f"direct reload: {reason} is not supported")
     if reason:
         _log_layerwise(reason)
         return
-    # what cold start loaded, every update must load again; after a dummy
-    # start (nothing loaded) the first update sets it
-    model._required_params = model.__dict__.pop("_loaded_params", None)
+    # what cold start loaded, every update must load again; after a dummy or
+    # pre-processed start (load_weights did not run) the first update sets it
+    model._required_params = (
+        set() if from_meta else model.__dict__.pop("_loaded_params", None)
+    )
     # a model owns the tensors it records first; `begin` refuses a shared one
     # (a target lm_head in a draft) whose post-load processing re-laid it out
     model._ckpt_owner = object()  # tags owned tensors (ids of freed ones recur)
     for _, t in loadable_tensors(model):
-        if not t.is_meta and not hasattr(t, "_ckpt"):
+        if (
+            not hasattr(t, "_ckpt")
+            and not isinstance(t, UninitializedParameter)
+            and (from_meta or not t.is_meta)
+        ):
             attrs = _loader_attrs(t)
-            storage = t.untyped_storage().data_ptr()
+            storage = 0 if t.is_meta else t.untyped_storage().data_ptr()
             t._ckpt = (model._ckpt_owner, _layout(t), attrs, storage)
     # every name, aliases included: post-load processing may replace either
     model._ckpt_param_names = frozenset(

@@ -100,6 +100,8 @@ FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
     (103, 8, 1): 128,
     (103, 8, 2): 128,
     (103, 16, 4): 8,
+    (107, 4, 1): 128,
+    (107, 8, 2): 128,
 }
 
 # NCCL symmetric memory allreduce configuration based on H100 and GB200 benchmarks.
