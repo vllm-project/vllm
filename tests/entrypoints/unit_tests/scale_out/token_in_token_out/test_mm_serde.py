@@ -17,7 +17,7 @@ from transformers import (
     TokenizersBackend,
 )
 
-from vllm.config import ModelConfig
+from tests.config_utils import create_test_model_config
 from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
@@ -39,6 +39,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     RenderedGenerateRequest,
 )
 from vllm.inputs import MultiModalInput, mm_input
+from vllm.model_executor.models.qwen2_vl import QWEN2_VL_VISION_MAX_POSITION
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -49,21 +50,23 @@ from vllm.multimodal.inputs import (
     MultiModalSharedField,
     PlaceholderRange,
 )
+from vllm.multimodal.processing import PromptReplacement
 
 
-def _build_processor(tmp_path, config: PreTrainedConfig):
-    config.save_pretrained(tmp_path)
-    tokenizer = TokenizersBackend(
-        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
-        unk_token="[UNK]",
+def _build_processor(config: PreTrainedConfig, *, tokenizer=None, **kwargs):
+    if tokenizer is None:
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+        )
+    model_config = create_test_model_config(
+        config, dtype="float32", max_model_len=512, **kwargs
     )
-    model_config = ModelConfig(str(tmp_path), dtype="float32", max_model_len=512)
     return MULTIMODAL_REGISTRY.create_processor(model_config, tokenizer=tokenizer)
 
 
-def test_validate_transport_layout_uses_model_processor(tmp_path):
+def test_validate_transport_layout_uses_model_processor():
     processor = _build_processor(
-        tmp_path,
         SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]),
     )
     embeds = torch.zeros(2, 3)
@@ -71,7 +74,11 @@ def test_validate_transport_layout_uses_model_processor(tmp_path):
     item = MultiModalKwargsItem(
         {"image_embeds": MultiModalFieldElem(embeds, MultiModalBatchedField())}
     )
-    options = dict(placeholder_length=2, metadata_only=False, allow_metadata_only=False)
+    options = dict(
+        placeholder=PlaceholderRange(offset=0, length=2),
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
     processor.validate_preprocessed_item("image", item, **options)
 
     item = MultiModalKwargsItem(
@@ -94,10 +101,26 @@ def test_validate_transport_layout_uses_model_processor(tmp_path):
         ),
     ],
 )
-def qwen_feature_processor(request, tmp_path_factory):
+def qwen_feature_processor(request):
     config_cls, architecture = request.param
     config = config_cls(architectures=[architecture])
-    return _build_processor(tmp_path_factory.mktemp(architecture), config), config
+    return _build_processor(config), config
+
+
+@pytest.fixture(scope="module")
+def qwen_prompt_embedding_processor(qwen_feature_processor):
+    processor, config = qwen_feature_processor
+    return _build_processor(
+        config, tokenizer=processor.info.get_tokenizer(), enable_prompt_embeds=True
+    )
+
+
+@pytest.fixture(scope="module")
+def qwen_pruning_processors():
+    config = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
+    return {
+        rate: _build_processor(config, video_pruning_rate=rate) for rate in (0.0, 0.5)
+    }
 
 
 @pytest.mark.parametrize(
@@ -112,6 +135,8 @@ def qwen_feature_processor(request, tmp_path_factory):
         "multi-frame-image",
         "ec-metadata",
         "missing-ec",
+        "pixel-uint8",
+        "pixel-float8",
     ],
 )
 def test_validate_decoded_qwen_image_features(qwen_feature_processor, variant):
@@ -137,6 +162,10 @@ def test_validate_decoded_qwen_image_features(qwen_feature_processor, variant):
         image = MultiModalKwargsItem({})
     elif variant == "rank":
         image["pixel_values"] = MultiModalFieldElem(torch.zeros(1, 1, 1), pixels)
+    elif variant.startswith("pixel-"):
+        image["pixel_values"].data = image["pixel_values"].data.to(
+            torch.uint8 if variant == "pixel-uint8" else torch.float8_e4m3fn
+        )
     elif variant == "multi-frame-image":
         image["image_grid_thw"] = MultiModalFieldElem(torch.tensor([2, 16, 16]), grid)
         image["pixel_values"] = MultiModalFieldElem(
@@ -170,21 +199,441 @@ def test_validate_decoded_qwen_image_features(qwen_feature_processor, variant):
     (item,) = mm_kwargs_from_features(features)["image"]
     assert item is not None
     options = dict(
-        placeholder_length=features.mm_placeholders["image"][0].length,
+        placeholder=rebuild_mm_placeholders(features.mm_placeholders)["image"][0],
         metadata_only=payload is None,
         allow_metadata_only=variant == "ec-metadata",
     )
-    if variant in ("valid", "embeds", "ec-metadata"):
+    if variant in ("valid", "embeds", "ec-metadata", "pixel-uint8"):
         processor.validate_preprocessed_item("image", item, **options)
     else:
         with pytest.raises(ValueError, match="image|pixel_values"):
             processor.validate_preprocessed_item("image", item, **options)
 
 
-def test_qwen_derived_processor_keeps_its_own_feature_rules(tmp_path):
-    processor = _build_processor(
-        tmp_path, Qwen2VLConfig(architectures=["JinaVLForRanking"])
+def _qwen_video_item(config, key="pixel_values_videos"):
+    batched = MultiModalBatchedField(keep_on_cpu=True)
+    rows, width = (
+        (32, 1176)
+        if key == "pixel_values_videos"
+        else (8, config.get_text_config().hidden_size)
     )
+    item = MultiModalKwargsItem(
+        {
+            "video_grid_thw": MultiModalFieldElem(torch.tensor([2, 4, 4]), batched),
+            "second_per_grid_ts": MultiModalFieldElem(torch.tensor(1.0), batched),
+            "timestamps": MultiModalFieldElem([0.0, 1.0], batched),
+            key: MultiModalFieldElem(
+                torch.zeros(rows, width), MultiModalFlatField(slices=[slice(0, rows)])
+            ),
+        }
+    )
+    item["patches_per_video"] = MultiModalFieldElem(torch.tensor(32), batched)
+    if config.model_type == "qwen2_vl":
+        item["video_second_per_grid"] = MultiModalFieldElem(torch.tensor(1.0), batched)
+    return item
+
+
+@pytest.mark.parametrize("key", ["pixel_values_videos", "video_embeds"])
+def test_validate_decoded_qwen_video_features(qwen_feature_processor, key):
+    processor, config = qwen_feature_processor
+    item = _qwen_video_item(config, key)
+    item["second_per_grid_ts"].data = torch.tensor(1)
+    options = dict(metadata_only=False, allow_metadata_only=False)
+    processor.validate_preprocessed_item(
+        "video", item, placeholder=PlaceholderRange(offset=0, length=8), **options
+    )
+    if key == "pixel_values_videos":
+        item[key].data = item[key].data.to(torch.uint8)
+        processor.validate_preprocessed_item(
+            "video", item, placeholder=PlaceholderRange(offset=0, length=8), **options
+        )
+    with pytest.raises(ValueError, match="video placeholder length"):
+        processor.validate_preprocessed_item(
+            "video", item, placeholder=PlaceholderRange(offset=0, length=4), **options
+        )
+
+    item["video_grid_thw"].data = torch.tensor([1, 4, 4])
+    with pytest.raises(ValueError, match=key):
+        processor.validate_preprocessed_item(
+            "video", item, placeholder=PlaceholderRange(offset=0, length=4), **options
+        )
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.float8_e4m3fn],
+)
+def test_native_qwen_embedding_dtypes_batch_safely(
+    qwen_feature_processor, modality, dtype
+):
+    processor, config = qwen_feature_processor
+    rows = 4 if modality == "image" else 8
+    key = f"{modality}_embeds"
+    items = [
+        MultiModalKwargsItem(
+            {
+                f"{modality}_grid_thw": MultiModalFieldElem(
+                    torch.tensor([1 if modality == "image" else 2, 4, 4]),
+                    MultiModalBatchedField(keep_on_cpu=True),
+                ),
+                key: MultiModalFieldElem(
+                    torch.ones(rows, config.get_text_config().hidden_size).to(
+                        input_dtype
+                    ),
+                    MultiModalFlatField(slices=[slice(0, rows)]),
+                ),
+            }
+        )
+        for input_dtype in (torch.float16, dtype)
+    ]
+    options = dict(
+        placeholder=PlaceholderRange(offset=0, length=rows),
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
+    processor.validate_preprocessed_item(modality, items[0], **options)
+    if dtype == torch.float8_e4m3fn:
+        with pytest.raises(ValueError, match=key):
+            processor.validate_preprocessed_item(modality, items[1], **options)
+    else:
+        processor.validate_preprocessed_item(modality, items[1], **options)
+        batched = items[0][key].field.reduce_data([item[key] for item in items])
+        assert batched.shape == (rows * 2, config.get_text_config().hidden_size)
+        assert torch.equal(batched, torch.ones_like(batched))
+
+
+@pytest.mark.parametrize("modality", ["audio", "unknown"])
+def test_qwen_vision_features_reject_unsupported_modality(
+    qwen_feature_processor, modality
+):
+    processor, config = qwen_feature_processor
+    with pytest.raises(ValueError, match="Unsupported modality"):
+        processor.validate_preprocessed_item(
+            modality,
+            _qwen_video_item(config),
+            placeholder=PlaceholderRange(offset=0, length=8),
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "valid",
+        "disabled",
+        "bad-width",
+        "bad-length",
+        "sparse",
+        "bad-layout",
+        "non-float",
+        "float8",
+        "floating-dtype",
+        "metadata-allowed",
+        "metadata-denied",
+        "missing",
+        "rank",
+    ],
+)
+def test_native_qwen_prompt_embedding_features(
+    qwen_feature_processor, qwen_prompt_embedding_processor, variant
+):
+    disabled, config = qwen_feature_processor
+    processor = disabled if variant == "disabled" else qwen_prompt_embedding_processor
+    width = config.get_text_config().hidden_size
+    elem = MultiModalFieldElem(
+        torch.ones(2, width), MultiModalSharedField(batch_size=1)
+    )
+    item = MultiModalKwargsItem({"embedding": elem})
+    placeholder = PlaceholderRange(offset=0, length=2)
+    if variant == "bad-width":
+        elem.data = torch.ones(2, width + 1)
+    elif variant == "bad-length":
+        placeholder = PlaceholderRange(offset=0, length=3)
+    elif variant == "sparse":
+        placeholder = PlaceholderRange(
+            offset=0, length=2, is_embed=torch.tensor([True, False])
+        )
+    elif variant == "bad-layout":
+        elem.field = MultiModalBatchedField()
+    elif variant == "non-float":
+        elem.data = torch.ones(2, width, dtype=torch.int32)
+    elif variant == "float8":
+        elem.data = elem.data.to(torch.float8_e4m3fn)
+    elif variant == "floating-dtype":
+        elem.data = elem.data.double()
+    elif variant.startswith("metadata"):
+        item.clear()
+    elif variant == "missing":
+        item = None
+    elif variant == "rank":
+        elem.data = torch.ones(2, 1, width)
+    options = dict(
+        placeholder=placeholder,
+        metadata_only=variant.startswith("metadata"),
+        allow_metadata_only=variant == "metadata-allowed",
+    )
+    if variant in ("valid", "floating-dtype", "metadata-allowed"):
+        processor.validate_preprocessed_item("prompt_embeds", item, **options)
+        if variant != "metadata-allowed":
+            assert item is not None
+            expected_dtype = (
+                torch.float64 if variant == "floating-dtype" else torch.float32
+            )
+            assert item["embedding"].data is elem.data
+            assert item["embedding"].data.dtype == expected_dtype
+            assert torch.equal(
+                item["embedding"].data, torch.ones(2, width, dtype=expected_dtype)
+            )
+    else:
+        with pytest.raises(ValueError, match="prompt_embeds|embedding"):
+            processor.validate_preprocessed_item("prompt_embeds", item, **options)
+
+
+def test_qwen_prompt_embeddings_reject_video_pruning():
+    config = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
+    processor = _build_processor(
+        config, enable_prompt_embeds=True, video_pruning_rate=0.5
+    )
+    item = MultiModalKwargsItem(
+        {
+            "embedding": MultiModalFieldElem(
+                torch.ones(2, config.get_text_config().hidden_size),
+                MultiModalSharedField(batch_size=1),
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="video pruning"):
+        processor.validate_preprocessed_item(
+            "prompt_embeds",
+            item,
+            placeholder=PlaceholderRange(offset=0, length=2),
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+@pytest.mark.parametrize("key", ["pixel_values_videos", "video_embeds"])
+def test_qwen_video_encoder_tensors_must_follow_the_device(qwen_feature_processor, key):
+    processor, config = qwen_feature_processor
+    item = _qwen_video_item(config, key)
+    item[key].field = MultiModalFlatField(
+        slices=[slice(0, item[key].data.shape[0])], keep_on_cpu=True
+    )
+    with pytest.raises(ValueError, match=key):
+        processor.validate_preprocessed_item(
+            "video",
+            item,
+            placeholder=PlaceholderRange(offset=0, length=8),
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "empty",
+        "missing-grid",
+        "grid-layout",
+        "pixel-layout",
+        "rank",
+        "no-frames",
+        "odd-height",
+        "bad-seconds",
+        "missing-pixels",
+        "list-pixels",
+        "flat-dim",
+        "sparse-placeholder",
+        "grid-cpu-flag",
+        "seconds-cpu-flag",
+        "grid-device",
+        "seconds-device",
+        "pixel-float8",
+        "seconds-float8",
+        "patches-uint64",
+    ],
+)
+def test_qwen_video_features_reject_invalid_geometry(qwen_feature_processor, variant):
+    processor, config = qwen_feature_processor
+    item = _qwen_video_item(config)
+    placeholder = PlaceholderRange(offset=0, length=8)
+    if variant == "empty":
+        item.clear()
+    elif variant == "missing-grid":
+        item.pop("video_grid_thw")
+    elif variant == "grid-layout":
+        item["video_grid_thw"].field = MultiModalSharedField(batch_size=1)
+    elif variant == "pixel-layout":
+        item["pixel_values_videos"].field = MultiModalBatchedField()
+    elif variant == "rank":
+        item["pixel_values_videos"].data = torch.zeros(1, 32, 1176)
+    elif variant in ("no-frames", "odd-height"):
+        item["video_grid_thw"].data = torch.tensor(
+            [0, 4, 4] if variant == "no-frames" else [2, 1, 16]
+        )
+    elif variant == "bad-seconds":
+        item["second_per_grid_ts"].data = torch.ones(2)
+    elif variant in ("pixel-float8", "seconds-float8", "patches-uint64"):
+        key = {
+            "pixel-float8": "pixel_values_videos",
+            "seconds-float8": "second_per_grid_ts",
+            "patches-uint64": "patches_per_video",
+        }[variant]
+        item[key].data = item[key].data.to(
+            torch.uint64 if variant == "patches-uint64" else torch.float8_e4m3fn
+        )
+    elif variant == "missing-pixels":
+        item.pop("pixel_values_videos")
+    elif variant == "list-pixels":
+        item["pixel_values_videos"].data = [item["pixel_values_videos"].data]
+    elif variant == "flat-dim":
+        item["pixel_values_videos"].field = MultiModalFlatField(
+            slices=[slice(0, 32)], dim=1
+        )
+    elif variant.endswith("cpu-flag") or variant.endswith("device"):
+        key = "video_grid_thw" if variant.startswith("grid") else "second_per_grid_ts"
+        if variant.endswith("cpu-flag"):
+            item[key].field = MultiModalBatchedField()
+        else:
+            item[key].data = torch.empty_like(item[key].data, device="meta")
+    else:
+        placeholder = PlaceholderRange(
+            offset=0, length=8, is_embed=torch.tensor([True] * 7 + [False])
+        )
+    with pytest.raises(ValueError, match="video|second_per_grid_ts"):
+        processor.validate_preprocessed_item(
+            "video",
+            item,
+            placeholder=placeholder,
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+@pytest.mark.parametrize("variant", ["valid", "sparse", "wrong-length", "missing"])
+def test_qwen_cached_video_placeholder_matches_the_item(
+    qwen_feature_processor, variant
+):
+    processor, _ = qwen_feature_processor
+    update = PromptReplacement("video", target=[0], replacement=[0] * 8).resolve(0)
+    options = dict(
+        placeholder=PlaceholderRange(
+            offset=0,
+            length=4 if variant == "wrong-length" else 8,
+            is_embed=torch.tensor([True] * 7 + [False])
+            if variant == "sparse"
+            else None,
+        ),
+        metadata_only=False,
+        allow_metadata_only=False,
+        cached_prompt_updates=[] if variant == "missing" else [update],
+    )
+    if variant != "valid":
+        message = (
+            "placeholder must select every" if variant == "sparse" else "cached item"
+        )
+        with pytest.raises(ValueError, match=message):
+            processor.validate_preprocessed_item("video", None, **options)
+    else:
+        processor.validate_preprocessed_item("video", None, **options)
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), 0.0, -1.0, 1j, True])
+def test_qwen_video_rejects_invalid_timing(qwen_feature_processor, seconds):
+    processor, config = qwen_feature_processor
+    item = _qwen_video_item(config)
+    item["second_per_grid_ts"].data = torch.tensor(seconds)
+    with pytest.raises(ValueError, match="second_per_grid_ts"):
+        processor.validate_preprocessed_item(
+            "video",
+            item,
+            placeholder=PlaceholderRange(offset=0, length=8),
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+
+@pytest.mark.parametrize("extra_rows", [0, 2])
+@pytest.mark.parametrize("key", ["pixel_values_videos", "video_embeds"])
+def test_qwen_video_pixel_grid_fits_vision_positions(
+    qwen_feature_processor, extra_rows, key
+):
+    processor, config = qwen_feature_processor
+    height = QWEN2_VL_VISION_MAX_POSITION + extra_rows
+    pixels, embeds = height * 2, height // 2
+    item = _qwen_video_item(config, key)
+    item["video_grid_thw"].data = torch.tensor([1, height, 2])
+    item["patches_per_video"].data = torch.tensor(pixels)
+    rows = pixels if key == "pixel_values_videos" else embeds
+    item[key] = MultiModalFieldElem(
+        torch.zeros(1, item[key].data.shape[1]).expand(rows, -1),
+        MultiModalFlatField(slices=[slice(0, rows)]),
+    )
+    options = dict(
+        placeholder=PlaceholderRange(offset=0, length=embeds),
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
+    if extra_rows and key == "pixel_values_videos":
+        with pytest.raises(ValueError, match="position|grid"):
+            processor.validate_preprocessed_item("video", item, **options)
+    else:
+        processor.validate_preprocessed_item("video", item, **options)
+
+
+@pytest.mark.parametrize("allow_metadata_only", [False, True])
+def test_qwen_video_metadata_requires_remote_embeddings(
+    qwen_feature_processor, allow_metadata_only
+):
+    processor, config = qwen_feature_processor
+    item = _qwen_video_item(config)
+    item.pop("pixel_values_videos")
+    options = dict(
+        placeholder=PlaceholderRange(offset=0, length=8),
+        metadata_only=True,
+        allow_metadata_only=allow_metadata_only,
+    )
+    if allow_metadata_only:
+        processor.validate_preprocessed_item("video", item, **options)
+    else:
+        with pytest.raises(ValueError, match="video features require"):
+            processor.validate_preprocessed_item("video", item, **options)
+
+
+@pytest.mark.parametrize("pruning_rate", [0.0, 0.5], ids=["disabled", "enabled"])
+@pytest.mark.parametrize("payload", ["pixels", "embeds", "metadata", "cached"])
+def test_qwen_video_features_require_pruning_disabled(
+    qwen_pruning_processors, pruning_rate, payload
+):
+    processor = qwen_pruning_processors[pruning_rate]
+    key = "video_embeds" if payload == "embeds" else "pixel_values_videos"
+    item = _qwen_video_item(processor.info.get_hf_config(), key)
+    length = 4 if pruning_rate else 8
+    if payload == "metadata":
+        item = MultiModalKwargsItem({"video_grid_thw": item["video_grid_thw"]})
+    elif payload == "cached":
+        item = None
+    options = dict(
+        placeholder=PlaceholderRange(offset=0, length=length),
+        metadata_only=payload == "metadata",
+        allow_metadata_only=payload == "metadata",
+        cached_prompt_updates=[
+            PromptReplacement("video", target=[0], replacement=[0] * length).resolve(0)
+        ]
+        if payload == "cached"
+        else [],
+    )
+    if pruning_rate:
+        with pytest.raises(ValueError, match="video features.*video pruning"):
+            processor.validate_preprocessed_item("video", item, **options)
+    else:
+        processor.validate_preprocessed_item("video", item, **options)
+
+
+def test_qwen_derived_processor_keeps_its_own_feature_rules():
+    processor = _build_processor(Qwen2VLConfig(architectures=["JinaVLForRanking"]))
     item = MultiModalKwargsItem(
         {
             "image_grid_thw": MultiModalFieldElem(
@@ -195,7 +644,7 @@ def test_qwen_derived_processor_keeps_its_own_feature_rules(tmp_path):
     processor.validate_preprocessed_item(
         "image",
         item,
-        placeholder_length=1,
+        placeholder=PlaceholderRange(offset=0, length=1),
         metadata_only=True,
         allow_metadata_only=False,
     )

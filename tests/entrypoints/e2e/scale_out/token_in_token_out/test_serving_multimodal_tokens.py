@@ -10,7 +10,9 @@ tests (e.g. entrypoints/rl/weight_transfer/test_offline.py) deadlock-free.
 """
 
 import asyncio
+import copy
 import hashlib
+import io
 import json
 import threading
 import uuid
@@ -19,18 +21,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import numpy as np
+import pybase64 as base64
 import pytest
 import pytest_asyncio
 import torch
 from PIL import Image
 from safetensors.torch import save as save_safetensors
+from transformers import AutoConfig
 
 import vllm.envs as envs
+from tests.config_utils import create_test_vllm_config
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     decode_mm_kwargs_item,
     encode_mm_kwargs_item,
 )
+from vllm.multimodal.cache import ShmObjectStoreSenderCache, processor_cache_from_config
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFieldElem,
@@ -137,22 +143,388 @@ async def client(server: RemoteOpenAIServer):
         yield c
 
 
-@pytest.mark.parametrize(
-    "variants",
-    [
-        pytest.param(("self",), id="reserved-key"),
-        pytest.param(
-            ("grid", "empty", "rank", "frames"),
-            id="image-geometry",
-            marks=pytest.mark.skip_rust_frontend(
-                "does not run the Qwen image processor's feature validation"
-            ),
-        ),
-    ],
-)
-def test_generate_rejects_malformed_qwen_image_features(test_image, variants):
+class TestQwenFeatureValidation:
     model = "Qwen/Qwen2.5-VL-3B-Instruct"
-    args = ["--enable-scale-out", "--enforce-eager", "--max-model-len", "2048"]
+
+    @pytest.fixture(scope="class")
+    def qwen_client(self):
+        args = [
+            "--enable-scale-out",
+            "--enforce-eager",
+            "--no-enable-prefix-caching",
+            "--max-model-len",
+            "2048",
+        ]
+        if not envs.VLLM_USE_RUST_FRONTEND:
+            args.append("--enable-prompt-embeds")
+        with (
+            RemoteOpenAIServer(self.model, args) as server,
+            httpx.Client(
+                base_url=server.url_root,
+                headers={"Authorization": f"Bearer {server.DUMMY_API_KEY}"},
+                timeout=120,
+            ) as client,
+        ):
+            yield client
+
+    def _render_features(self, client, content):
+        rendered = client.post(
+            RENDER_ENDPOINT,
+            json={
+                "model": self.model,
+                "mm_payload": "tensors",
+                "messages": [{"role": "user", "content": content}],
+            },
+        )
+        rendered.raise_for_status()
+        return rendered.json()
+
+    @pytest.fixture(scope="class")
+    def qwen_feature_controls(self, qwen_client, test_image):
+        controls = {}
+
+        def get_control(modality):
+            if modality not in controls:
+                media_type = f"{modality}_url"
+                url = (
+                    encode_video_url(np.stack([np.asarray(test_image)] * 4))
+                    if modality == "video"
+                    else encode_image_url(test_image)
+                )
+                content = [
+                    {"type": media_type, media_type: {"url": url}},
+                    {"type": "text", "text": f"What color is this {modality}?"},
+                ]
+                valid = self._render_features(qwen_client, content)
+                valid["sampling_params"] = {"max_tokens": 1, "temperature": 0}
+                generated = qwen_client.post(GEN_ENDPOINT, json=valid)
+                assert generated.status_code == 200, generated.text
+                assert generated.json()["choices"][0]["token_ids"]
+                controls[modality] = (url, content, valid)
+            return copy.deepcopy(controls[modality])
+
+        return get_control
+
+    @pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
+    def test_generate_accepts_image_with_prompt_embeds(self, qwen_client, test_image):
+        hidden_size = (
+            AutoConfig.from_pretrained(self.model).get_text_config().hidden_size
+        )
+        buffer = io.BytesIO()
+        torch.save(torch.zeros(2, hidden_size), buffer)
+        response = qwen_client.post(
+            RENDER_ENDPOINT,
+            json={
+                "model": self.model,
+                "mm_payload": "tensors",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "prompt_embeds",
+                                "data": base64.b64encode(buffer.getvalue()).decode(),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": encode_image_url(test_image)},
+                            },
+                            {"type": "text", "text": "Describe the image."},
+                        ],
+                    }
+                ],
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        assert set(payload["features"]["mm_hashes"]) == {"image", "prompt_embeds"}
+        payload["sampling_params"] = {"max_tokens": 1, "temperature": 0}
+        generated = qwen_client.post(GEN_ENDPOINT, json=payload)
+        assert generated.status_code == 200, generated.text
+        assert generated.json()["choices"][0]["token_ids"]
+
+    @pytest.mark.skip_rust_frontend(
+        "does not implement Python feature-cache transport policy"
+    )
+    def test_generate_lru_feature_cache_transport_policy(self, qwen_client):
+        _assert_feature_cache_transport_policy(qwen_client, self.model, "lru")
+
+    @pytest.mark.parametrize(
+        ("modality", "variant"),
+        [
+            pytest.param(
+                modality,
+                variant,
+                id=f"{modality}-{variant}",
+                marks=(
+                    pytest.mark.skip_rust_frontend(
+                        f"does not validate native Qwen {modality} features"
+                    )
+                    if variant != "self"
+                    else ()
+                ),
+            )
+            for modality, variants in [
+                ("image", ("self", "grid", "empty", "rank", "frames")),
+                (
+                    "video",
+                    (
+                        "grid",
+                        "dtype",
+                        "mask",
+                        "cached-mask",
+                        "cached-span",
+                        "mixed-grid",
+                    ),
+                ),
+            ]
+            for variant in variants
+        ],
+    )
+    def test_generate_rejects_malformed_features(
+        self, qwen_client, qwen_feature_controls, modality, variant
+    ):
+        client = qwen_client
+        media_type = f"{modality}_url"
+        url, content, valid = qwen_feature_controls(modality)
+        features = copy.deepcopy(valid["features"])
+        if not variant.startswith("cached-"):
+            features["mm_hashes"][modality][0] = f"malformed-{variant}"
+        token_ids = valid["token_ids"]
+        control = valid
+        if variant == "mixed-grid":
+            image_url = encode_image_url(Image.new("RGB", (56, 56), color="blue"))
+            mixed = self._render_features(
+                client,
+                [*content, {"type": "image_url", "image_url": {"url": image_url}}],
+            )
+            token_ids = _collapse_placeholders(
+                mixed["token_ids"],
+                {"image": mixed["features"]["mm_placeholders"]["image"]},
+            )
+            features = {
+                key: {"video": value["video"]}
+                for key, value in mixed["features"].items()
+                if value
+            }
+            control = {
+                **valid,
+                "token_ids": token_ids,
+                "features": copy.deepcopy(features),
+                "content_parts": [{"type": "image_url", "url": image_url}],
+            }
+        if variant in ("grid", "mixed-grid"):
+            metadata = decode_mm_kwargs_item(features["mm_metadata"][modality][0])
+            metadata[f"{modality}_grid_thw"].data = torch.tensor([1, 2, 2])
+            features["mm_metadata"][modality][0] = encode_mm_kwargs_item(metadata)
+        elif variant == "dtype":
+            item = decode_mm_kwargs_item(features["kwargs_data"]["video"][0])
+            pixels = item["pixel_values_videos"]
+            pixels.data = pixels.data.to(torch.float8_e4m3fn)
+            features["kwargs_data"]["video"][0] = encode_mm_kwargs_item(item)
+        elif variant in ("mask", "cached-mask", "cached-span"):
+            if variant.startswith("cached-"):
+                warm = client.post(
+                    GEN_ENDPOINT,
+                    json={
+                        "token_ids": _collapse_placeholders(
+                            token_ids, features["mm_placeholders"]
+                        ),
+                        "content_parts": [{"type": media_type, "url": url}],
+                        "sampling_params": valid["sampling_params"],
+                        "return_token_ids": True,
+                    },
+                )
+                warm.raise_for_status()
+                result = warm.json()
+                token_ids = result["prompt_token_ids"]
+                features = {
+                    "mm_hashes": result["mm_hashes"],
+                    "mm_placeholders": result["mm_placeholders"],
+                }
+                cached = {**valid, "token_ids": token_ids, "features": features}
+                cached_response = client.post(GEN_ENDPOINT, json=cached)
+                assert cached_response.status_code == 200, cached_response.text
+                assert cached_response.json()["choices"][0]["token_ids"]
+                control = copy.deepcopy(cached)
+            placeholder = features["mm_placeholders"][modality][0]
+            if variant == "cached-span":
+                offset, length = placeholder["offset"], placeholder["length"]
+                token_ids = list(token_ids)
+                token_ids[offset : offset + length] *= 2
+                placeholder["length"] *= 2
+            else:
+                placeholder["is_embed"] = [
+                    i % 2 == 0 for i in range(placeholder["length"])
+                ]
+        else:
+            item = MultiModalKwargsItem({})
+            if variant in ("rank", "self", "frames"):
+                item = decode_mm_kwargs_item(features["kwargs_data"]["image"][0])
+                if variant == "rank":
+                    item["pixel_values"].data = torch.zeros(1, 1, 1)
+                elif variant == "self":
+                    item["self"] = item["image_grid_thw"]
+                else:
+                    metadata = decode_mm_kwargs_item(
+                        features["mm_metadata"]["image"][0]
+                    )
+                    grid = metadata["image_grid_thw"].data.clone()
+                    grid[0] = 2
+                    metadata["image_grid_thw"].data = grid
+                    features["mm_metadata"]["image"][0] = encode_mm_kwargs_item(
+                        metadata
+                    )
+                    pixels = item["pixel_values"]
+                    pixels.data = torch.cat([pixels.data, pixels.data])
+                    pixels.field = MultiModalFlatField(
+                        slices=[slice(0, pixels.data.shape[0])]
+                    )
+                    placeholder = features["mm_placeholders"]["image"][0]
+                    offset, length = placeholder["offset"], placeholder["length"]
+                    token_ids = list(token_ids)
+                    token_ids[offset : offset + length] *= 2
+                    placeholder["length"] *= 2
+            features["kwargs_data"]["image"][0] = encode_mm_kwargs_item(item)
+
+        for stream in (False, True):
+            rejected = client.post(
+                GEN_ENDPOINT,
+                json={
+                    **control,
+                    "token_ids": token_ids,
+                    "features": features,
+                    "stream": stream,
+                },
+            )
+            assert rejected.status_code == 400, rejected.text
+            assert rejected.json()["error"]["param"] == "features"
+            recovered = client.post(GEN_ENDPOINT, json=control)
+            assert recovered.status_code == 200, recovered.text
+            assert recovered.json()["choices"][0]["token_ids"]
+
+
+def _assert_feature_cache_transport_policy(client, model, cache_mode):
+    url = encode_video_url(np.zeros((4, 56, 56, 3), dtype=np.uint8))
+
+    def assert_tokens(response, stream=False):
+        assert response.status_code == 200, response.text
+        if stream:
+            lines = list(response.iter_lines())
+            assert "data: [DONE]" in lines
+            chunks = [
+                json.loads(line[6:])
+                for line in lines
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        else:
+            chunks = [response.json()]
+        assert chunks and all("error" not in chunk for chunk in chunks), response.text
+        assert any(
+            choice.get("token_ids") for chunk in chunks for choice in chunk["choices"]
+        ), response.text
+
+    rendered = client.post(
+        RENDER_ENDPOINT,
+        json={
+            "model": model,
+            "mm_payload": "tensors",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video_url", "video_url": {"url": url}},
+                        {"type": "text", "text": "Describe the video."},
+                    ],
+                }
+            ],
+        },
+    )
+    rendered.raise_for_status()
+    full = rendered.json()
+    full["sampling_params"] = {"max_tokens": 1, "temperature": 0}
+    warm_request = {
+        "token_ids": _collapse_placeholders(
+            full["token_ids"], full["features"]["mm_placeholders"]
+        ),
+        "content_parts": [{"type": "video_url", "url": url}],
+        "sampling_params": full["sampling_params"],
+        "return_token_ids": True,
+    }
+    warm = client.post(GEN_ENDPOINT, json=warm_request)
+    assert_tokens(warm)
+    result = warm.json()
+    cached = {
+        "token_ids": result["prompt_token_ids"],
+        "features": {
+            "mm_hashes": result["mm_hashes"],
+            "mm_placeholders": result["mm_placeholders"],
+        },
+        "sampling_params": full["sampling_params"],
+    }
+    for stream in (False, True):
+        response = client.post(GEN_ENDPOINT, json={**cached, "stream": stream})
+        if cache_mode == "lru":
+            assert_tokens(response, stream)
+        else:
+            assert response.status_code == 400, response.text
+            error = response.json()["error"]
+            assert error["param"] == "features"
+            assert "replicated LRU" in error["message"]
+        assert_tokens(client.post(GEN_ENDPOINT, json=warm_request))
+        assert_tokens(client.post(GEN_ENDPOINT, json=full))
+
+    if cache_mode == "lru":
+        sender = processor_cache_from_config(
+            create_test_vllm_config(
+                AutoConfig.from_pretrained(model),
+                model_config_kwargs={
+                    "dtype": "float32",
+                    "max_model_len": 2048,
+                    "mm_processor_cache_gb": 0.01,
+                    "mm_processor_cache_type": "shm",
+                },
+            )
+        )
+        assert isinstance(sender, ShmObjectStoreSenderCache)
+        try:
+            fresh_hash = uuid.uuid4().hex
+            item = decode_mm_kwargs_item(full["features"]["kwargs_data"]["video"][0])
+            handle, _ = sender.get_and_update_item((item, []), fresh_hash)
+            assert handle is not None and "address" in handle
+            sender.validate_input_item(handle, fresh_hash)
+            forwarded = copy.deepcopy(full)
+            forwarded["features"]["mm_hashes"]["video"][0] = fresh_hash
+            forwarded["features"]["kwargs_data"]["video"][0] = encode_mm_kwargs_item(
+                handle
+            )
+            for stream in (False, True):
+                rejected = client.post(
+                    GEN_ENDPOINT, json={**forwarded, "stream": stream}
+                )
+                assert rejected.status_code == 400, rejected.text
+                error = rejected.json()["error"]
+                assert error["param"] == "features"
+                assert "SHM handles are not accepted" in error["message"]
+                assert_tokens(client.post(GEN_ENDPOINT, json=full))
+        finally:
+            sender.close()
+
+
+@pytest.mark.skip_rust_frontend(
+    "does not implement Python feature-cache transport policy"
+)
+def test_generate_rejects_features_without_cache():
+    model = TestQwenFeatureValidation.model
+    args = [
+        "--enable-scale-out",
+        "--enforce-eager",
+        "--no-enable-prefix-caching",
+        "--max-model-len",
+        "2048",
+        "--mm-processor-cache-gb",
+        "0",
+    ]
     with (
         RemoteOpenAIServer(model, args) as server,
         httpx.Client(
@@ -161,7 +533,36 @@ def test_generate_rejects_malformed_qwen_image_features(test_image, variants):
             timeout=120,
         ) as client,
     ):
-        response = client.post(
+        _assert_feature_cache_transport_policy(client, model, "none")
+
+
+@pytest.mark.skip_rust_frontend(
+    "does not implement Python preprocessed video pruning gate"
+)
+def test_generate_rejects_pruned_video_features():
+    model = TestQwenFeatureValidation.model
+    args = [
+        "--enable-scale-out",
+        "--enforce-eager",
+        "--no-enable-prefix-caching",
+        "--max-model-len",
+        "2048",
+        "--video-pruning-rate",
+        "0.5",
+        "--limit-mm-per-prompt",
+        '{"image":1,"video":1}',
+    ]
+    video_url = encode_video_url(np.zeros((4, 56, 56, 3), dtype=np.uint8))
+    image_url = encode_image_url(Image.new("RGB", (56, 56), color="blue"))
+    with (
+        RemoteOpenAIServer(model, args) as server,
+        httpx.Client(
+            base_url=server.url_root,
+            headers={"Authorization": f"Bearer {server.DUMMY_API_KEY}"},
+            timeout=120,
+        ) as client,
+    ):
+        rendered = client.post(
             RENDER_ENDPOINT,
             json={
                 "model": model,
@@ -170,72 +571,38 @@ def test_generate_rejects_malformed_qwen_image_features(test_image, variants):
                     {
                         "role": "user",
                         "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": encode_image_url(test_image)},
-                            },
-                            {"type": "text", "text": "What color is this image?"},
+                            {"type": "video_url", "video_url": {"url": video_url}},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                            {"type": "text", "text": "Describe both."},
                         ],
                     }
                 ],
             },
         )
-        response.raise_for_status()
-        valid = response.json()
-        valid["sampling_params"] = {"max_tokens": 1, "temperature": 0}
-        assert client.post(GEN_ENDPOINT, json=valid).status_code == 200
-
-        for variant in variants:
-            features = response.json()["features"]
-            features["mm_hashes"]["image"][0] = f"malformed-{variant}"
-            token_ids = valid["token_ids"]
-            if variant == "grid":
-                metadata = decode_mm_kwargs_item(features["mm_metadata"]["image"][0])
-                metadata["image_grid_thw"].data = torch.tensor([1, 2, 2])
-                features["mm_metadata"]["image"][0] = encode_mm_kwargs_item(metadata)
-            else:
-                item = MultiModalKwargsItem({})
-                if variant in ("rank", "self", "frames"):
-                    item = decode_mm_kwargs_item(features["kwargs_data"]["image"][0])
-                    if variant == "rank":
-                        item["pixel_values"].data = torch.zeros(1, 1, 1)
-                    elif variant == "self":
-                        item["self"] = item["image_grid_thw"]
-                    else:
-                        metadata = decode_mm_kwargs_item(
-                            features["mm_metadata"]["image"][0]
-                        )
-                        grid = metadata["image_grid_thw"].data.clone()
-                        grid[0] = 2
-                        metadata["image_grid_thw"].data = grid
-                        features["mm_metadata"]["image"][0] = encode_mm_kwargs_item(
-                            metadata
-                        )
-                        pixels = item["pixel_values"]
-                        pixels.data = torch.cat([pixels.data, pixels.data])
-                        pixels.field = MultiModalFlatField(
-                            slices=[slice(0, pixels.data.shape[0])]
-                        )
-                        placeholder = features["mm_placeholders"]["image"][0]
-                        offset, length = placeholder["offset"], placeholder["length"]
-                        token_ids = list(token_ids)
-                        token_ids[offset : offset + length] *= 2
-                        placeholder["length"] *= 2
-                features["kwargs_data"]["image"][0] = encode_mm_kwargs_item(item)
-
-            for stream in (False, True):
-                rejected = client.post(
-                    GEN_ENDPOINT,
-                    json={
-                        **valid,
-                        "token_ids": token_ids,
-                        "features": features,
-                        "stream": stream,
+        rendered.raise_for_status()
+        payload = rendered.json()
+        assert set(payload["features"]["mm_hashes"]) == {"image", "video"}
+        payload["sampling_params"] = {"max_tokens": 1, "temperature": 0}
+        for stream in (False, True):
+            rejected = client.post(GEN_ENDPOINT, json={**payload, "stream": stream})
+            assert rejected.status_code == 400, rejected.text
+            error = rejected.json()["error"]
+            assert error["param"] == "features"
+            assert "video pruning" in error["message"]
+            control = client.post(
+                GEN_ENDPOINT,
+                json={
+                    "token_ids": [1, 2, 3],
+                    "sampling_params": {
+                        "max_tokens": 1,
+                        "temperature": 0,
+                        "ignore_eos": True,
                     },
-                )
-                assert rejected.status_code == 400, rejected.text
-                assert rejected.json()["error"]["param"] == "features"
-            assert client.post(GEN_ENDPOINT, json=valid).status_code == 200
+                },
+            )
+            assert control.status_code == 200, control.text
+            assert control.json()["choices"][0]["token_ids"]
+            assert client.get("/health").status_code == 200
 
 
 @pytest.mark.asyncio

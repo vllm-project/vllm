@@ -377,11 +377,30 @@ print(prefill_response["choices"][0]["token_ids"])
 
 Single-process clients can keep passing the full render response to
 `/inference/v1/generate` unchanged. If both payloads contain the same field,
-`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images,
-the Python frontend rejects malformed decoded tensors or grid and placeholder
-mismatches with HTTP 400 before engine submission. Image grids must describe
-exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
-in `kwargs_data` or `mm_metadata` for any model or modality.
+`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images
+and videos, the Python frontend rejects malformed decoded tensors, unsupported
+grids, or placeholder mismatches with HTTP 400 before engine submission. Image
+grids must describe exactly one frame.
+Qwen image and video placeholders must select every position for embeddings.
+The Python frontend also accepts the `prompt_embeds` passthrough modality when
+`--enable-prompt-embeds` is enabled. Its tensor must match the placeholder length
+and model embedding width. Other modality labels are rejected for these models.
+EC transfers do not carry prompt embeddings. Send their full tensor, or use a
+KV consumer with `kv_transfer_params.do_remote_prefill=true` and transferred KV
+covering their entire span, including when EC parameters are also present.
+Preprocessed video and prompt embeddings are unsupported with native Qwen2.5-VL
+video pruning. Disable video pruning for these feature payloads.
+Pixel and embedding tensors require float16, bfloat16, float32 or float64;
+pixel tensors also accept uint8.
+Video timing intervals must be finite and positive.
+Omitting cached tensor payloads requires the replicated LRU processor cache.
+Native Qwen2-VL and Qwen2.5-VL also require locally retained prompt metadata.
+Resend tensors if that metadata was evicted,
+even if the engine might still hold the tensors. With shared-memory or
+processor-only caches, resend tensors. SHM handles are not accepted as feature
+payloads.
+Both frontends return HTTP 400 for a reserved `self` field in `kwargs_data` or
+`mm_metadata` for any model or modality.
 
 ### Return the handoff from the encoder
 

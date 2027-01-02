@@ -105,6 +105,7 @@ from .interfaces import (
     SupportsQuant,
 )
 from .qwen2_vl import (
+    QWEN2_VL_VISION_MAX_POSITION,
     Qwen2VLDummyInputsBuilder,
     Qwen2VLFeatureProcessor,
     Qwen2VLMultiModalDataParser,
@@ -615,7 +616,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         )
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=8192,
+            max_position=QWEN2_VL_VISION_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )

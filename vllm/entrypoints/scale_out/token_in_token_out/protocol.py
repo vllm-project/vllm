@@ -326,21 +326,31 @@ class GenerateRequest(BaseModel):
     @model_validator(mode="after")
     def _require_transfer_for_metadata_only(self) -> "GenerateRequest":
         features = self.features
-        if (
-            not self._metadata_only_requires_transfer
-            or features is None
-            or self.ec_transfer_params
-        ):
+        if not self._metadata_only_requires_transfer or features is None:
             return self
         metadata_only = features.metadata_only_indices()
+        if self.ec_transfer_params:
+            metadata_only = {
+                m: indices
+                for m, indices in metadata_only.items()
+                if m == "prompt_embeds"
+            }
         if not metadata_only:
             return self
         kv_params = self.kv_transfer_params or {}
         if kv_params.get("do_remote_prefill") is not True:
-            raise ValueError(
-                "metadata-only multimodal items require ec_transfer_params "
-                "or kv_transfer_params with do_remote_prefill=true"
-            )
+            if "prompt_embeds" in metadata_only:
+                error = (
+                    "metadata-only prompt_embeds require kwargs_data with inline "
+                    "tensors, or kv_transfer_params with do_remote_prefill=true "
+                    "covering their entire span"
+                )
+            else:
+                error = (
+                    "metadata-only multimodal items require ec_transfer_params "
+                    "or kv_transfer_params with do_remote_prefill=true"
+                )
+            raise ValueError(error)
         sampling = self.sampling_params
         if (
             sampling.prompt_logprobs is not None

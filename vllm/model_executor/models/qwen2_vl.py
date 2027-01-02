@@ -73,6 +73,7 @@ from vllm.multimodal.inputs import (
     MultiModalFlatField,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
     VideoItem,
 )
 from vllm.multimodal.parse import (
@@ -89,6 +90,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
+from vllm.multimodal.processing.processor import ResolvedPromptUpdate
 from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -118,6 +120,8 @@ from .vision import (
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 14
+
+QWEN2_VL_VISION_MAX_POSITION = 8192
 
 # === Vision Inputs === #
 
@@ -571,7 +575,7 @@ class Qwen2VisionTransformer(nn.Module):
         head_dim = embed_dim // num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=8192,
+            max_position=QWEN2_VL_VISION_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -1594,76 +1598,156 @@ class Qwen2VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo])
 
 
 class Qwen2VLFeatureProcessor(Qwen2VLMultiModalProcessor):
-    """Validate preprocessed image geometry for Qwen2-VL and Qwen2.5-VL."""
+    """Validate preprocessed vision geometry for Qwen2-VL and Qwen2.5-VL."""
 
     def validate_preprocessed_item(
         self,
         modality: str,
-        item: MultiModalKwargsItem,
+        item: MultiModalKwargsItem | None,
         *,
-        placeholder_length: int,
+        placeholder: PlaceholderRange,
         metadata_only: bool,
         allow_metadata_only: bool,
+        cached_prompt_updates: Sequence[ResolvedPromptUpdate] = (),
     ) -> None:
-        super().validate_preprocessed_item(
-            modality,
-            item,
-            placeholder_length=placeholder_length,
-            metadata_only=metadata_only,
-            allow_metadata_only=allow_metadata_only,
-        )
-        if modality != "image":
+        if (
+            modality in ("video", "prompt_embeds")
+            and self.info.get_video_pruning_rate() is not None
+        ):
+            raise ValueError(f"{modality} features are unsupported with video pruning")
+        if modality == "prompt_embeds":
+            super().validate_preprocessed_item(
+                modality,
+                item,
+                placeholder=placeholder,
+                metadata_only=metadata_only,
+                allow_metadata_only=allow_metadata_only,
+                cached_prompt_updates=cached_prompt_updates,
+            )
+            return
+        if modality not in ("image", "video"):
+            raise ValueError(
+                "Unsupported modality for Qwen features. Expected image or video."
+            )
+        if placeholder.get_num_embeds() != placeholder.length:
+            raise ValueError(f"{modality} placeholder must select every embedding")
+        if item is None:
+            updates = [u for u in cached_prompt_updates if u.modality == modality]
+            if len(updates) != 1 or len(updates[0].content.full) != placeholder.length:
+                raise ValueError(
+                    f"{modality} placeholder does not match the cached item. "
+                    "Resend tensor features."
+                )
             return
 
-        grid_elem = item.get("image_grid_thw")
+        grid_key = f"{modality}_grid_thw"
+        grid_elem = item.get(grid_key)
         if (
             grid_elem is None
             or not isinstance(grid_elem.field, MultiModalBatchedField)
+            or not grid_elem.field.keep_on_cpu
             or not isinstance(grid := grid_elem.data, torch.Tensor)
+            or grid.device.type != "cpu"
             or grid.shape != (3,)
             or grid.dtype not in (torch.int32, torch.int64)
         ):
             raise ValueError(
-                "image_grid_thw must be a batched integer tensor of size 3"
+                f"{grid_key} must be a batched CPU integer tensor of size 3"
             )
 
         config = self.info.get_hf_config()
         vision = config.vision_config
         merge_size = vision.spatial_merge_size
         t, h, w = grid.tolist()
-        if t != 1 or min(h, w) <= 0 or h % merge_size or w % merge_size:
-            raise ValueError("image_grid_thw has invalid patch dimensions")
+        if (
+            min(t, h, w) <= 0
+            or (modality == "image" and t != 1)
+            or h % merge_size
+            or w % merge_size
+        ):
+            raise ValueError(f"{grid_key} has invalid patch dimensions")
 
         patches = t * h * w
         embeds = patches // merge_size**2
-        if placeholder_length != embeds:
+        if placeholder.length != embeds:
             raise ValueError(
-                "image_grid_thw does not match the image placeholder length"
+                f"{grid_key} does not match the {modality} placeholder length"
             )
 
         keys = item.keys()
-        if keys == {"image_grid_thw"} and metadata_only and allow_metadata_only:
+        if modality == "video":
+            metadata_keys = {
+                "timestamps",
+                "second_per_grid_ts",
+                "patches_per_video",
+                "video_second_per_grid",
+            }
+            keys = keys - metadata_keys
+            for key in item.keys() & metadata_keys:
+                elem = item[key]
+                if not isinstance(elem.field, MultiModalBatchedField):
+                    raise ValueError(f"{key} must be a batched video metadata field")
+                if isinstance(elem.data, torch.Tensor) and elem.data.dtype not in (
+                    torch.bool,
+                    torch.uint8,
+                    torch.int8,
+                    torch.int16,
+                    torch.int32,
+                    torch.int64,
+                    torch.float16,
+                    torch.bfloat16,
+                    torch.float32,
+                    torch.float64,
+                ):
+                    raise ValueError(f"{key} has an unsupported tensor dtype")
+            seconds = item.get("second_per_grid_ts")
+            if seconds is not None:
+                if (
+                    not seconds.field.keep_on_cpu
+                    or not isinstance(seconds.data, torch.Tensor)
+                    or seconds.data.device.type != "cpu"
+                    or seconds.data.ndim != 0
+                    or seconds.data.is_complex()
+                    or seconds.data.dtype == torch.bool
+                ):
+                    raise ValueError("second_per_grid_ts must be a real CPU scalar")
+                interval = seconds.data.item()
+                if not math.isfinite(interval) or interval <= 0:
+                    raise ValueError("second_per_grid_ts must be finite and positive")
+        pixel_key = "pixel_values" if modality == "image" else "pixel_values_videos"
+        embed_key = f"{modality}_embeds"
+        if keys == {grid_key} and metadata_only and allow_metadata_only:
             return
-        if keys == {"image_grid_thw", "pixel_values"}:
+        if keys == {grid_key, pixel_key}:
+            if max(h, w) > QWEN2_VL_VISION_MAX_POSITION:
+                raise ValueError(f"{grid_key} exceeds the vision rotary table")
             pixel_width = (
                 vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
             )
-            key, shape = "pixel_values", (patches, pixel_width)
-        elif keys == {"image_grid_thw", "image_embeds"}:
-            key, shape = "image_embeds", (embeds, config.get_text_config().hidden_size)
+            key, shape = pixel_key, (patches, pixel_width)
+        elif keys == {grid_key, embed_key}:
+            key, shape = embed_key, (embeds, config.get_text_config().hidden_size)
         else:
-            raise ValueError("Image features require pixel_values or image_embeds")
+            raise ValueError(f"{modality} features require {pixel_key} or {embed_key}")
 
         elem = item[key]
         if (
             not isinstance(elem.field, MultiModalFlatField)
             or elem.field.dim != 0
+            or elem.field.keep_on_cpu
             or not isinstance(elem.data, torch.Tensor)
             or elem.data.shape != shape
         ):
             raise ValueError(
                 f"{key} must be a tensor of shape {shape} matching the grid"
             )
+        if elem.data.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ) and not (key == pixel_key and elem.data.dtype == torch.uint8):
+            raise ValueError(f"{key} has an unsupported tensor dtype")
 
 
 @MULTIMODAL_REGISTRY.register_processor(

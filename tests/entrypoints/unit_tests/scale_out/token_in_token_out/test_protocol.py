@@ -10,8 +10,12 @@ fail loudly if the validator semantics ever drift.
 import json
 
 import pytest
+import torch
 from pydantic import TypeAdapter, ValidationError
 
+from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
+    encode_mm_kwargs_item,
+)
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     DerenderChatRequest,
     DerenderChatStreamRequest,
@@ -30,8 +34,15 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     MultiModalFeatures,
     ParseContext,
     PlaceholderRangeInfo,
+    RenderedGenerateRequest,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    MultiModalSharedField,
+)
 from vllm.sampling_params import SamplingParams
 
 
@@ -215,6 +226,55 @@ def test_tensor_reference_with_metadata_does_not_require_ec():
     (reference,) = request.features.kwargs_refs["image"]
     assert reference is not None
     assert reference.uri == "s3://tensor-bucket/tenant/request/image-0"
+
+
+@pytest.mark.parametrize(
+    ("modality", "transfer", "full_tensor", "rendered", "remote_tokens", "error"),
+    [
+        ("prompt_embeds", "ec", False, False, None, "prompt_embeds require kwargs"),
+        ("prompt_embeds", "ec+kv", False, False, None, None),
+        ("prompt_embeds", "ec+kv", False, False, 1, "outside transferred KV"),
+        ("prompt_embeds", "kv", False, False, None, None),
+        ("prompt_embeds", "ec", True, False, None, None),
+        ("image", "ec", False, False, None, None),
+        ("prompt_embeds", "ec", False, True, None, None),
+    ],
+)
+def test_prompt_embedding_metadata_requires_kv_or_tensor_payload(
+    modality, transfer, full_tensor, rendered, remote_tokens, error
+):
+    item = MultiModalKwargsItem({})
+    if modality == "image":
+        item["image_grid_thw"] = MultiModalFieldElem(
+            torch.tensor([1, 2, 2]), MultiModalBatchedField(keep_on_cpu=True)
+        )
+    features = _features({modality: [(0, 2, None)]}).model_dump()
+    features["mm_metadata"] = {modality: [encode_mm_kwargs_item(item)]}
+    if full_tensor:
+        item["embedding"] = MultiModalFieldElem(
+            torch.ones(2, 4), MultiModalSharedField(batch_size=1)
+        )
+        features["kwargs_data"] = {modality: [encode_mm_kwargs_item(item)]}
+    payload = {**_base_payload(), "features": features}
+    if "ec" in transfer:
+        payload["ec_transfer_params"] = {"do_remote": True}
+    if "kv" in transfer:
+        kv_params = {"do_remote_prefill": True}
+        if remote_tokens is not None:
+            kv_params["remote_num_tokens"] = remote_tokens
+        payload["kv_transfer_params"] = kv_params
+    request_cls = RenderedGenerateRequest if rendered else GenerateRequest
+    if error:
+        with pytest.raises(ValidationError, match=error):
+            request_cls.model_validate(payload)
+    else:
+        request = request_cls.model_validate(payload)
+        assert request.features is not None
+        assert request.features.metadata_only_indices() == (
+            {} if full_tensor else {modality: {0}}
+        )
+        assert request.ec_transfer_params == payload.get("ec_transfer_params")
+        assert request.kv_transfer_params == payload.get("kv_transfer_params")
 
 
 @pytest.mark.parametrize(

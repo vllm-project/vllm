@@ -41,6 +41,7 @@ from ..inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
     MultiModalKwargsOptionalItems,
+    MultiModalSharedField,
     PlaceholderRange,
 )
 from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItems
@@ -1319,18 +1320,56 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     def validate_preprocessed_item(
         self,
         modality: str,
-        item: MultiModalKwargsItem,
+        item: MultiModalKwargsItem | None,
         *,
-        placeholder_length: int,
+        placeholder: PlaceholderRange,
         metadata_only: bool,
         allow_metadata_only: bool,
+        cached_prompt_updates: Sequence[ResolvedPromptUpdate] = (),
     ) -> None:
         """Raise `ValueError` for invalid preprocessed input before admission.
 
+        `item` is `None` when tensors are resolved by a trusted cache.
+        `cached_prompt_updates` describes its cached placeholder layout.
         `metadata_only` describes the submitted item. `allow_metadata_only`
         indicates that a remote cache consumer can supply its embeddings.
         """
-        if modality == "image" and not metadata_only:
+        if modality == "prompt_embeds":
+            config = self.info.ctx.model_config
+            if not config.enable_prompt_embeds:
+                raise ValueError("prompt_embeds requires --enable-prompt-embeds")
+            if placeholder.get_num_embeds() != placeholder.length:
+                raise ValueError(
+                    "prompt_embeds placeholder must select every embedding"
+                )
+            if item is not None and not item and metadata_only and allow_metadata_only:
+                return
+            elem = item.get("embedding") if item is not None else None
+            if (
+                item is None
+                or item.keys() != {"embedding"}
+                or elem is None
+                or not isinstance(elem.field, MultiModalSharedField)
+                or elem.field.batch_size != 1
+                or elem.field.keep_on_cpu
+                or not isinstance(embeds := elem.data, torch.Tensor)
+                or embeds.device.type != "cpu"
+                or embeds.ndim != 2
+                or embeds.dtype
+                not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            ):
+                raise ValueError(
+                    "prompt_embeds features require a shared CPU floating tensor"
+                )
+            hidden_size = getattr(
+                config.hf_text_config, "word_embed_proj_dim", config.get_hidden_size()
+            )
+            if embeds.shape != (placeholder.length, hidden_size):
+                raise ValueError(
+                    "prompt_embeds shape must match its placeholder and model width"
+                )
+            return
+        if item is not None and modality == "image" and not metadata_only:
             self.validate_mm_field_layout(modality, item)
 
     @abstractmethod
