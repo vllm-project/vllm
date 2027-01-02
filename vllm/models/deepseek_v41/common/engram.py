@@ -1721,6 +1721,10 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    # A model's own TP all-gather of a 2-D tensor's last dimension for the
+    # TP-sharded heads and wkv output (set_column_gather); None uses the TP
+    # group's.
+    _gather_columns: Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def __init__(
         self,
@@ -1866,10 +1870,24 @@ class Engram(nn.Module):
             return _gather_engram_rows(staged, num_tokens)
         return self.staged_rows[:num_tokens]
 
+    def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        """All-gather the TP-sharded heads and wkv output with `gather` (a
+        2-D tensor's last dimension, every rank's columns side by side)
+        instead of the TP group's all-gather. For TP-sharded tables without
+        sequence parallelism or a DP-shared table."""
+        assert self.embed_tokens.tp_size > 1 and self.embed_tokens.dp_size == 1
+        assert not self.use_sequence_parallel and self._batch is None
+        self._gather_columns = gather
+        self.wkv.gather_output = False
+
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
         """Gather heads, returning only local tokens when SP is enabled."""
         rows = self._ready_rows(hash_ids.shape[0])
         if self.embed_tokens.tp_size == 1:
+            return rows[:, : self.embed_tokens.n_hash_cols]
+        if self._gather_columns is not None:
+            dim = rows.shape[-1]
+            rows = self._gather_columns(rows.flatten(1)).unflatten(1, (-1, dim))
             return rows[:, : self.embed_tokens.n_hash_cols]
         if self.use_sequence_parallel:
             tp_size = self.embed_tokens.tp_size
@@ -1901,6 +1919,8 @@ class Engram(nn.Module):
             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
+        if self._gather_columns is not None:
+            kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
         if self.use_sequence_parallel:

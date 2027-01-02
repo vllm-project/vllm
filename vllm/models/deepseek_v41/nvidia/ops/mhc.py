@@ -48,8 +48,12 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
     config = vllm_config.model_config.hf_config
     # DeepGEMM's prenorm kernel requires K % 64 == 0, N % 8 == 0, and N <= 32.
     mix_size = config.hc_mult * (config.hc_mult + 2)
+    supported_arch = current_platform.is_device_capability_family(100) or (
+        current_platform.is_device_capability(90)
+        and supports_mhc_all_reduce(vllm_config)
+    )
     return (
-        current_platform.is_device_capability_family(100)
+        supported_arch
         and is_deep_gemm_supported()
         and config.hidden_size % 64 == 0
         and 0 < mix_size <= 32
@@ -60,14 +64,18 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
 
 def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
     """Whether the mHC boundaries fuse the TP all-reduce (`AllReduceMHC`):
-    at TP4 on SM100, whose overlap path it serves; it needs NVLink
-    multicast."""
+    at TP4 on SM100 and TP8 on SM90, whose overlap path it serves; both need
+    NVLink multicast."""
     parallel = vllm_config.parallel_config
     config = vllm_config.model_config.hf_config
-    if not current_platform.is_device_capability_family(100):
+    if current_platform.is_device_capability(90):
+        tp_size = 8
+    elif current_platform.is_device_capability_family(100):
+        tp_size = 4
+    else:
         return False
     if (
-        parallel.tensor_parallel_size != 4
+        parallel.tensor_parallel_size != tp_size
         or parallel.enable_expert_parallel
         or config.hidden_size != 5120
         or config.hc_mult != 4

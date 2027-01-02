@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.utils import get_pp_indices
@@ -1018,6 +1019,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
+        self.lamport_all_gather: typing.Any = None
+        extra_cfg = (
+            vllm_config.additional_config
+            if isinstance(vllm_config.additional_config, dict)
+            else {}
+        )
+        if (
+            current_platform.is_device_capability(90)
+            and not self.use_sequence_parallel
+            and extra_cfg.get("sm90_lamport_all_gather", True)
+        ):
+            self._init_lamport_all_gather(vllm_config)
         if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
             # A MoE's top-k finalize folds into the next layer's first mHC
             # boundary, which the last local layer lacks and an engram layer
@@ -1118,6 +1131,45 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+
+    def _init_lamport_all_gather(self, vllm_config: VllmConfig) -> None:
+        """Build a shared NVLink-multicast LamportAllGather on SM90 for
+        TP-sharded Engram column gathers and LM-head logits. Collective over
+        the TP group."""
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        if tp_size <= 1:
+            return
+        comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        if comm is None or not getattr(comm, "mnnvl_lamport_ag_multicast_ptr", 0):
+            return
+        from .ops.cute_dsl import LamportAllGather
+
+        # 12 MiB total across 3 Lamport generations x TP ranks (512 KiB/rank
+        # at TP8: covers up to 8 FP32 / 16 BF16 logits rows and 80+ Engram
+        # rows, staying strictly below the 1 MiB/rank NCCL crossover).
+        rank_capacity_bytes = max(512 << 10, (4 << 20) // tp_size)
+        rank_capacity_bytes = (rank_capacity_bytes // 16) * 16
+        all_gather = LamportAllGather(
+            rank_capacity_bytes=rank_capacity_bytes,
+            device=current_platform.current_device(),
+        )
+        self.lamport_all_gather = all_gather
+
+        def gather_columns(x: torch.Tensor) -> torch.Tensor:
+            if all_gather.accepts(x):
+                gathered = all_gather(x)
+                return gathered.view(-1, *x.shape).movedim(0, -2).flatten(-2)
+            return tensor_model_parallel_all_gather(x, dim=-1)
+
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            engram = getattr(layer, "engram", None)
+            if (
+                engram is not None
+                and engram.embed_tokens.tp_size > 1
+                and engram.embed_tokens.dp_size == 1
+                and engram._batch is None
+            ):
+                engram.set_column_gather(gather_columns)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1811,7 +1863,18 @@ class DeepseekV41LLMForCausalLM(
             )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        if self.model.lamport_all_gather is not None and isinstance(
+            self.lm_head, ParallelLMHead
+        ):
+            from .specialized_decode.logits.logits import (
+                SpecializedDecodeLogitsProcessor,
+            )
+
+            self.logits_processor = SpecializedDecodeLogitsProcessor(
+                config.vocab_size, self.model.lamport_all_gather
+            )
+        else:
+            self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
