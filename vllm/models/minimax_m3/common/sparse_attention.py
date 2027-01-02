@@ -631,6 +631,31 @@ def select_main_backend_and_impl_cls(
     NVFP4 is MSA-only. The MSA/FlashInfer modules are imported lazily to avoid
     import errors on unsupported platforms.
     """
+    if get_kv_quant_mode(kv_cache_dtype).is_octave:
+        if not current_platform.is_rocm():
+            raise ValueError("MiniMax M3 Octave KV cache needs ROCm")
+        if kv_cache_dtype not in ("octave_k3v3", "octave_k3v4"):
+            raise ValueError(
+                "MiniMax M3 supports the octave_k3v3 and octave_k3v4 KV cache "
+                f"dtypes, got {kv_cache_dtype}"
+            )
+        if num_kv_heads != 1:
+            raise ValueError(
+                "MiniMax M3 Octave KV cache needs one KV head per rank "
+                f"(tensor parallel size >= 4); got {num_kv_heads}"
+            )
+        from vllm.models.minimax_m3.amd.sparse_attention_octave import (
+            MiniMaxM3SparseRocmOctaveBackend,
+            MiniMaxM3SparseRocmOctaveImpl,
+        )
+
+        logger.info_once(
+            "MiniMax M3 sparse attention selected ROCm Octave (kv_cache_dtype=%s, "
+            "topk_blocks=%s)",
+            kv_cache_dtype,
+            topk_blocks,
+        )
+        return MiniMaxM3SparseRocmOctaveBackend, MiniMaxM3SparseRocmOctaveImpl
     use_aiter_sparse_pa = minimax_m3_use_aiter_sparse_pa(
         num_kv_heads, emits_sparse_block_table=emits_sparse_block_table
     )

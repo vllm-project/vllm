@@ -45,6 +45,21 @@ For example, Qwen3.5-122B-A10B has 32 query heads and 2 KV heads. TP=2 gives
 a local ratio of 16, which RDNA4 can handle. TP=4 gives a local ratio of 8,
 which all three tiers support.
 
+### MiniMax-M3 (block-sparse attention)
+
+MiniMax-M3's block-sparse (MSA) layers use the same `octave_k3v3` /
+`octave_k3v4` cache dtypes through their own sparse-attention backend
+(head size 128, 64 rotary dims, 4 KV heads): 112 bytes per token per KV head
+for `octave_k3v3` vs 256 for `fp8`. Only the sparse layers' main K/V are
+packed: the MSA indexer cache stays fp8, and the three dense layers use an fp8
+KV cache. The Octave path needs one KV head per rank (tensor parallel size
+>= 4) and the fp8 MSA indexer (`--attention-config.indexer_kv_dtype fp8`); it
+was validated with the AITER sparse-attention settings
+`VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT=1`, `VLLM_KV_CACHE_LAYOUT=HND` and
+`--block-size 128`. The store packs each token's K/V in a Triton kernel;
+decode reads the packed rows of the selected blocks; prefill dequantizes the
+step's pages to fp8 and runs the AITER sparse prefill.
+
 ## Format
 
 One slot per (token, KV head). V is always rotated as one 256-dim block
