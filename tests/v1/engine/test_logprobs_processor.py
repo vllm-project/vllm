@@ -10,8 +10,6 @@ row), the trailing positions are populated with sentinel values
 `num_logprobs + 1` entries so those sentinels never reach the user.
 """
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
@@ -22,9 +20,26 @@ from vllm.logprobs import (
     create_sample_logprobs,
 )
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import EngineCoreOutput
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+
+
+def _engine_request(
+    sampling_params: SamplingParams, prompt_token_ids: list[int]
+) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="req-0",
+        external_req_id="req-0",
+        prompt_token_ids=prompt_token_ids,
+        mm_features=None,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
 
 
 def _make_processor(
@@ -175,7 +190,7 @@ def test_sample_logprobs_skip_detokenize():
     params = SamplingParams(logprobs=2, flat_logprobs=True)
     params._detokenize_logprobs = False
     processor = LogprobsProcessor.from_new_request(
-        tokenizer=object(), request=SimpleNamespace(sampling_params=params)
+        tokenizer=object(), request=_engine_request(params, [])
     )
     for step in _engine_steps(4, 3, 3):
         processor._update_sample_logprobs(step)
@@ -191,7 +206,7 @@ def test_prompt_logprob_start_pads_unscored_positions(flat_logprobs):
         prompt_logprobs=0, prompt_logprob_start=2, flat_logprobs=flat_logprobs
     )
     processor = LogprobsProcessor.from_new_request(
-        None, SimpleNamespace(sampling_params=params)
+        None, _engine_request(params, [0, 1, 2, 3, 4])
     )
     processor._update_prompt_logprobs(
         LogprobsTensors(
@@ -212,17 +227,24 @@ def test_prompt_logprob_start_pads_unscored_positions(flat_logprobs):
 
 
 class _ByteFallbackTokenizer:
-    """Ids 11 then 12 are the two bytes of "é", each alone U+FFFD; any other
-    id is one letter."""
+    """Ids 11 then 12 are the two bytes of "é"; 21-24 are the four bytes of
+    "😀". Each incomplete prefix is U+FFFD; any other id is one letter."""
 
     def decode(self, ids):
         text, i = [], 0
         while i < len(ids):
-            if ids[i : i + 2] == [11, 12]:
+            if ids[i : i + 4] == [21, 22, 23, 24]:
+                text.append("😀")
+                i += 4
+            elif ids[i : i + 2] == [11, 12]:
                 text.append("é")
                 i += 2
             else:
-                text.append("\ufffd" if ids[i] in (11, 12) else chr(97 + ids[i] % 26))
+                text.append(
+                    "\ufffd"
+                    if ids[i] in (11, 12, 21, 22, 23, 24)
+                    else chr(97 + ids[i] % 26)
+                )
                 i += 1
         return "".join(text)
 
@@ -284,3 +306,96 @@ def test_byte_fallback_context_spans_rows_and_batches(prompt, flat_logprobs, spl
         ["é", "u"],
         ["n", "u", ""],
     ]
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_prompt_logprobs_byte_fallback_across_position_0_and_1(flat_logprobs):
+    """A multi-byte UTF-8 character split across prompt positions 0 and 1
+    uses the unscored position-0 prompt token ID as context."""
+    # Prompt tokens: [11, 12, 0] -> "é" (bytes 11, 12) + "a" (0).
+    params = SamplingParams(prompt_logprobs=1, flat_logprobs=flat_logprobs)
+    request = _engine_request(params, [11, 12, 0])
+    processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
+    assert processor.unscored_prompt_token_ids == (11,)
+
+    # Engine scores prompt positions 1 (token 12) and 2 (token 0).
+    processor._update_prompt_logprobs(
+        LogprobsTensors(
+            logprob_token_ids=torch.tensor([[12, 20], [0, 20]], dtype=torch.int32),
+            logprobs=torch.tensor([[-0.5, -1.0], [-0.2, -1.5]], dtype=torch.float32),
+            selected_token_ranks=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert not prompt_logprobs[0]
+    assert prompt_logprobs[1] is not None
+    assert prompt_logprobs[1][12].decoded_token == "é"
+    assert prompt_logprobs[2] is not None
+    assert prompt_logprobs[2][0].decoded_token == "a"
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_prompt_logprobs_byte_fallback_across_prompt_logprob_start(flat_logprobs):
+    """A multi-byte UTF-8 character split across the unscored
+    prompt_logprob_start boundary still reconstructs cleanly."""
+    # prompt_logprob_start=2 -> positions 0, 1, 2 are unscored;
+    # position 3 is the first scored position.
+    # Prompt tokens: [0, 1, 11, 12, 2] -> "abéc"
+    params = SamplingParams(
+        prompt_logprobs=1, prompt_logprob_start=2, flat_logprobs=flat_logprobs
+    )
+    request = _engine_request(params, [0, 1, 11, 12, 2])
+    processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
+    assert processor.unscored_prompt_token_ids == (0, 1, 11)
+
+    processor._update_prompt_logprobs(
+        LogprobsTensors(
+            logprob_token_ids=torch.tensor([[12, 20], [2, 20]], dtype=torch.int32),
+            logprobs=torch.tensor([[-0.5, -1.0], [-0.2, -1.5]], dtype=torch.float32),
+            selected_token_ranks=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert prompt_logprobs[3] is not None
+    assert prompt_logprobs[3][12].decoded_token == "é"
+    assert prompt_logprobs[4] is not None
+    assert prompt_logprobs[4][2].decoded_token == "c"
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_prompt_logprobs_byte_fallback_long_prefix_keeps_utf8_window(flat_logprobs):
+    """A long skipped prefix stores only the last 4 token IDs, which is
+    enough to reconstruct a 4-byte character split across the boundary."""
+    # 29 letter tokens (ids 0-7) plus 21,22,23 are unscored; 24 completes "😀".
+    skipped = 32
+    letters = [i % 8 for i in range(skipped - 3)]
+    prompt_token_ids = letters + [21, 22, 23, 24, 2]
+    params = SamplingParams(
+        prompt_logprobs=1,
+        prompt_logprob_start=skipped - 1,
+        flat_logprobs=flat_logprobs,
+    )
+    request = _engine_request(params, prompt_token_ids)
+    processor = LogprobsProcessor.from_new_request(_ByteFallbackTokenizer(), request)
+    assert processor.unscored_prompt_token_ids == (4, 21, 22, 23)
+
+    processor._update_prompt_logprobs(
+        LogprobsTensors(
+            logprob_token_ids=torch.tensor([[24, 20], [2, 20]], dtype=torch.int32),
+            logprobs=torch.tensor([[-0.5, -1.0], [-0.2, -1.5]], dtype=torch.float32),
+            selected_token_ranks=torch.tensor([1, 1], dtype=torch.int32),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    scored_emoji = prompt_logprobs[skipped]
+    scored_letter = prompt_logprobs[skipped + 1]
+    assert scored_emoji is not None
+    assert scored_emoji[24].decoded_token == "😀"
+    assert scored_letter is not None
+    assert scored_letter[2].decoded_token == "c"
