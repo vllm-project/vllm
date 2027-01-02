@@ -303,6 +303,7 @@ pub(crate) fn prepare_responses_request(
         add_special_tokens: false,
         data_parallel_rank: ctx.data_parallel_rank,
         session_id,
+        kv_hints: None,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: output_text_logprobs,

@@ -230,6 +230,7 @@ pub(super) fn prepare_chat_request(
         add_special_tokens: request.add_special_tokens,
         data_parallel_rank: ctx.data_parallel_rank,
         session_id,
+        kv_hints: request.kv_hints,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
         attach_logprobs_to_blocks: false,
