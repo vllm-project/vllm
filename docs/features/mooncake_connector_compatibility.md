@@ -47,7 +47,7 @@ Set `--decode-context-parallel-size 1` on both sides.
 ### What must match between P and D
 
 - Mooncake connector, transfer engine and `transfer_mode`. For pull, leave `transfer_mode` at its default. Upgrade P and D together when the handshake format changes.
-- Target model, revision, model dtype and KV cache dtype. Mooncake does not check model identity.
+- Target model, revision, model dtype and KV cache dtype. Mooncake compares the configured weights path or model ID and any explicit revision. It does not inspect the weights.
 - Logical and kernel block sizes for each paired layer. At equal TP sizes, the page sizes must also match.
 - [`kv_lease_duration`](mooncake_connector_usage.md#kv_connector_extra_config), if enabled.
 
@@ -60,7 +60,9 @@ Set `--decode-context-parallel-size 1` on both sides.
 
 ### Speculative decoding
 
-If D needs projected draft context KV (e.g. DSpark), configure the same drafter on P. Mooncake checks that P can project the required KV but does not check the drafter's identity.
+If D needs draft KV from P, match the drafting method, model, revision, auxiliary hidden state layers and draft KV cache dtype. Mooncake does not require a matching drafter on P when D's drafter only reads the target model's KV.
+
+Request and pull transfers do not support extra draft KV layers on P. Layerwise transfer skips them.
 
 On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolution state shape. In request and pull modes, leave `prefill_skip_draft_verification` disabled on P if D reserves Mamba scratch blocks.
 

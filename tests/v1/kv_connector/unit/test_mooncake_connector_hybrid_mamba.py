@@ -142,6 +142,28 @@ def make_hybrid_gdn_connector(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("legacy_peer", [False, True])
+def test_peer_compatibility_rejects_different_mamba_checkpoints(legacy_peer):
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"mamba_checkpoint_backoff": True},
+    )
+    block_size = config.cache_config.block_size
+    kv = make_hybrid_gdn_kv_cache_config(block_size, enable_prefix_caching=True)
+    kv.cache_hit_alignment_tokens = block_size
+    with mooncake_register_worker(kv) as (consumer, _):
+        peer = consumer._build_xfer_metadata({}, include_regions=True)
+    if legacy_peer:
+        peer.kv_compat = None
+    with mooncake_register_worker(kv, vllm_config=config) as (worker, _):
+        with pytest.raises(ValueError, match="mamba_checkpoint"):
+            worker._prepare_push_plan(peer)
+        with pytest.raises(ValueError, match="mamba_checkpoint"):
+            worker._prepare_pull_plan(peer)
+
+
+@pytest.mark.cpu_test
 def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
     connector = make_hybrid_gdn_connector(kv_role="kv_consumer")
     request = create_request(num_tokens=10, do_remote_prefill=True)

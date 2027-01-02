@@ -14,6 +14,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     WorkerKey,
 )
 
+KVCompatibility = dict[str, str | int | None]
+
 
 class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
     """Registered bytes of one layer in one kernel block."""
@@ -103,6 +105,8 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # Sent with the layout. Older peers omit this field.
+    kv_compat: KVCompatibility | None = None
 
     @property
     def worker_key(self) -> WorkerKey:

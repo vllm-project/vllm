@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import ReqId
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+    KVCompatibility,
     MooncakeXferMetadata,
     TransferRegion,
 )
@@ -75,7 +76,9 @@ class TransferLayout:
 
     tp: tuple[int, int]
     pp_size: int
+    pp_rank: int
     requires_draft_context_kv: bool
+    kv_compat: KVCompatibility | None
     splits: list[int] = field(default_factory=list)
     layers: dict[str, TransferRegion] = field(default_factory=dict)
     layer_views: dict[str, dict[str, "torch.Tensor"]] = field(default_factory=dict)
@@ -94,11 +97,38 @@ class TransferLayout:
         return cls(
             (meta.remote_tp_size, meta.remote_tp_rank),
             meta.remote_pp_size,
+            meta.remote_pp_rank,
             meta.requires_draft_context_kv,
+            meta.kv_compat,
             meta.physical_blocks_per_group,
             layers,
             layer_views,
         )
+
+    def validate_for(self, consumer: "TransferLayout") -> None:
+        """Check the KV properties that matching layer layouts cannot establish."""
+        if consumer.requires_draft_context_kv and not self.requires_draft_context_kv:
+            raise ValueError(
+                "Missing draft context KV. Configure the same drafter on prefill."
+            )
+        offered, required = self.kv_compat, consumer.kv_compat
+        if offered is None or required is None:
+            # Older peers cannot confirm an active checkpoint interval.
+            known = offered or required
+            if known and known.get("mamba_checkpoint_alignment") is not None:
+                raise ValueError(
+                    "Mooncake peer does not report mamba_checkpoint_alignment"
+                )
+            return
+        for key, expected in required.items():
+            # With different PP sizes, D also pairs with non-drafting P stages.
+            if key == "draft" and self.pp_rank != self.pp_size - 1:
+                continue
+            actual = offered.get(key)
+            if actual != expected:
+                raise ValueError(
+                    f"Mooncake {key} mismatch (prefill={actual}, decode={expected})"
+                )
 
 
 def _contiguous_runs(
@@ -196,10 +226,7 @@ def pair_transfer_layers(
     allow_partial: bool,
 ) -> list[tuple[TransferRegion, TransferRegion]]:
     """Pair the common PP layers in producer order."""
-    if consumer.requires_draft_context_kv and not producer.requires_draft_context_kv:
-        raise ValueError(
-            "Missing draft context KV. Configure the same drafter on prefill."
-        )
+    producer.validate_for(consumer)
     src_splits = producer.splits
     dst_splits = consumer.splits
     partial = allow_partial or producer.pp_size != consumer.pp_size

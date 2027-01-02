@@ -24,18 +24,21 @@ from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
 
 from vllm import envs
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import KVTransferConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.utils import hash_factors
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     ForwardAnchoredSends,
     TransferTopology,
     byte_view,
     clip_ssm_state_blocks,
+    draft_layer_names,
     get_current_attn_backends,
     get_prefill_backoff,
     get_prefill_stop,
     reject_mixed_dcp_sizes,
+    revision_compat_factor,
     serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
     truncate_prompt_for_prefill,
@@ -79,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+    KVCompatibility,
     MooncakeLeaseHeartbeat,
     MooncakeXferMetadata,
     MooncakeXferResponse,
@@ -134,6 +138,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -195,6 +200,21 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+
+def _model_fingerprint(model: ModelConfig, **extra: object) -> str:
+    return hash_factors(
+        {
+            "model": model.model_weights or model.model,
+            "revision": revision_compat_factor(model.revision),
+            **extra,
+        }
+    )
+
+
+def _cache_dtype(dtype: str, model: ModelConfig) -> str:
+    # Distinct quantization formats can share the same storage dtype.
+    return str(model.dtype).removeprefix("torch.") if dtype == "auto" else dtype
 
 
 def _drain(items: set[ReqId]) -> set[ReqId]:
@@ -1553,14 +1573,7 @@ class MooncakeConnectorWorker:
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
-        spec = vllm_config.speculative_config
-        self._layout = TransferLayout(
-            (self.tp_size, self.tp_rank),
-            self.pp_size,
-            requires_draft_context_kv=(
-                spec is not None and spec.speculator_config.projects_context_kv
-            ),
-        )
+        self._layout = self._make_transfer_layout()
 
         self.attn_backends = get_current_attn_backends(vllm_config)
         logger.debug(
@@ -3306,6 +3319,50 @@ class MooncakeConnectorWorker:
                 self.record_send_reqs(metadata), self.sender_loop
             )
 
+    def _make_transfer_layout(self) -> TransferLayout:
+        model = self.model_config
+        cache = self.cache_config
+        kv = self.kv_cache_config
+        alignment = None
+        if (
+            not self._layerwise
+            and self.connector_config.mamba_checkpoint_backoff
+            and any(map(is_mamba_prefix_caching_group, kv.kv_cache_groups))
+        ):
+            alignment = kv.cache_hit_alignment_tokens
+        factors: KVCompatibility = {
+            "model/revision": _model_fingerprint(model),
+            "dtype": str(model.dtype),
+            "cache_dtype": _cache_dtype(cache.cache_dtype, model),
+            "sliding_window_cache_dtype": _cache_dtype(
+                cache.sliding_window_cache_dtype or cache.cache_dtype, model
+            ),
+            "mamba_checkpoint_alignment": alignment,
+        }
+        spec = self.vllm_config.speculative_config
+        if spec is not None and not draft_layer_names(self.vllm_config).isdisjoint(
+            kv.transfer_group_index_by_layer
+        ):
+            draft = spec.draft_model_config
+            factors["draft"] = _model_fingerprint(
+                draft,
+                method=spec.method,
+                cache_dtype=_cache_dtype(
+                    spec.kv_cache_dtype or cache.cache_dtype, draft
+                ),
+                auxiliary_layer_ids=getattr(
+                    draft.hf_config, "eagle_aux_hidden_state_layer_ids", None
+                ),
+            )
+        return TransferLayout(
+            (self.tp_size, self.tp_rank),
+            self.pp_size,
+            self.pp_rank,
+            requires_draft_context_kv=spec is not None
+            and spec.speculator_config.projects_context_kv,
+            kv_compat=factors,
+        )
+
     def _pair_layers(
         self, producer: TransferLayout, consumer: TransferLayout
     ) -> list[tuple[TransferRegion, TransferRegion]]:
@@ -3385,7 +3442,6 @@ class MooncakeConnectorWorker:
             for req_id, pull_meta in pull_metas.items()
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
-        meta.remote_pp_rank = self.pp_rank
         meta.remote_pcp_rank = self.pcp_rank
         meta.remote_pcp_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
@@ -3415,6 +3471,7 @@ class MooncakeConnectorWorker:
             remote_tp_size=self.tp_size,
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
+            remote_pp_rank=self.pp_rank,
             physical_blocks_per_group=(self._layout.splits if include_regions else []),
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
@@ -3422,6 +3479,7 @@ class MooncakeConnectorWorker:
             requires_draft_context_kv=(
                 include_regions and self._layout.requires_draft_context_kv
             ),
+            kv_compat=self._layout.kv_compat if include_regions else None,
             read_lease_timeout_s=read_lease_timeout_s,
         )
 
