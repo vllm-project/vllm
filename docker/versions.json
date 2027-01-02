@@ -79,6 +79,9 @@
     "DEEPEP_COMMIT_HASH": {
       "default": "a56d6156febcd9976e55adc85b5155bfac9f28f8"
     },
+    "MOONEP_COMMIT_HASH": {
+      "default": "33327eb9c4a8c95a158c3417d5e15ed2311a5849"
+    },
     "GDRCOPY_CUDA_VERSION": {
       "default": "12.8"
     },
