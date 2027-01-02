@@ -1190,6 +1190,7 @@ class Scheduler(SchedulerInterface):
 
             step_skipped_waiting: deque[Request] = deque()
             step_demoted_preempted: deque[Request] = deque()
+            step_demoted_fresh: list[Request] = []
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
@@ -1506,13 +1507,16 @@ class Scheduler(SchedulerInterface):
                     # Confirmed local execution (no async KV load): move it back
                     # to `waiting` so healthy async loads behind it are not
                     # head-of-line blocked under loads_only. Preempted requests
-                    # keep front-of-queue priority under FCFS; fresh ones append.
+                    # keep front-of-queue priority under FCFS; fresh FCFS misses
+                    # keep arrival_time order in `waiting`.
                     self.deferred_waiting.discard(request)
                     popped = request_queue.pop_request()
                     if popped.num_preemptions > 0:
                         step_demoted_preempted.appendleft(popped)
-                    else:
+                    elif self.policy == SchedulingPolicy.PRIORITY:
                         self.waiting.add_request(popped)
+                    else:
+                        step_demoted_fresh.append(popped)
                     continue
 
                 if load_kv_async:
@@ -1889,6 +1893,8 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
+            if step_demoted_fresh:
+                self._insert_waiting_by_arrival_time(step_demoted_fresh)
             if step_demoted_preempted:
                 self.waiting.prepend_requests(step_demoted_preempted)
             if step_skipped_waiting:
@@ -3308,6 +3314,32 @@ class Scheduler(SchedulerInterface):
         ):
             return self.async_kv_waiting
         return self.waiting
+
+    def _insert_waiting_by_arrival_time(self, requests: list[Request]) -> None:
+        """Insert fresh FCFS requests into `self.waiting` in arrival_time order,
+        behind any preempted requests."""
+        ordered = sorted(requests, key=lambda r: r.arrival_time)
+        existing = list(self.waiting)
+        if not any(
+            q.num_preemptions == 0 and q.arrival_time > ordered[0].arrival_time
+            for q in existing
+        ):
+            for request in ordered:
+                self.waiting.add_request(request)
+            return
+
+        merged: list[Request] = []
+        pending = deque(ordered)
+        for queued in existing:
+            if queued.num_preemptions == 0:
+                while pending and pending[0].arrival_time <= queued.arrival_time:
+                    merged.append(pending.popleft())
+            merged.append(queued)
+        merged.extend(pending)
+
+        self.waiting.remove_requests(existing)
+        for request in merged:
+            self.waiting.add_request(request)
 
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):

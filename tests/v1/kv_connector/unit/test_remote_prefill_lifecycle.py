@@ -778,18 +778,20 @@ def test_fresh_local_miss_in_async_kv_waiting_moves_to_waiting_under_loads_only(
     monkeypatch,
 ):
     """A fresh request in async_kv_waiting whose connector lookup misses under
-    loads_only appends to `waiting` (behind already-waiting requests) so
-    healthy async loads behind it can start."""
+    loads_only moves to `waiting` in arrival_time order under FCFS (after
+    earlier arrivals and before later ones), unblocking healthy async loads
+    behind it."""
     cfg = create_vllm_config(max_num_seqs=1, max_num_batched_tokens=64, block_size=16)
     cfg.cache_config.enable_prefix_caching = False
     cfg.scheduler_config.max_num_inflight_kv_loads = 1
     sched = create_scheduler(cfg, num_blocks=10)
 
     local_running = create_request(1, num_tokens=16)
-    local_waiting = create_request(2, num_tokens=16)
+    local_earlier = create_request(2, num_tokens=16)
     fresh_miss = create_request(3, num_tokens=32)
+    local_later = create_request(4, num_tokens=16)
     healthy_async = create_request(
-        4, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+        5, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
     )
 
     monkeypatch.setattr(
@@ -804,17 +806,23 @@ def test_fresh_local_miss_in_async_kv_waiting_moves_to_waiting_under_loads_only(
     assert sched.running == [local_running]
     sched.update_from_output(out, create_model_runner_output([local_running]))
 
-    # Step 2: queue local_waiting in `waiting` and [fresh_miss, healthy_async]
-    # in `async_kv_waiting`; under loads_only, fresh_miss misses and moves to
-    # `waiting`, unblocking healthy_async immediately.
-    sched.add_request(local_waiting)
+    # Step 2: arrivals occur in order local_earlier (t=1) < fresh_miss (t=2) <
+    # local_later (t=3) < healthy_async (t=4). Under loads_only, fresh_miss
+    # misses and must land between local_earlier and local_later in `waiting`,
+    # while healthy_async starts immediately.
+    local_earlier.arrival_time = 1.0
+    fresh_miss.arrival_time = 2.0
+    local_later.arrival_time = 3.0
+    healthy_async.arrival_time = 4.0
+    sched.add_request(local_earlier)
     sched.add_request(fresh_miss)
+    sched.add_request(local_later)
     sched.add_request(healthy_async)
-    assert list(sched.waiting) == [local_waiting]
+    assert list(sched.waiting) == [local_earlier, local_later]
     assert list(sched.async_kv_waiting) == [fresh_miss, healthy_async]
 
     out = sched.schedule()
-    assert list(sched.waiting) == [local_waiting, fresh_miss]
+    assert list(sched.waiting) == [local_earlier, fresh_miss, local_later]
     assert list(sched.async_kv_waiting) == []
     assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
@@ -828,8 +836,9 @@ def test_fresh_local_miss_in_async_kv_waiting_moves_to_waiting_under_loads_only(
     sched.finish_requests(
         [
             local_running.request_id,
-            local_waiting.request_id,
+            local_earlier.request_id,
             fresh_miss.request_id,
+            local_later.request_id,
             healthy_async.request_id,
         ],
         RequestStatus.FINISHED_ABORTED,
