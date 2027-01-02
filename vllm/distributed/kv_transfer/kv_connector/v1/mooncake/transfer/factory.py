@@ -16,6 +16,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
     DEFAULT_TRANSFER_TIMEOUT_S,
     TentTransferBackend,
 )
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 # Mooncake reads these inside the Transfer Engine constructor.
 _TENT_ENV_VARS = ("MC_USE_TENT", "MC_USE_TEV1")
@@ -75,6 +78,30 @@ def resolve_transfer_engine_with_sources(
         sources.append(("kv_connector_extra_config", requested))
     sources.extend((name, TENT) for name in enabled)
     return EngineSelection(tuple(sources))
+
+
+def _load_transfer_engine() -> type | None:
+    """Import the classic engine only when the TE backend is selected.
+
+    The TENT module and the engine bundled with older Mooncake releases link
+    different asio builds, so loading the classic engine on a TENT worker can
+    make `import tent` fail with an undefined symbol.
+    """
+    try:
+        from mooncake.engine import TransferEngine
+    except ImportError:
+        logger.warning(
+            "Please install mooncake by following the instructions at "
+            "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "
+            "to run VLLM with MooncakeTransferEngine."
+        )
+        return None
+    return TransferEngine
+
+
+def shared_engine_for(backend: TransferBackend) -> Any | None:
+    """Return the underlying classic TransferEngine when shareable, else None."""
+    return backend.engine if isinstance(backend, TransferEngineBackend) else None
 
 
 def create_transfer_backend(

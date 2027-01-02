@@ -187,9 +187,9 @@ class MooncakeKVConnectorStats(KVConnectorStats):
 class MooncakePromMetrics(KVConnectorPromMetrics):
     """Prometheus metrics for Mooncake KV Cache transfers.
 
-    Mooncake is push-based, so the histograms are only populated on the
-    prefiller (P) instance; the counters are bumped wherever the failure was
-    detected.
+    Transfer histograms are populated on whichever side executes the RDMA
+    transfer (prefiller in push mode, decoder in pull mode); failure counters
+    are bumped wherever the failure is detected.
     """
 
     def __init__(

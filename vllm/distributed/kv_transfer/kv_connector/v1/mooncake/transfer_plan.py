@@ -61,12 +61,92 @@ _Descriptors = tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]]
 
 
 @dataclass(frozen=True, slots=True)
+class _CopyBatch:
+    """Contiguous homogeneous BlockCopy segment preserving copy-major order."""
+
+    contiguous: bool
+    src_offsets: NDArray[np.uint64]
+    dst_offsets: NDArray[np.uint64]
+    src_strides: NDArray[np.uint64]
+    dst_strides: NDArray[np.uint64]
+    sizes: NDArray[np.uint64]
+
+
+def _compile_copy_batches(copies: Sequence[BlockCopy]) -> tuple[_CopyBatch, ...]:
+    """Group adjacent contiguous vs strided copies for vectorized broadcasting."""
+    if not copies:
+        return ()
+    batches: list[_CopyBatch] = []
+    start = 0
+    while start < len(copies):
+        contig = (
+            copies[start].size == copies[start].src_stride == copies[start].dst_stride
+        )
+        end = start + 1
+        while (
+            end < len(copies)
+            and (copies[end].size == copies[end].src_stride == copies[end].dst_stride)
+            == contig
+        ):
+            end += 1
+        seg = copies[start:end]
+        batches.append(
+            _CopyBatch(
+                contiguous=contig,
+                src_offsets=np.array([c.src for c in seg], dtype=np.uint64),
+                dst_offsets=np.array([c.dst for c in seg], dtype=np.uint64),
+                src_strides=np.array([c.src_stride for c in seg], dtype=np.uint64),
+                dst_strides=np.array([c.dst_stride for c in seg], dtype=np.uint64),
+                sizes=np.array([c.size for c in seg], dtype=np.uint64),
+            )
+        )
+        start = end
+    return tuple(batches)
+
+
+@dataclass(frozen=True, slots=True)
 class TransferPlan:
     # Groups can share a copy only if both physical ranges match.
     by_group: _GroupCopies
     splits: tuple[int, ...]
     mamba_groups: frozenset[int] = frozenset()
     remapped: bool = False
+    compiled_by_group: tuple[
+        tuple[tuple[_GroupPair, ...], tuple[_CopyBatch, ...]], ...
+    ] = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "compiled_by_group",
+            tuple(
+                (pairs, _compile_copy_batches(copies))
+                for pairs, copies in self.by_group.items()
+            ),
+        )
+
+
+@dataclass(slots=True)
+class PreparedBlockPair:
+    """Normalized physical block pair with lazily computed contiguous runs."""
+
+    src: NDArray[np.uint64]
+    dst: NDArray[np.uint64]
+    _runs: tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]] | None = (
+        None
+    )
+
+    def runs(
+        self,
+    ) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]]:
+        if self._runs is None:
+            starts, lengths = _contiguous_runs(self.src, self.dst)
+            self._runs = (
+                self.src[starts],
+                self.dst[starts],
+                lengths.astype(np.uint64),
+            )
+        return self._runs
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,28 +194,24 @@ def _contiguous_runs(
     return starts, np.diff(np.append(starts, len(src_ids)))
 
 
-def _normalize_paired_block_order(
-    src_ids: list[int], dst_ids: list[int]
-) -> tuple[list[int], list[int]]:
+def _normalize_paired_block_arrays(
+    src_ids: NDArray[np.int64], dst_ids: NDArray[np.int64]
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     """Reverse jointly descending consecutive runs without changing block pairs."""
     if len(src_ids) < 2:
         return src_ids, dst_ids
-
-    descending = (np.diff(np.asarray(src_ids, dtype=np.int64)) == -1) & (
-        np.diff(np.asarray(dst_ids, dtype=np.int64)) == -1
-    )
+    descending = (np.diff(src_ids) == -1) & (np.diff(dst_ids) == -1)
     if not descending.any():
         return src_ids, dst_ids
     if descending.all():
         return src_ids[::-1], dst_ids[::-1]
-
     boundaries = np.flatnonzero(np.diff(descending, prepend=False, append=False))
-    src_ids, dst_ids = src_ids.copy(), dst_ids.copy()
+    src_out, dst_out = src_ids.copy(), dst_ids.copy()
     for start, stop in boundaries.reshape(-1, 2):
         # A run of descending edges covers one more block than edges.
-        src_ids[start : stop + 1] = src_ids[start : stop + 1][::-1]
-        dst_ids[start : stop + 1] = dst_ids[start : stop + 1][::-1]
-    return src_ids, dst_ids
+        src_out[start : stop + 1] = src_out[start : stop + 1][::-1]
+        dst_out[start : stop + 1] = dst_out[start : stop + 1][::-1]
+    return src_out, dst_out
 
 
 def slice_layer_copies(
@@ -289,26 +365,57 @@ class TransferRequest:
 
 
 def _physical_block_pair(
-    src_ids: list[int], dst_ids: list[int], split: int
-) -> tuple[list[int], list[int]]:
+    src_ids: Sequence[int] | NDArray[np.integer],
+    dst_ids: Sequence[int] | NDArray[np.integer],
+    split: int,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]:
     """Normalize logical pairs before expanding consecutive kernel blocks."""
-    src, dst = _normalize_paired_block_order(src_ids, dst_ids)
-    if split == 1 or not src:
-        return src, dst
-    return expand_block_ids(src, split).tolist(), expand_block_ids(dst, split).tolist()
+    if len(src_ids) == 0:
+        empty = np.empty(0, dtype=np.uint64)
+        return empty, empty
+    try:
+        src_raw = np.asarray(src_ids, dtype=np.int64)
+        dst_raw = np.asarray(dst_ids, dtype=np.int64)
+    except OverflowError as exc:
+        raise ValueError("Block ID out of int64 range") from exc
+    if (src_raw < 0).any() or (dst_raw < 0).any():
+        raise ValueError("Block IDs must be non-negative")
+    src_norm, dst_norm = _normalize_paired_block_arrays(src_raw, dst_raw)
+    if split == 1:
+        return (
+            src_norm.astype(np.uint64, copy=False),
+            dst_norm.astype(np.uint64, copy=False),
+        )
+    max_logical = (np.iinfo(np.int64).max - (split - 1)) // split
+    if (src_norm > max_logical).any() or (dst_norm > max_logical).any():
+        raise ValueError("Block ID overflows physical block expansion")
+    return (
+        expand_block_ids(src_norm, split).astype(np.uint64, copy=False),
+        expand_block_ids(dst_norm, split).astype(np.uint64, copy=False),
+    )
+
+
+def prepare_block_pair(
+    src_ids: Sequence[int] | NDArray[np.integer],
+    dst_ids: Sequence[int] | NDArray[np.integer],
+    split: int,
+) -> PreparedBlockPair:
+    """Normalize and expand a block pair once for reuse across layers."""
+    src, dst = _physical_block_pair(src_ids, dst_ids, split)
+    return PreparedBlockPair(src, dst)
 
 
 def _group_blocks(
     request: TransferRequest,
     plan: TransferPlan,
-) -> Iterator[tuple[list[BlockCopy], list[int], list[int]]]:
+) -> Iterator[tuple[tuple[_CopyBatch, ...], PreparedBlockPair]]:
     """Pair each group's suffix before combining groups that share copies."""
     source, target = request.src_block_ids, request.dst_block_ids
     if not plan.remapped and not (len(source) == len(target) == len(plan.splits)):
         raise ValueError("KV group count mismatch")
-    for pairs, copies in plan.by_group.items():
-        src_ids: list[int] = []
-        dst_ids: list[int] = []
+    for pairs, batches in plan.compiled_by_group:
+        src_parts: list[NDArray[np.uint64]] = []
+        dst_parts: list[NDArray[np.uint64]] = []
         for i, j in pairs:
             if i >= len(source) or j >= len(target):
                 raise ValueError("Region-mapped imports reference a missing KV group")
@@ -325,33 +432,64 @@ def _group_blocks(
                 left, right = _physical_block_pair(
                     src[-len(dst) :], dst, plan.splits[i]
                 )
-                src_ids.extend(left)
-                dst_ids.extend(right)
-        if src_ids:
-            yield copies, src_ids, dst_ids
+                src_parts.append(left)
+                dst_parts.append(right)
+        if src_parts:
+            if len(src_parts) == 1:
+                pair = PreparedBlockPair(src_parts[0], dst_parts[0])
+            else:
+                pair = PreparedBlockPair(
+                    np.concatenate(src_parts), np.concatenate(dst_parts)
+                )
+            yield batches, pair
 
 
-def _descriptors(
-    copies: list[BlockCopy], src_ids: Sequence[int], dst_ids: Sequence[int]
+def _descriptors_from_batches(
+    batches: Sequence[_CopyBatch], pair: PreparedBlockPair
 ) -> Iterator[_Descriptors]:
-    src = np.asarray(src_ids, dtype=np.uint64)
-    dst = np.asarray(dst_ids, dtype=np.uint64)
-    runs = None
-    for copy in copies:
-        if copy.size == copy.src_stride == copy.dst_stride:
-            if runs is None:
-                starts, lengths = _contiguous_runs(src, dst)
-                runs = src[starts], dst[starts], lengths.astype(np.uint64)
-            left, right, counts = runs
-            sizes = counts * np.uint64(copy.size)
+    src = pair.src
+    dst = pair.dst
+    num_blocks = len(src)
+    for batch in batches:
+        n_copies = len(batch.sizes)
+        if batch.contiguous:
+            left, right, counts = pair.runs()
+            if n_copies == 1:
+                yield (
+                    left * batch.src_strides[0] + batch.src_offsets[0],
+                    right * batch.dst_strides[0] + batch.dst_offsets[0],
+                    counts * batch.sizes[0],
+                )
+            else:
+                yield (
+                    (
+                        batch.src_strides[:, None] * left[None, :]
+                        + batch.src_offsets[:, None]
+                    ).ravel(),
+                    (
+                        batch.dst_strides[:, None] * right[None, :]
+                        + batch.dst_offsets[:, None]
+                    ).ravel(),
+                    (batch.sizes[:, None] * counts[None, :]).ravel(),
+                )
+        elif n_copies == 1:
+            yield (
+                src * batch.src_strides[0] + batch.src_offsets[0],
+                dst * batch.dst_strides[0] + batch.dst_offsets[0],
+                np.full(num_blocks, batch.sizes[0], dtype=np.uint64),
+            )
         else:
-            left, right = src, dst
-            sizes = np.full(len(src), copy.size, dtype=np.uint64)
-        yield (
-            left * np.uint64(copy.src_stride) + np.uint64(copy.src),
-            right * np.uint64(copy.dst_stride) + np.uint64(copy.dst),
-            sizes,
-        )
+            yield (
+                (
+                    batch.src_strides[:, None] * src[None, :]
+                    + batch.src_offsets[:, None]
+                ).ravel(),
+                (
+                    batch.dst_strides[:, None] * dst[None, :]
+                    + batch.dst_offsets[:, None]
+                ).ravel(),
+                np.repeat(batch.sizes, num_blocks),
+            )
 
 
 def _concat_descriptors(chunks: list[_Descriptors]) -> _Descriptors:
@@ -364,15 +502,27 @@ def _concat_descriptors(chunks: list[_Descriptors]) -> _Descriptors:
     return np.concatenate(src), np.concatenate(dst), np.concatenate(sizes)
 
 
+def plan_prepared_block_descriptors(
+    batches: Iterable[tuple[PreparedBlockPair, Sequence[BlockCopy]]],
+) -> _Descriptors:
+    """Build concatenated descriptors from pre-normalized block pairs."""
+    chunks: list[_Descriptors] = []
+    for pair, copies in batches:
+        if len(pair.src) and copies:
+            chunks.extend(
+                _descriptors_from_batches(_compile_copy_batches(copies), pair)
+            )
+    return _concat_descriptors(chunks)
+
+
 def plan_block_descriptors(
     batches: Iterable[tuple[int, Sequence[int], Sequence[int], list[BlockCopy]]],
 ) -> _Descriptors:
     """Build concatenated descriptors for pre-grouped (split, src, dst, copies)."""
-    chunks: list[_Descriptors] = []
-    for split, src_ids, dst_ids, copies in batches:
-        left, right = _physical_block_pair(list(src_ids), list(dst_ids), split)
-        chunks.extend(_descriptors(copies, left, right))
-    return _concat_descriptors(chunks)
+    return plan_prepared_block_descriptors(
+        (prepare_block_pair(src_ids, dst_ids, split), copies)
+        for split, src_ids, dst_ids, copies in batches
+    )
 
 
 def plan_transfer_descriptors(
@@ -398,7 +548,7 @@ def plan_transfer_descriptors(
             err_reqs.append(request.key)
             err_msg = err_msg or str(exc)
             continue
-        for copies, src, dst in groups:
-            chunks.extend(_descriptors(copies, src, dst))
+        for batches, pair in groups:
+            chunks.extend(_descriptors_from_batches(batches, pair))
 
     return (*_concat_descriptors(chunks), err_reqs, err_msg)

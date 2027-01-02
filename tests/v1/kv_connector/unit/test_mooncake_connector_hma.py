@@ -622,7 +622,7 @@ def test_hisparse_import_copies_uncached_pages(
                 producer.tp_size
             )
             decoder.register_kv_caches(kv_caches)
-            meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
+            meta = decoder._build_decode_metadata({"d": pull}, include_layout=True)
             expected_regs = [(device_reg.data_ptr(), device_reg.nbytes)]
             if host_owner:
                 expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
@@ -681,7 +681,7 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 if rank == 0 or not shared:
                     expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
                 assert set(zip(*reg.call_args.args)) == set(expected_regs)
-                meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
+                meta = decoder._build_decode_metadata({"d": pull}, include_layout=True)
                 await producer.send_kv_to_decode(b"decoder", sock, meta)
                 response = producer._xfer_resp_decoder.decode(
                     sock.send_multipart.call_args.args[0][1]

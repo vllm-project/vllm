@@ -97,16 +97,16 @@ class TransferEngineBackend(TransferBackend):
     ) -> list[TransferEvent]:
         if not ranges:
             return []
-        src_ptrs = [request.local_addr for request in ranges]
-        dst_ptrs = [request.remote_addr for request in ranges]
+        local_ptrs = [request.local_addr for request in ranges]
+        remote_ptrs = [request.remote_addr for request in ranges]
         lengths = [request.length for request in ranges]
         if op is TransferOp.WRITE:
             ret_value = self._engine.batch_transfer_sync_write(
-                peer, src_ptrs, dst_ptrs, lengths
+                peer, local_ptrs, remote_ptrs, lengths
             )
         else:
             ret_value = self._engine.batch_transfer_sync_read(
-                peer, src_ptrs, dst_ptrs, lengths
+                peer, local_ptrs, remote_ptrs, lengths
             )
         state = TransferState.COMPLETED if ret_value == 0 else TransferState.FAILED
         error = (
@@ -140,16 +140,16 @@ class TransferEngineBackend(TransferBackend):
         if op is TransferOp.WRITE and self._array_write is not None:
             ret_value = self._array_write(peer, local_addrs, remote_addrs, lengths)
         else:
-            src_ptrs = local_addrs.tolist()
-            dst_ptrs = remote_addrs.tolist()
+            local_ptrs = local_addrs.tolist()
+            remote_ptrs = remote_addrs.tolist()
             sizes = lengths.tolist()
             if op is TransferOp.WRITE:
                 ret_value = self._engine.batch_transfer_sync_write(
-                    peer, src_ptrs, dst_ptrs, sizes
+                    peer, local_ptrs, remote_ptrs, sizes
                 )
             else:
                 ret_value = self._engine.batch_transfer_sync_read(
-                    peer, src_ptrs, dst_ptrs, sizes
+                    peer, local_ptrs, remote_ptrs, sizes
                 )
         if ret_value == 0:
             return BatchTransferResult(num_ranges, TransferState.COMPLETED)

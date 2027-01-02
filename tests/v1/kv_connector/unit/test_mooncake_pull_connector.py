@@ -27,9 +27,6 @@ import torch
 from vllm import envs
 from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
-    mooncake_pull_connector,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
     MooncakeXferResponse,
@@ -51,7 +48,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheView
 
 from .utils import allocate_kv_caches, create_vllm_config, make_kv_cache_group
 
-BASE_WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
+BASE_WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.base_worker"
+CONTROL_MOD = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.control"
+KV_LAYOUT_MOD = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.kv_layout"
 LAYER = "model.layers.0.self_attn"
 MAMBA_LAYER = "model.layers.1.linear_attn"
 BLOCK_SIZE = 16
@@ -188,7 +187,7 @@ def patch_pull_worker_dependencies(
             return_value=tp_size,
         ),
         patch(f"{BASE_WORKER}.get_pp_group") as mock_pp,
-        patch(f"{BASE_WORKER}.should_launch_bootstrap_server", return_value=False),
+        patch(f"{CONTROL_MOD}.should_launch_bootstrap_server", return_value=False),
     ):
         env.delenv("MC_USE_TENT", raising=False)
         env.delenv("MC_USE_TEV1", raising=False)
@@ -579,7 +578,6 @@ def test_hisparse_pull_reads_only_the_host_groups_this_rank_owns():
             head_size=HEAD_SIZE,
             dtype=torch.float16,
         ),
-        host_resident=True,
     )
     device_group = make_kv_cache_group(
         [MAMBA_LAYER],
@@ -594,26 +592,46 @@ def test_hisparse_pull_reads_only_the_host_groups_this_rank_owns():
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[host_group, device_group],
-        hisparse_shared_host_pool=True,
     )
     vllm_config = create_vllm_config(
         kv_connector="MooncakePullConnector", kv_role="kv_consumer"
     )
     with (
         patch_pull_worker_dependencies(tp_size=2, tp_ranks=[1]),
-        patch(f"{BASE_WORKER}.get_hisparse_host_leader_rank", return_value=0),
+        patch(f"{KV_LAYOUT_MOD}.get_hisparse_host_leader_rank", return_value=0),
         set_current_vllm_config(vllm_config),
     ):
-        worker = make_worker(vllm_config, kv_cache_config)
-        worker.tp_rank = 1
+        config, caches = allocate_layer(vllm_config, kv_cache_config, 8)
+        config.kv_cache_groups[0].host_resident = True
+        config.hisparse_shared_host_pool = True
+        worker = make_worker(vllm_config, config)
+        worker.register_kv_caches(caches)
         try:
             block_ids = [[1, 2], [3, 4]]
-            filtered = worker._filter_host_block_ids(block_ids)
-            assert filtered == [[], [3, 4]]
+            assert worker._filter_host_block_ids(block_ids) == [[], [3, 4]]
+
+            meta = worker._build_xfer_metadata({}, include_regions=True)
+            host_region, device_region = meta.regions
+            meta.regions = [
+                msgspec.structs.replace(host_region, base_addr=0x1000),
+                msgspec.structs.replace(device_region, base_addr=0x200000),
+            ]
+            layout, error = worker._resolve_peer_layout("producer", meta, None)
+            assert error is None and layout is not None
 
             req_meta = {"d-req": pull_meta("d-req", "xfer", block_ids, "p-engine", 1)}
-            meta = worker._build_pull_metadata(req_meta, include_layout=False)
-            assert meta.req_blocks["d-req"][1] == filtered
+            local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
+                req_meta,
+                {"d-req": ("xfer", [[5, 6], [1, 2]])},
+                layout.plan,
+            )
+            block_len = page_bytes()
+            assert (err_reqs, err_msg) == ([], None)
+            np.testing.assert_array_equal(remote_ptrs, [0x200000 + block_len])
+            np.testing.assert_array_equal(
+                local_ptrs, [device_region.base_addr + 3 * block_len]
+            )
+            np.testing.assert_array_equal(lengths, [2 * block_len])
         finally:
             worker.shutdown()
 
@@ -1116,7 +1134,7 @@ def test_failed_pull_counts_only_transfers_with_blocks(
 ):
     """A failed release-only pull must not pollute num_failed_recvs."""
     with decoder_worker() as worker:
-        with caplog.at_level("DEBUG", logger=mooncake_pull_connector.__name__):
+        with caplog.at_level("DEBUG", logger=BASE_WORKER):
             meta = pull_meta("d-req-1", "xfer-1", local_block_ids, "p-engine", 1234)
             worker._fail_requests(
                 {meta.d_req_id: meta},
@@ -1288,3 +1306,110 @@ async def test_pull_reports_kv_checksums_even_if_read_fails(pair):
     assert results.kv_checksums == {"d-req-fail": b"cs-fail", "d-req-ok": b"cs-ok"}
     await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-fail", "p-req-ok"})
     assert finished_sent(producer) == {"p-req-fail", "p-req-ok"}
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize(
+    ("extra_config", "pcp_size", "match"),
+    [
+        (
+            {"transfer_mode": "layerwise"},
+            1,
+            "does not support transfer_mode='layerwise'",
+        ),
+        (None, 2, "prefill_context_parallel_size > 1"),
+    ],
+    ids=["layerwise", "pcp"],
+)
+def test_pull_connector_rejects_unsupported_modes(role, extra_config, pcp_size, match):
+    """MooncakePullConnector must fail closed on unsupported modes."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+        resolve_connector_config,
+    )
+
+    cfg = create_vllm_config(
+        kv_connector="MooncakePullConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra_config,
+    )
+    cfg.parallel_config.prefill_context_parallel_size = pcp_size
+    kv_cfg = make_kv_cache_config()
+    with pytest.raises(ValueError, match=match):
+        MooncakePullConnector(cfg, role, kv_cfg)
+    if role == KVConnectorRole.WORKER:
+        assert cfg.kv_transfer_config is not None
+        conn_cfg = resolve_connector_config(cfg.kv_transfer_config)
+        with pytest.raises(ValueError, match=match):
+            MooncakePullConnectorWorker(cfg, "eng-0", kv_cfg, connector_config=conn_cfg)
+
+
+def test_read_leases_rejects_duplicate_grant_and_unsolicited_report():
+    """Duplicate hand_out to an active reader is rejected, and an unsolicited
+    report from a non-holder cannot advance reported count or evict holders."""
+    leases = ReadLeases()
+    reader_a = ("d0", 0, 0)
+    reader_b = ("d0", 1, 0)
+
+    assert leases.hand_out("xfer-1", reader_a, now=10.0)
+    assert not leases.hand_out("xfer-1", reader_a, now=10.1)
+    assert not leases.skip("xfer-1", reader_a)
+    assert leases.holders("xfer-1") == [reader_a]
+
+    assert not leases.report("xfer-1", reader_b, timeout=5.0, now=10.2)
+    assert leases.reported("xfer-1") == 0
+    assert leases.holders("xfer-1") == [reader_a]
+
+    assert leases.skip("xfer-1", reader_b)
+    assert leases.reported("xfer-1") == 1
+
+    assert leases.report("xfer-1", reader_a, timeout=5.0, now=10.3)
+    assert leases.reported("xfer-1") == 2
+    assert not leases.holders("xfer-1")
+
+
+def test_pull_does_not_cache_zero_layout_id():
+    """layout_id == 0 means the peer sends its layout on every pull."""
+    with decoder_worker() as worker:
+        meta = msgspec.structs.replace(
+            worker._build_xfer_metadata({}, include_regions=True), layout_id=0
+        )
+        layout, err = worker._resolve_peer_layout("tcp://p:1", meta, None)
+        assert err is None
+        assert layout is not None
+        assert "tcp://p:1" not in worker._peer_layouts
+
+
+def test_pull_does_not_complete_while_another_reader_holds_lease():
+    """A zero-byte skip from another reader must not release source blocks
+    while an active reader still holds a read lease on the same transfer."""
+    worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
+    worker._leases = ReadLeases()
+    worker.reqs_need_send = {}
+    worker.finished_sending_reqs = set()
+    worker._expired_transfer_ids = {}
+
+    send_meta = SendBlockMeta(
+        transfer_id="xfer-shared",
+        p_req_id="p-req-1",
+        local_block_ids=[[1]],
+        ready=asyncio.Event(),
+        need_send=1,
+    )
+    send_meta.ready.set()
+    worker.reqs_need_send["xfer-shared"] = send_meta
+
+    reader_active = ("d0", 0, 0)
+    reader_zero = ("d1", 0, 0)
+    assert worker._leases.hand_out("xfer-shared", reader_active, now=10.0)
+    assert worker._mark_reader_skipped(send_meta, reader_zero)
+
+    # Even though reported == need_send (1), reader_active still holds a lease.
+    assert "xfer-shared" in worker.reqs_need_send
+    assert "p-req-1" not in worker.finished_sending_reqs
+    assert worker._leases.holders("xfer-shared") == [reader_active]
+
+    # Once reader_active reports completion, the transfer can finish safely.
+    assert worker._leases.report("xfer-shared", reader_active, now=10.5)
+    worker._complete_transfer_if_read_by_all(send_meta)
+    assert "xfer-shared" not in worker.reqs_need_send
+    assert "p-req-1" in worker.finished_sending_reqs
