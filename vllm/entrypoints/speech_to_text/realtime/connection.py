@@ -11,13 +11,17 @@ from uuid import uuid4
 
 import numpy as np
 import pybase64 as base64
-from fastapi import WebSocket
+from fastapi import WebSocket, status
 from starlette.websockets import WebSocketDisconnect
 
 from vllm import envs
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import (
+    MaxQueuedTokensError,
+    QueueOverflowError,
+    VLLMValidationError,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsTranscription
 
@@ -73,6 +77,11 @@ class RealtimeConnection:
         try:
             while True:
                 message = await self.websocket.receive_text()
+                if not self._is_connected:
+                    # Finish the rejection before cleanup cancels the sender.
+                    if self.generation_task is not None:
+                        await self.generation_task
+                    break
                 try:
                     event = json.loads(message)
                     await self.handle_event(event)
@@ -280,6 +289,12 @@ class RealtimeConnection:
             while not self.audio_queue.empty():
                 self.audio_queue.get_nowait()
 
+        except (QueueOverflowError, MaxQueuedTokensError) as e:
+            self._is_connected = False
+            with contextlib.suppress(WebSocketDisconnect, OSError, RuntimeError):
+                await self.send_error(sanitize_message(str(e)), "server_overloaded")
+            with contextlib.suppress(WebSocketDisconnect, OSError, RuntimeError):
+                await self.websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
         except Exception as e:
             logger.exception("Error in generation: %s", e)
             # The socket may already be closed; nothing more we can do.

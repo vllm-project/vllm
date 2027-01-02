@@ -372,3 +372,38 @@ async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks)
         expected = rest_prompt_len(**session) - rest_prompt_len()
         assert expected > 0, name
         assert realtime[name] - default == expected, name
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("Realtime speech-to-text requires the Python frontend")
+async def test_realtime_capacity_rejection():
+    """Reject the first utterance deterministically, without filling GPU slots."""
+    model = "Qwen/Qwen3-ASR-0.6B"
+    args = [
+        "--host",
+        "127.0.0.1",
+        "--enforce-eager",
+        "--load-format",
+        "dummy",
+        "--max-model-len",
+        "2048",
+        "--max-num-queued-reqs",
+        "0",
+        "--hf-overrides",
+        json.dumps({"architectures": ["Qwen3ASRRealtimeGeneration"]}),
+    ] + ROCM_EXTRA_ARGS
+    with RemoteOpenAIServer(model, args) as server:
+        async with websockets.connect(_get_websocket_url(server)) as ws:
+            assert (await receive_event(ws))["type"] == "session.created"
+            await send_event(ws, {"type": "session.update", "model": model})
+            await send_event(ws, {"type": "input_audio_buffer.commit"})
+            audio = base64.b64encode(bytes(16000 * 2)).decode()
+            await send_event(ws, {"type": "input_audio_buffer.append", "audio": audio})
+            await send_event(ws, {"type": "input_audio_buffer.commit", "final": True})
+
+            event = await receive_event(ws)
+            assert event["type"] == "error"
+            assert event["code"] == "server_overloaded"
+            with pytest.raises(websockets.ConnectionClosed):
+                await receive_event(ws)
+            assert ws.close_code == 1013
