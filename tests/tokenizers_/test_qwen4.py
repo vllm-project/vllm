@@ -485,7 +485,7 @@ def test_incremental_detokenizer_streaming(
     out = ""
     for i, token_id in enumerate(ids):
         detok.update([token_id], False)
-        out += detok.get_next_output_text(i == len(ids) - 1, delta=True)
+        out += detok.get_next_output(i == len(ids) - 1, delta=True)[0]
     expected = "hello 世界 world" if skip_special_tokens else text
     assert out == expected
 
