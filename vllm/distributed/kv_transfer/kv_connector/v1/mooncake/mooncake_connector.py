@@ -1560,6 +1560,10 @@ class MooncakeConnectorWorker:
             requires_draft_context_kv=(
                 spec is not None and spec.speculator_config.projects_context_kv
             ),
+            dcp=(
+                vllm_config.parallel_config.decode_context_parallel_size,
+                vllm_config.parallel_config.cp_kv_cache_interleave_size,
+            ),
         )
 
         self.attn_backends = get_current_attn_backends(vllm_config)
@@ -3423,6 +3427,7 @@ class MooncakeConnectorWorker:
                 include_regions and self._layout.requires_draft_context_kv
             ),
             read_lease_timeout_s=read_lease_timeout_s,
+            dcp_layout=self._layout.dcp if include_regions else None,
         )
 
     def _init_layerwise_state(self) -> None:

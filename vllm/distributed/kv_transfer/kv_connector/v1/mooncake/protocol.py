@@ -94,6 +94,9 @@ class MooncakeXferMetadata(
     remote_pp_rank: int = 0
     remote_pcp_rank: int = 0
     remote_pcp_size: int = 1
+    # DCP size and KV interleave size, sent with the layout. None from a peer
+    # that does not report them.
+    dcp_layout: tuple[int, int] | None = None
     cache_specs: dict[str, str] = msgspec.field(default_factory=dict)
     logical_block_size: int = 0
     # Kernel blocks per logical block, per transfer group, as this worker's
