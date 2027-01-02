@@ -465,7 +465,7 @@ class ColUltraVBertForRetrieval(nn.Module, SupportsMultiModal, SupportsLateInter
                 config.vision_config,
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
-                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+                input_norm=build_mm_input_norm(vllm_config.model_config),
             )
             self.connector = ColUltraVBertConnector(
                 config, quant_config, prefix=maybe_prefix(prefix, "connector")

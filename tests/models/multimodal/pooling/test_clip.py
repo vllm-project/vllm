@@ -3,7 +3,16 @@
 
 import pytest
 import torch
-from transformers import CLIPModel
+from transformers import CLIPModel, CLIPVisionConfig, SiglipVisionConfig
+
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    PatchProjection,
+)
+from vllm.model_executor.models.clip import CLIPVisionEmbeddings
+from vllm.model_executor.models.siglip import SiglipVisionModel, SiglipVisionTransformer
+from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.platforms import current_platform
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -21,6 +30,55 @@ HF_IMAGE_PROMPTS = IMAGE_ASSETS.prompts(
 )
 
 MODELS = ["openai/clip-vit-base-patch32"]
+
+
+@pytest.mark.parametrize("flat_weight", [False, True])
+@pytest.mark.parametrize("config_cls", [CLIPVisionConfig, SiglipVisionConfig])
+def test_patch_projection_matches_conv2d(default_vllm_config, config_cls, flat_weight):
+    config = config_cls(image_size=4, patch_size=2, hidden_size=8, num_hidden_layers=0)
+    kernel = torch.arange(96, dtype=torch.float32).reshape(8, 3, 2, 2)
+    weights = {"patch_embedding.weight": kernel.flatten(1) if flat_weight else kernel}
+    if config_cls is CLIPVisionConfig:
+        embeddings = CLIPVisionEmbeddings(config)
+        projection = embeddings.patch_embedding
+        bias = None
+    else:
+        tower = SiglipVisionModel(config, require_post_norm=False)
+        embeddings = tower.vision_model.embeddings
+        projection = tower.get_input_embeddings()
+        bias = torch.arange(8, dtype=torch.float32)
+        weights["patch_embedding.bias"] = bias
+
+    AutoWeightsLoader(embeddings).load_weights(weights.items())
+    stored = embeddings.state_dict()["patch_embedding.weight"]
+    torch.testing.assert_close(stored, kernel, rtol=0, atol=0)
+
+    # Non-square images with partial edge patches still produce a BCHW grid.
+    pixels = torch.arange(2 * 3 * 5 * 7, dtype=torch.float32).reshape(2, 3, 5, 7)
+    grid = torch.nn.functional.conv2d(pixels, kernel, bias, stride=config.patch_size)
+    torch.testing.assert_close(projection(pixels), grid, rtol=0, atol=0)
+
+    size = config.image_size
+    pixels = pixels[:, :, :size, :size]
+    n = size // config.patch_size
+    expected = grid[:, :, :n, :n].flatten(2).transpose(1, 2)
+    if config_cls is CLIPVisionConfig:
+        cls = embeddings.class_embedding.expand(len(pixels), 1, -1)
+        expected = torch.cat([cls, expected], dim=1)
+    expected = expected + embeddings.position_embedding.weight
+    torch.testing.assert_close(embeddings(pixels), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_siglip_casts_patch_inputs(default_vllm_config, dtype):
+    config = SiglipVisionConfig(
+        image_size=4, patch_size=2, hidden_size=12, num_hidden_layers=0
+    )
+    tower = SiglipVisionTransformer(config, require_post_norm=False).to(dtype)
+    pixels = torch.arange(48, dtype=torch.float32).reshape(1, 3, 4, 4)
+    expected = tower.embeddings(pixels.to(dtype))
+    torch.testing.assert_close(tower.embeddings(pixels), expected, rtol=0, atol=0)
+    torch.testing.assert_close(tower(pixels), expected, rtol=0, atol=0)
 
 
 def _run_test(
@@ -148,3 +206,31 @@ def test_models(
         dtype=dtype,
         mm_device_do_normalize=mm_device_do_normalize,
     )
+
+
+@torch.no_grad()
+def test_normalizes_one_row_per_patch(default_vllm_config):
+    device = current_platform.device_type
+    config = CLIPVisionConfig(image_size=28, patch_size=14, hidden_size=8)
+    projection = PatchProjection(config, bias=False).to(device, dtype=torch.float32)
+    # Small integer weights and binary fractions keep both FP32 paths exact.
+    weights = torch.arange(projection.weight.numel(), device=device) % 11 - 5
+    projection.weight.copy_(weights.view_as(projection.weight))
+    mean = [0.25, 0.5, 0.75]
+    std = [0.5, 0.25, 1.0]
+    norm = FusedMMInputNorm(mean, std, 1 / 256).to(device)
+    shapes = []
+    norm.register_forward_pre_hook(lambda _, args: shapes.append(args[0].shape))
+
+    offset = torch.tensor(mean, device=device).view(3, 1, 1)
+    scale = torch.tensor(std, device=device).view(3, 1, 1)
+    for width in (28, 43):
+        pixels = torch.arange(2 * 3 * 28 * width, device=device)
+        pixels = pixels.byte().view(2, 3, 28, width)
+        output = projection(pixels, input_norm=norm)
+        normalized = (pixels.float() / 256 - offset) / scale
+        expected = torch.nn.functional.conv2d(
+            normalized, projection.weight, stride=config.patch_size
+        )
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert shapes == [(8, 3 * 14**2), (12, 3 * 14**2)]

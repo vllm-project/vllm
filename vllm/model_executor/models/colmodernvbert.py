@@ -280,7 +280,7 @@ class ColModernVBertForRetrieval(
             config.vision_config,
             quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
-            input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+            input_norm=build_mm_input_norm(vllm_config.model_config),
         )
 
         # --- Connector (pixel shuffle + linear projection) ---

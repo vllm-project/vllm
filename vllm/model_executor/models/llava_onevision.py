@@ -915,13 +915,12 @@ class LlavaOnevisionForConditionalGeneration(
         self.multimodal_config = multimodal_config
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             # Initialize the vision tower only up to the required feature layer
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
+                input_norm=self.input_norm,
                 require_post_norm=False,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
@@ -1025,7 +1024,7 @@ class LlavaOnevisionForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         return vision_tower(
-            self.input_norm(pixel_values, vision_tower.dtype),
+            pixel_values,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
 
@@ -1206,7 +1205,7 @@ class LlavaOnevisionForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         video_features = vision_tower(
-            self.input_norm(pixel_values, vision_tower.dtype),
+            pixel_values,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
         video_features = self.multi_modal_projector(video_features)
