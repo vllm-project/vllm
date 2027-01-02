@@ -674,6 +674,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         if dummy_run:
             inputs, num_reqs = self._dummy_propose_inputs(), 0
         else:
+            if self.pcp_manager is not None:
+                last_hidden_states = self.pcp_manager.restore_hidden_states(
+                    last_hidden_states
+                )
             inputs = DFlyProposeInputs(
                 query_start_loc=input_batch.query_start_loc,
                 positions=input_batch.positions,
