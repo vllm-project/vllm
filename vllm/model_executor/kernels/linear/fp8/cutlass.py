@@ -199,6 +199,9 @@ class CutlassFp8BlockLinearKernel(Fp8BlockLinearKernel):
             n % 128 != 0 or k % 128 != 0
         ):
             return False, f"SM12x needs N and K divisible by 128, got N={n}, K={k}."
+        # The generic Triton fallback in cutlass_scaled_mm cannot use block scales.
+        if n % 16 != 0 or k % 16 != 0:
+            return False, f"CUTLASS needs N and K divisible by 16, got N={n}, K={k}."
         return True, None
 
     def apply_block_scaled_mm(

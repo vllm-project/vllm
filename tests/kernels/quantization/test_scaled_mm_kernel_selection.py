@@ -207,6 +207,9 @@ def test_aiter_int8_kernel_can_implement_scale_layouts(
         # DeepSeek-V3 kv_a_proj_with_mqa
         (True, (576, 7168), False),
         (False, (576, 7168), True),
+        (False, (144, 256), True),
+        (False, (130, 256), False),
+        (False, (128, 130), False),
     ],
 )
 @patch("vllm.model_executor.kernels.linear.fp8.cutlass.current_platform")
