@@ -1013,6 +1013,18 @@ async def test_text_mode_rejected_when_tokens_only(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [
+        [],
+        pytest.param(
+            ["--api-server-count", "2"],
+            marks=pytest.mark.skip_rust_frontend("Rust runs a single API server"),
+            id="two-api-servers",
+        ),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("output_mode", ["tokens", "text"])
 async def test_stream_delivers_abort_finish_chunk(
     client, tokenizer, messages, output_mode
