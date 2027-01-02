@@ -1389,6 +1389,7 @@ fn decoded_completion_stream(
                     timestamp: 0.0,
                     token_ids: chunk.token_ids,
                     logprobs: None,
+                    raw_logprobs: None,
                     sampling_mask: None,
                 },
                 finished: finished.map(Box::new),

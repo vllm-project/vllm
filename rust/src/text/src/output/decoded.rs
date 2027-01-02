@@ -12,8 +12,8 @@ use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetr
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{
-    AuxOutputRows, FinishReason, GenerateOutput, PromptCacheUsage, RequestTimestamps, TokenUsage,
-    WeightVersionSpan, WeightVersions,
+    AuxOutputRows, FinishReason, GenerateOutput, Logprobs, PromptCacheUsage, RequestTimestamps,
+    TokenUsage, WeightVersionSpan, WeightVersions,
 };
 use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 
@@ -38,6 +38,9 @@ pub struct TextDecodeOptions {
     /// decoded: text and logprob token strings stay empty.
     /// [`TextDecodeOptions::validate`] rejects stop strings in that case.
     pub detokenize: bool,
+    /// Whether output logprobs stay the engine's rows, undecoded, in
+    /// [`SampledDelta::raw_logprobs`].
+    pub raw_logprobs: bool,
 }
 
 impl Default for TextDecodeOptions {
@@ -48,6 +51,7 @@ impl Default for TextDecodeOptions {
             stop_strings: None,
             min_tokens: 0,
             detokenize: true,
+            raw_logprobs: false,
         }
     }
 }
@@ -143,6 +147,9 @@ pub struct SampledDelta {
     pub token_ids: Vec<u32>,
     /// Per-position logprobs aligned with `token_ids`, when requested.
     pub logprobs: Option<DecodedLogprobs>,
+    /// The engine's rows in place of `logprobs`, under
+    /// [`TextDecodeOptions::raw_logprobs`].
+    pub raw_logprobs: Option<Logprobs>,
     /// Sampling support sets aligned with `token_ids`, when requested.
     pub sampling_mask: Option<SamplingMask>,
 }
@@ -237,6 +244,7 @@ pub async fn decoded_text_event_stream(
     let mut sampled_token_ids = Vec::new();
     let mut output_token_count: usize = 0;
     let mut sampled_logprobs: Option<DecodedLogprobs> = None;
+    let mut sampled_raw_logprobs: Option<Logprobs> = None;
     let mut spec_decode_metrics = None;
     let mut weight_versions = WeightVersions::default();
     let mut sampled_sampling_mask: Option<SamplingMask> = None;
@@ -315,6 +323,8 @@ pub async fn decoded_text_event_stream(
         let mut decoded = DecodedText::default();
         let mut truncate_output_to = None;
         let mut truncate_tokens_to = None;
+        let mut new_raw_logprobs =
+            decode_options.raw_logprobs.then(|| output.logprobs.take()).flatten();
         let raw_positions = output.logprobs.as_ref().map(|logprobs| &logprobs.positions[..]);
         let mut positions = Vec::new();
         for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
@@ -380,6 +390,9 @@ pub async fn decoded_text_event_stream(
             chunks.drop_trailing(new_token_ids.len() - num_tokens);
             new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
             new_token_ids.truncate(num_tokens);
+            if let Some(logprobs) = &mut new_raw_logprobs {
+                logprobs.positions.truncate(num_tokens);
+            }
             if let Some(mask) = &mut new_sampling_mask {
                 mask.rows.truncate(num_tokens);
             }
@@ -400,6 +413,12 @@ pub async fn decoded_text_event_stream(
                     .get_or_insert_with(|| DecodedLogprobs { positions: vec![] })
                     .positions
                     .extend(dlp.positions);
+            }
+            if let Some(logprobs) = new_raw_logprobs.take() {
+                sampled_raw_logprobs
+                    .get_or_insert_with(|| Logprobs { positions: vec![] })
+                    .positions
+                    .extend(logprobs.positions);
             }
             if let Some(mut mask) = new_sampling_mask.take() {
                 sampled_sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
@@ -429,6 +448,7 @@ pub async fn decoded_text_event_stream(
                 }
                 sampled_token_ids = new_token_ids;
                 sampled_logprobs = decoded_logprobs;
+                sampled_raw_logprobs = new_raw_logprobs;
                 sampled_sampling_mask = new_sampling_mask;
                 decoded
             } else {
@@ -458,6 +478,7 @@ pub async fn decoded_text_event_stream(
                     timestamp: output.timestamps.last_token_ts,
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
+                    raw_logprobs: sampled_raw_logprobs,
                     sampling_mask: sampled_sampling_mask,
                 },
                 finished: Some(Box::new(Finished {
@@ -487,6 +508,7 @@ pub async fn decoded_text_event_stream(
                     timestamp: output.timestamps.last_token_ts,
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
+                    raw_logprobs: new_raw_logprobs,
                     sampling_mask: new_sampling_mask,
                 },
                 finished: None,
@@ -538,7 +560,7 @@ mod tests {
 
     use futures::{Stream, stream};
     use vllm_engine_core_client::AbortCause;
-    use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
+    use vllm_engine_core_client::protocol::logprobs::{PositionLogprobs, TokenLogprob};
     use vllm_engine_core_client::protocol::output::{SpecDecodeOutputStats, SpecDecodeStep};
     use vllm_llm::{GenerateOutput, SpecDecodeChunks};
     use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -772,6 +794,7 @@ mod tests {
                 timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
                 token_ids: sampled_token_ids,
                 logprobs: None,
+                raw_logprobs: None,
                 sampling_mask: None,
             },
             finished: finished.map(Box::new),
@@ -1002,6 +1025,44 @@ mod tests {
             &collected.finish_reason,
             logprob_tokens,
         ));
+    }
+
+    /// Raw logprobs are the engine's rows, cut where a stop string matches,
+    /// whether or not the output is emitted as it is generated.
+    #[tokio::test]
+    async fn raw_logprobs_pass_through_engine_rows() {
+        for intermediate in [false, true] {
+            let mut first = GenerateOutput::for_test(
+                Some(Arc::from(ascii_tokens("hi"))),
+                ascii_tokens("ab"),
+                None,
+            );
+            first.logprobs = Some(logprobs(&ascii_tokens("ab")));
+            let mut last =
+                GenerateOutput::for_test(None, ascii_tokens("c!d"), Some(FinishReason::Length));
+            last.logprobs = Some(logprobs(&ascii_tokens("c!d")));
+
+            let collected = decoded_text_event_stream(
+                "test".into(),
+                Arc::new(TestTokenizer::new()),
+                stream::iter([Ok(first), Ok(last)]),
+                TextDecodeOptions {
+                    raw_logprobs: true,
+                    ..opts(&["!"], 0)
+                },
+                intermediate,
+            )
+            .collect_output()
+            .await
+            .unwrap();
+
+            assert_eq!(collected.text, "abc");
+            assert_eq!(collected.logprobs, None);
+            assert_eq!(
+                collected.raw_logprobs,
+                Some(logprobs(&ascii_tokens("abc!")))
+            );
+        }
     }
 
     /// Run `token_ids` after `prompt` with logprobs whose positions also hold

@@ -20,7 +20,7 @@ use futures::{StreamExt as _, pin_mut};
 use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::WeightVersionSpan;
+use vllm_llm::{Logprobs, WeightVersionSpan};
 
 use crate::{Error, FinishReason, Result, TextOutputStream};
 
@@ -34,6 +34,9 @@ pub struct CollectedTextOutput {
     /// requested.
     pub prompt_token_id_logprobs: Option<WireNdArray>,
     pub logprobs: Option<DecodedLogprobs>,
+    /// The engine's rows in place of `logprobs`, under
+    /// [`TextDecodeOptions::raw_logprobs`].
+    pub raw_logprobs: Option<Logprobs>,
     pub token_ids: Vec<u32>,
     pub finish_reason: FinishReason,
     pub usage: vllm_llm::TokenUsage,
@@ -89,6 +92,7 @@ impl<T: TextOutputStream> T {
                             SampledDelta {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
+                                raw_logprobs: delta_raw_logprobs,
                                 sampling_mask: delta_sampling_mask,
                                 ..
                             },
@@ -104,6 +108,12 @@ impl<T: TextOutputStream> T {
                                     c.logprobs = delta_logprobs;
                                 }
                             }
+                            if let Some(logprobs) = delta_raw_logprobs {
+                                c.raw_logprobs
+                                    .get_or_insert_with(|| Logprobs { positions: vec![] })
+                                    .positions
+                                    .extend(logprobs.positions);
+                            }
                             if let Some(mut dsm) = delta_sampling_mask {
                                 c.sampling_mask.get_or_insert_default().rows.append(&mut dsm.rows);
                             }
@@ -114,6 +124,7 @@ impl<T: TextOutputStream> T {
                                 prompt_logprobs: prompt_logprobs.take(),
                                 prompt_token_id_logprobs: prompt_token_id_logprobs.take(),
                                 logprobs: delta_logprobs,
+                                raw_logprobs: delta_raw_logprobs,
                                 token_ids: delta_token_ids,
                                 finish_reason: FinishReason::Error(None),
                                 usage: vllm_llm::TokenUsage::default(),
@@ -194,6 +205,7 @@ mod tests {
                             },
                         ],
                     }),
+                    raw_logprobs: None,
                     sampling_mask: None,
                 },
                 finished: Some(Box::new(Finished {
@@ -266,6 +278,7 @@ mod tests {
                             },
                         ],
                     }),
+                    raw_logprobs: None,
                     sampling_mask: None,
                 },
                 finished: None,
@@ -288,6 +301,7 @@ mod tests {
                             },
                         ],
                     }),
+                    raw_logprobs: None,
                     sampling_mask: None,
                 },
                 finished: Some(Box::new(Finished {

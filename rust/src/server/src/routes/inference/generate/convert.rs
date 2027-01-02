@@ -93,6 +93,7 @@ pub(super) fn prepare_generate_request(
         stop_strings,
         min_tokens: request.sampling_params.inner.min_tokens.unwrap_or(0),
         detokenize,
+        raw_logprobs: output_mode == GenerateOutputMode::Tokens,
     };
     let mut sampling_params = request.sampling_params.inner;
     sampling_params.vllm_xargs = merge_kv_transfer_params(
@@ -242,6 +243,7 @@ mod tests {
             decode_options(json!(null), json!({})),
             TextDecodeOptions {
                 detokenize: false,
+                raw_logprobs: true,
                 ..TextDecodeOptions::default()
             }
         );
@@ -254,13 +256,17 @@ mod tests {
             decode_options(json!(null), json!({"stop": ["\n"]})),
             TextDecodeOptions {
                 stop_strings: Some(vec!["\n".to_string()]),
+                raw_logprobs: true,
                 ..TextDecodeOptions::default()
             }
         );
         // Prompt logprobs carry their decoded tokens at either level.
         assert_eq!(
             decode_options(json!(null), json!({"prompt_logprobs": 1})),
-            TextDecodeOptions::default()
+            TextDecodeOptions {
+                raw_logprobs: true,
+                ..TextDecodeOptions::default()
+            }
         );
         // `detokenize: false` is kept, so the stop strings fail validation.
         assert_eq!(
@@ -280,6 +286,7 @@ mod tests {
                 stop_strings: Some(vec!["\n".to_string()]),
                 min_tokens: 2,
                 detokenize: false,
+                raw_logprobs: true,
             }
         );
     }
