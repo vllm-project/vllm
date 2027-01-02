@@ -49,6 +49,15 @@ request. You may also choose a specific backend, along with
 some options. A full set of options is available in the `vllm serve --help`
 text.
 
+By default, requests wait for asynchronous grammar compilation without a
+deadline (`0`). To limit the wait to 10 seconds, for example, set
+`--structured-outputs-config.compilation_timeout 10`. The deadline starts at
+submission and includes time in the queue, so a busy queue can cause a request
+to time out before compilation starts. The engine checks deadlines on each
+scheduling step. Expiry fails the request and cancels queued work. Running
+compilations keep their workers until they finish. The deadline does not apply
+to synchronous compilation under `external_launcher`.
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code
