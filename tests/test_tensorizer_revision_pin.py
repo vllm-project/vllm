@@ -41,7 +41,8 @@ def test_serialize_vllm_model_forwards_model_revision(
         serialization_kwargs=None,
     )
     model_config = SimpleNamespace(
-        served_model_name="repo/model",
+        model="repo/model",
+        served_model_name="custom-alias",
         revision="pinned-revision",
     )
 
@@ -49,3 +50,4 @@ def test_serialize_vllm_model_forwards_model_revision(
 
     assert snapshot_download.call_args.args == ("repo/model",)
     assert snapshot_download.call_args.kwargs["revision"] == "pinned-revision"
+    assert "*.tensors" in snapshot_download.call_args.kwargs["ignore_patterns"]
