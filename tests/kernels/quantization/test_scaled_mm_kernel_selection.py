@@ -638,6 +638,99 @@ def test_register_oot_linear_kernel(platform_mock):
     )
 
 
+@pytest.mark.parametrize(
+    ("prepend", "kind", "expected_auto", "expected_emulation"),
+    [
+        (False, "subclass", "base", "base"),
+        (True, "subclass", "sub", "sub"),
+        (True, "standalone_no_backend", "sub", "base"),
+        (False, "standalone_emulation", "base", "base"),
+        (True, "standalone_emulation", "sub", "sub"),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_register_linear_kernel_prepend(
+    platform_mock,
+    monkeypatch,
+    prepend,
+    kind,
+    expected_auto,
+    expected_emulation,
+):
+    """`prepend=True` places a registered kernel ahead of existing candidates
+    under both `auto` and explicit `--linear-backend` when its `backend`
+    (inherited or declared) matches."""
+    from vllm.model_executor.kernels import linear as linear_mod
+
+    class BaseKernel(OOTInt8LinearKernel):
+        backend = "emulation"
+
+    if kind == "subclass":
+
+        class CandidateKernel(BaseKernel):
+            pass
+    elif kind == "standalone_no_backend":
+
+        class CandidateKernel(OOTInt8LinearKernel):
+            pass
+    else:
+
+        class CandidateKernel(OOTInt8LinearKernel):
+            backend = "emulation"
+
+    expected_cls = {"base": BaseKernel, "sub": CandidateKernel}
+    platform_mock._enum = PlatformEnum.OOT
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, [BaseKernel]
+    )
+
+    register_linear_kernel(CandidateKernel, PlatformEnum.OOT, "int8", prepend=prepend)
+
+    for linear_backend, expected_key in (
+        ("auto", expected_auto),
+        ("emulation", expected_emulation),
+    ):
+        cfg = VllmConfig(kernel_config=KernelConfig(linear_backend=linear_backend))
+        with set_current_vllm_config(cfg):
+            kernel = init_int8_linear_kernel(True, True, True, "module")
+        assert type(kernel) is expected_cls[expected_key]
+
+
+def test_register_linear_kernel_validation_and_idempotency(monkeypatch):
+    """Invalid kernel_type raises without mutating registries; valid prepends
+    are LIFO and repeated registrations are idempotent."""
+    from vllm.model_executor.kernels import linear as linear_mod
+
+    class BaseKernel(OOTInt8LinearKernel):
+        pass
+
+    class FirstKernel(OOTInt8LinearKernel):
+        pass
+
+    class SecondKernel(OOTInt8LinearKernel):
+        pass
+
+    class ThirdKernel(OOTInt8LinearKernel):
+        pass
+
+    candidates = [BaseKernel]
+    monkeypatch.setitem(linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, candidates)
+
+    with pytest.raises(ValueError, match="Unrecognized kernel type"):
+        register_linear_kernel(
+            FirstKernel, PlatformEnum.OOT, "invalid_type", prepend=True
+        )
+    assert candidates == [BaseKernel]
+
+    register_linear_kernel(FirstKernel, PlatformEnum.OOT, "int8", prepend=True)
+    register_linear_kernel(SecondKernel, PlatformEnum.OOT, "int8", prepend=True)
+    register_linear_kernel(FirstKernel, PlatformEnum.OOT, "int8", prepend=True)
+    register_linear_kernel(ThirdKernel, PlatformEnum.OOT, "int8")
+    register_linear_kernel(ThirdKernel, PlatformEnum.OOT, "int8", prepend=True)
+
+    assert candidates == [SecondKernel, FirstKernel, BaseKernel, ThirdKernel]
+
+
 class OOTFp8BlockLinearKernel(Fp8BlockLinearKernel):
     @classmethod
     def is_supported(
