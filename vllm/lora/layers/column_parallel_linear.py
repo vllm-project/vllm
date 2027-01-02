@@ -54,7 +54,7 @@ def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
     buffers.zero_()
 
     shrunk_buffers: torch.Tensor | None = layer.punica_wrapper.add_shrink(
-        buffers, x, layer.lora_a_stacked, 1.0
+        buffers, x, layer.lora_a_stacked, 1.0, slice_mask=layer.lora_slice_mask
     )
 
     if not current_platform.can_update_inplace():
@@ -69,6 +69,7 @@ def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
         layer.output_slices,
         offset_start=0,
         add_input=True,
+        slice_mask=layer.lora_slice_mask,
     )
 
     if not current_platform.can_update_inplace():
@@ -246,6 +247,7 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             )
             for output_size in self.output_slices
         )
+        self._create_slice_mask(max_loras)
 
     def slice_lora_a(
         self, lora_a: list[torch.Tensor | None]

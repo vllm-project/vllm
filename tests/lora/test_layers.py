@@ -14,6 +14,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from compressed_tensors.quantization import QuantizationArgs
 
 from vllm.config.lora import LoRAConfig
+from vllm.forward_context import set_forward_context
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
@@ -155,6 +156,53 @@ def test_mla_absorbed_projection_applies_updated_adapters(
             torch.testing.assert_close(
                 actual[inactive], baseline.transpose(0, 1)[inactive], rtol=0, atol=0
             )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton LoRA ops")
+@pytest.mark.parametrize("fully_sharded", [False, True])
+@pytest.mark.parametrize("base_cls", [ColumnParallelLinear, RowParallelLinear])
+@pytest.mark.parametrize("prefix", ["", "proj"])
+def test_masked_slot_adds_no_lora(
+    default_vllm_config, dist_init, fully_sharded, base_cls, prefix
+):
+    """A slot whose `lora_slice_mask` row is 0 adds no LoRA delta, on the plain,
+    dual-stream (with a prefix) and fully-sharded paths, also when replaying a
+    CUDA graph captured before the mask changed."""
+    torch.manual_seed(0)
+    config = LoRAConfig(
+        max_loras=1,
+        max_lora_rank=8,
+        lora_dtype=torch.float16,
+        fully_sharded_loras=fully_sharded,
+    )
+    with torch.device("cuda"), torch.inference_mode():
+        base = base_cls(64, 32, bias=False, params_dtype=torch.float16, prefix=prefix)
+        base.weight.copy_(torch.randn_like(base.weight) / 8)
+        layer = from_layer(base, 1, config, [])
+        sharded = ColumnParallelLinearWithShardedLoRA, RowParallelLinearWithShardedLoRA
+        assert isinstance(layer, sharded) == fully_sharded
+        punica = get_punica_wrapper(8, 1, base.weight.device, lora_config=config)
+        layer.set_mapping(punica)
+        layer.set_lora(
+            0,
+            torch.randn(8, 64, dtype=torch.float16) / 8,
+            torch.randn(32, 8, dtype=torch.float16) / 8,
+        )
+        punica.update_metadata(LoRAMapping([1] * 8, [1], is_prefill=False), [1], 1, 128)
+        x = torch.randn(8, 64, dtype=torch.float16)
+        with set_forward_context(None, default_vllm_config):
+            expected = base(x)[0]
+            assert not torch.equal(layer(x)[0], expected)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                replayed = layer(x)[0]
+            layer.lora_slice_mask[0] = 0
+            # A masked slot's weights must not be read at all.
+            layer.lora_a_stacked[0][0].fill_(float("nan"))
+            layer.lora_b_stacked[0][0].fill_(float("nan"))
+            assert torch.equal(layer(x)[0], expected)
+            graph.replay()
+            assert torch.equal(replayed, expected)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA LoRA projection")

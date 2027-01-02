@@ -72,6 +72,9 @@ direct_register_custom_op(
 
 
 class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
+    # [max_loras, n_slices] int32, 0 where a slot's adapter has no weights for
+    # the slice. Kernels read it on device and skip those (slot, slice) pairs.
+    lora_slice_mask: torch.Tensor | None = None
     # The adapter branch consumes the original activation, independently of
     # whether the wrapped base layer can consume a pre-quantized activation.
     requires_unquantized_input = True
@@ -159,6 +162,13 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             for _ in range(self.n_slices)
         )
         self.output_slices = (self.lora_b_stacked[0].shape[2],)
+        self._create_slice_mask(max_loras)
+
+    def _create_slice_mask(self, max_loras: int) -> None:
+        # All ones until the LoRA manager sets a slot, so nothing is skipped.
+        self.lora_slice_mask = torch.ones(
+            max_loras, self.n_slices, dtype=torch.int32, device=self.device
+        )
 
     def reset_lora(self, index: int):
         for s_index in range(self.n_slices):
@@ -236,7 +246,13 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             x = x.flatten(0, 1)
 
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
-            output, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
+            output,
+            x,
+            self.lora_a_stacked,
+            self.lora_b_stacked,
+            1.0,
+            self.output_slices,
+            slice_mask=self.lora_slice_mask,
         )
         if not current_platform.can_update_inplace():
             output = lora_output
@@ -287,6 +303,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
                 1.0,
                 self.output_slices,
                 add_inputs=False,
+                slice_mask=self.lora_slice_mask,
             )
             return lora_output
 
