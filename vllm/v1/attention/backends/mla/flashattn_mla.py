@@ -30,6 +30,7 @@ from vllm.v1.attention.backends.fa_utils import (
     flash_attn_varlen_func,
     get_flash_attn_version,
     get_scheduler_metadata,
+    requested_flash_attn_version_unsupported_reason,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 
@@ -81,7 +82,7 @@ class FlashAttnMLABackend(MLACommonBackend):
     ) -> str | None:
         if not flash_attn_supports_mla():
             return "FlashAttention MLA not supported on this device"
-        return None
+        return requested_flash_attn_version_unsupported_reason(head_size=head_size)
 
 
 class XPUFlashAttnMLABackend(FlashAttnMLABackend):
