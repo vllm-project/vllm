@@ -1775,6 +1775,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4MoeForConditionalGeneration", "rocm", True),
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", True),
+        ("Qwen3_5MoeTextModel", "cuda", True),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
         # CPU captures no CUDA graphs; BCG only disables torch.compile.
         ("DeepseekV32ForCausalLM", "cpu", False),

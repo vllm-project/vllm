@@ -62,6 +62,19 @@ def test_qwen3_5_legacy_models_keep_torch_compile_wrapper():
     assert issubclass(mtp_module.Qwen3_5MTP, TorchCompileWithNoGuardsWrapper)
 
 
+def test_qwen3_5_moe_text_model_uses_checkpoint_ssm_dtype(tmp_path):
+    from transformers import Qwen3_5MoeTextConfig
+
+    Qwen3_5MoeTextConfig(
+        architectures=["Qwen3_5MoeTextModel"], mamba_ssm_dtype="bfloat16"
+    ).save_pretrained(tmp_path)
+
+    config = EngineArgs(
+        model=str(tmp_path), runner="pooling", skip_tokenizer_init=True
+    ).create_engine_config()
+    assert config.cache_config.mamba_ssm_cache_dtype == "bfloat16"
+
+
 def test_clef_flash_uses_checkpoint_ssm_dtype(tmp_path):
     (tmp_path / "joint_head_config.json").write_text("{}")
     Qwen3_5Config(

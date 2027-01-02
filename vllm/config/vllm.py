@@ -101,6 +101,7 @@ _QWEN3_5_ARCHITECTURES = frozenset(
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MTP",
         "Qwen3_5MoeForCausalLM",
+        "Qwen3_5MoeTextModel",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeMTP",
     }
