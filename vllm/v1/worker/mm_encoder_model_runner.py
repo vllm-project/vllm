@@ -19,6 +19,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.utils.torch_utils import new_blocking_event
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.outputs import (
     ModelRunnerOutput,
@@ -48,7 +49,7 @@ class MMEncoderModelRunner(GPUModelRunner):
         depth = vllm_config.max_concurrent_batches
         # Blocking (sleep) events: busy-polling the driver lock can make this
         # rank a straggler under contention.
-        self._input_events = [torch.Event(blocking=True) for _ in range(depth)]
+        self._input_events = [new_blocking_event(device) for _ in range(depth)]
         self._input_event_idx = 0
 
     @contextmanager

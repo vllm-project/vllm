@@ -11,7 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
-from vllm.utils.torch_version import is_torch_equal_or_newer
+from vllm.utils.torch_utils import new_blocking_event
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -158,7 +158,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
-        self.copy_event = new_d2h_event(copy_stream.device)
+        self.copy_event = new_blocking_event(copy_stream.device)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -292,7 +292,7 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     ):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
-        self.copy_event = new_d2h_event(copy_stream.device)
+        self.copy_event = new_blocking_event(copy_stream.device)
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -337,7 +337,7 @@ class KVChecksumCopy:
         main_stream: torch.Stream,
         copy_stream: torch.Stream,
     ):
-        self.copy_event = new_d2h_event(copy_stream.device)
+        self.copy_event = new_blocking_event(copy_stream.device)
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
             self.record = pending.enqueue_async_cpu_copy()
@@ -372,17 +372,6 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
-
-
-# torch.Event ignores blocking=True before PyTorch 2.16.
-_TORCH_EVENT_SUPPORTS_BLOCKING = is_torch_equal_or_newer("2.16.0")
-
-
-def new_d2h_event(device: torch.device) -> torch.Event:
-    """Let the host sleep instead of busy-polling the driver during D2H copies."""
-    if device.type == "cuda" and not _TORCH_EVENT_SUPPORTS_BLOCKING:
-        return torch.cuda.Event(blocking=True)
-    return torch.Event(device=device, blocking=True)
 
 
 def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:

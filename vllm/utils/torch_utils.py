@@ -842,6 +842,17 @@ def current_stream() -> torch.Stream:
     return torch.accelerator.current_stream()
 
 
+# torch.Event ignores blocking=True before PyTorch 2.16.
+_NEEDS_CUDA_EVENT_WORKAROUND = not is_torch_equal_or_newer("2.16.0")
+
+
+def new_blocking_event(device: torch.device) -> torch.Event:
+    """Request a blocking host wait when synchronizing the event."""
+    if device.type == "cuda" and _NEEDS_CUDA_EVENT_WORKAROUND:
+        return torch.cuda.Event(blocking=True)
+    return torch.Event(device=device, blocking=True)
+
+
 _CUDA_STREAM_NON_BLOCKING = 0x01
 
 

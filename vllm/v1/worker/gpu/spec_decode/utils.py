@@ -8,14 +8,10 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig
+from vllm.utils.torch_utils import new_blocking_event
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.worker.gpu.async_utils import (
-    async_copy_to_np,
-    new_d2h_event,
-    new_d2h_stream,
-    stream,
-)
+from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -111,7 +107,7 @@ class DraftTokensHandler:
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
-        copy_event = new_d2h_event(self.copy_stream.device)
+        copy_event = new_blocking_event(self.copy_stream.device)
         current_stream = torch.accelerator.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
         with stream(self.copy_stream, current_stream):
