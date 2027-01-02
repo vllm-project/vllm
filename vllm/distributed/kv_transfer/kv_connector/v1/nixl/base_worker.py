@@ -2537,8 +2537,8 @@ class NixlBaseConnectorWorker:
                 )
                 continue
 
-            self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
+            self._send_pending_recv_notifs(req_id, meta.remote.engine_id)
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
 
@@ -2827,17 +2827,75 @@ class NixlBaseConnectorWorker:
                 and meta.remote is not None
             ):
                 self._failed_remote_engines.add(meta.remote.engine_id)
-                if nixlRemoteDisconnectError is not None and isinstance(
-                    error, nixlRemoteDisconnectError
-                ):
-                    self._disconnected_remote_engines.add(meta.remote.engine_id)
+                if error is not None:
+                    self._record_remote_disconnect(meta.remote.engine_id, error)
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
 
-    def _send_pending_recv_notifs(self, req_id: str) -> None:
+    def _is_remote_engine_disconnected_or_invalid(self, engine_id: EngineId) -> bool:
+        return (
+            engine_id in self._invalid_remote_engines
+            or engine_id in self._disconnected_remote_engines
+        )
+
+    def _record_remote_disconnect(
+        self, engine_id: EngineId | None, error: BaseException
+    ) -> bool:
+        if (
+            self._TRANSFER_MODE == "pull"
+            and engine_id is not None
+            and nixlRemoteDisconnectError is not None
+            and isinstance(error, nixlRemoteDisconnectError)
+        ):
+            self._failed_remote_engines.add(engine_id)
+            self._disconnected_remote_engines.add(engine_id)
+            return True
+        return False
+
+    def _find_engine_id_for_agent(self, agent_name: str) -> EngineId | None:
+        remote_agents = getattr(self, "_remote_agents", None)
+        if not remote_agents:
+            return None
+        lock = getattr(self, "_handshake_lock", None)
+        if lock is not None:
+            with lock:
+                items = [
+                    (eid, tuple(agents.values()))
+                    for eid, agents in remote_agents.items()
+                ]
+        else:
+            items = [
+                (eid, tuple(agents.values())) for eid, agents in remote_agents.items()
+            ]
+        for eid, names in items:
+            if agent_name in names:
+                return eid
+        return None
+
+    def _send_pending_recv_notifs(
+        self, req_id: str, engine_id: EngineId | None = None
+    ) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
         for agent_name, notif_id in self._pending_recv_notifs.pop(req_id, []):
+            target_engine_id = (
+                engine_id
+                if engine_id is not None
+                else self._find_engine_id_for_agent(agent_name)
+            )
+            if (
+                target_engine_id is not None
+                and self._is_remote_engine_disconnected_or_invalid(target_engine_id)
+            ):
+                logger.debug(
+                    "Skipping deferred notification for %s to disconnected/invalid "
+                    "remote engine %s (agent %s)",
+                    req_id,
+                    target_engine_id,
+                    agent_name,
+                )
+                self.xfer_stats.record_failed_notification()
+                continue
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
             except Exception as e:
@@ -2847,14 +2905,22 @@ class NixlBaseConnectorWorker:
                     "This may indicate network issues.",
                     req_id=req_id,
                     error=e,
+                    dst_engine_id=target_engine_id,
                     remote_agent_name=agent_name,
                 )
                 self.xfer_stats.record_failed_notification()
+                self._record_remote_disconnect(target_engine_id, e)
 
     def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
         """Send heartbeats to remote engines, extending the lease on KV blocks."""
         now = time.perf_counter()
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
+            if self._is_remote_engine_disconnected_or_invalid(engine_id):
+                logger.debug(
+                    "Skipping heartbeat to disconnected/invalid remote engine %s",
+                    engine_id,
+                )
+                continue
             # Proactive handshake (this request may still be in waiting queue) so
             # the **next** heartbeat for this remote can go through.
             if (
@@ -2879,13 +2945,15 @@ class NixlBaseConnectorWorker:
             for agent_name in self._remote_agents[engine_id].values():
                 try:
                     self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
-                except Exception:
+                except Exception as e:
                     all_sent = False
                     logger.debug(
                         "Failed to send heartbeat to engine %s",
                         engine_id,
                         exc_info=True,
                     )
+                    if self._record_remote_disconnect(engine_id, e):
+                        break
             clock_offset = self._engine_clock_offset.get(engine_id)
             if all_sent and clock_offset is not None:
                 # Only count rounds that reached every remote rank.
