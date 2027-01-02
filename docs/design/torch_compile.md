@@ -16,7 +16,7 @@ In the very verbose logs, we can see:
 INFO 03-07 03:06:55 [backends.py:409] Using cache directory: ~/.cache/vllm/torch_compile_cache/1517964802/rank_0_0 for vLLM's torch.compile
 ```
 
-vLLM will take all the available factors into consideration, and decide a directory to store all the compilation artifact. This means, you can directly copy the whole `~/.cache/vllm/torch_compile_cache` directory in your deployment scenario to save a great amount of compilation time, and hence accelerating the starting time of the vLLM instance.
+vLLM will take all the available factors into consideration, and decide a directory to store all the compilation artifact. This means, you can directly copy the whole `~/.cache/vllm/torch_compile_cache` and `~/.cache/vllm/triton_cache` directories in your deployment scenario to save a great amount of compilation time, and hence accelerating the starting time of the vLLM instance.
 
 The factors considered include:
 
@@ -28,11 +28,13 @@ With all these factors taken into consideration, usually we can guarantee that t
 
 A unique aspect of vLLM's `torch.compile` integration, is that we guarantee all the compilation finishes before we serve any requests. No requests will trigger new compilations. Otherwise, the engine would be blocked on that request, and the response time will have unexpected spikes.
 
-An explicit `TRITON_CACHE_DIR` is preserved, allowing processes and model
-configurations to reuse Triton artifacts. The directory can start empty: the
-first compilation populates it and later matching specializations reuse it.
-When copying compilation caches, also copy this directory if set. Cold-cache
-tests should set it to a fresh directory.
+Triton kernels are cached in `~/.cache/vllm/triton_cache`, which processes and
+model configurations share. An explicit `TRITON_CACHE_DIR` is preserved; copy
+that directory instead if you set it. Keep the copy at the same absolute path:
+Triton stores absolute paths in its cache and compiles again when they do not
+exist. The directory can start empty: the first compilation populates it and
+later matching specializations reuse it. Cold-cache tests should set
+`TRITON_CACHE_DIR` to a fresh directory.
 
 By default, the cache saves compiled artifacts as binary files. If you would like to interact with the generated code for debugging purposes, set the field `compile_cache_save_format=unpacked` in the compilation config, or omit this and set the env variable `VLLM_COMPILE_CACHE_SAVE_FORMAT=unpacked`.
 

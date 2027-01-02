@@ -510,12 +510,13 @@ Use [`ExampleConnector`](../features/disagg_prefill.md) only in a trusted test e
 
 ### Cache Directory Configuration
 
-Most cache paths default to subdirectories under a single root. Changing `VLLM_CACHE_ROOT` changes the default location for all features that inherit from it. When `torch.compile` caching is enabled (the default), vLLM also redirects `TRITON_CACHE_DIR` into this tree. If compile caching is disabled, Triton falls back to its own default location (`~/.triton/cache`).
+Most cache paths default to subdirectories under a single root. Changing `VLLM_CACHE_ROOT` changes the default location for all features that inherit from it. vLLM also points `TRITON_CACHE_DIR` into this tree unless it is already set or the directory is not writable.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `VLLM_CACHE_ROOT` | `~/.cache/vllm` | Base directory for vLLM-owned caches. Respects `XDG_CACHE_HOME` if set. |
-| *(torch.compile)* | `$VLLM_CACHE_ROOT/torch_compile_cache/` | Compilation cache for AOT-compiled models, Inductor graphs, and Triton kernels. Controlled by `VLLM_DISABLE_COMPILE_CACHE` (set to `1` to disable). |
+| *(torch.compile)* | `$VLLM_CACHE_ROOT/torch_compile_cache/` | Compilation cache for AOT-compiled models and Inductor graphs. Controlled by `VLLM_DISABLE_COMPILE_CACHE` (set to `1` to disable). |
+| `TRITON_CACHE_DIR` | `$VLLM_CACHE_ROOT/triton_cache/` | Triton's JIT kernel cache. Set by vLLM when unset, in which case it takes precedence over `TRITON_HOME`; an explicit value is preserved. vLLM does not use this default if it cannot write to the directory. To use a read-only cache, set the variable explicitly; the cache must already contain all the kernels that vLLM needs, or startup fails. Not affected by `VLLM_DISABLE_COMPILE_CACHE`. |
 | `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` | Managed: `~/.cache/flashinfer/autotune/`; legacy: `$VLLM_CACHE_ROOT/flashinfer_autotune_cache/<flashinfer-version>/<arch>/<cache-hash>/` | Overrides cache placement for both FlashInfer autotune cache APIs. |
 | `VLLM_ASSETS_CACHE` | `$VLLM_CACHE_ROOT/assets/` | Downloaded assets (e.g., tokenizer files). |
 | `VLLM_XLA_CACHE_PATH` | `$VLLM_CACHE_ROOT/xla_cache/` | XLA/TPU compilation cache. |
@@ -523,7 +524,7 @@ Most cache paths default to subdirectories under a single root. Changing `VLLM_C
 
 ### Recommendations
 
-- **Restrict file permissions** on `VLLM_CACHE_ROOT` (and any other cache directories used by dependencies, such as `~/.triton` if compile caching is disabled) so that only the vLLM process owner can read and write to them.
+- **Restrict file permissions** on `VLLM_CACHE_ROOT` (and any other cache directories used by dependencies) so that only the vLLM process owner can read and write to them.
 - **Do not copy cache contents from untrusted sources.** If you distribute cache artifacts between environments, ensure they originate from a trusted build pipeline.
 - **Container deployments:** If mounting cache directories into containers, ensure the volume source is trusted.
 

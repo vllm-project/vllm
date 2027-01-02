@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import signal
 import sys
+import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -43,6 +44,31 @@ def update_environment_variables(envs_dict: dict[str, str]):
                 v,
             )
         os.environ[k] = v
+
+
+def claim_triton_cache_dir() -> None:
+    """Default `TRITON_CACHE_DIR` under `VLLM_CACHE_ROOT` for this process.
+
+    Call before anything compiles. Otherwise torch sets its own default when
+    it builds an autotuner. A value that is already set is kept.
+    """
+    if os.environ.get("TRITON_CACHE_DIR"):
+        return
+    # Not under the per-model compile cache: these kernels are not
+    # model-specific, and the AOT artifact already carries Inductor's.
+    triton_cache = os.path.join(envs.VLLM_CACHE_ROOT, "triton_cache")
+    try:
+        os.makedirs(triton_cache, exist_ok=True)
+        # An existing directory can still be read-only, and Triton raises when
+        # it cannot write a new kernel.
+        with tempfile.TemporaryFile(dir=triton_cache):
+            pass
+    except OSError as e:
+        # Keep Triton's default rather than fail startup.
+        logger.warning("Cannot write to Triton cache dir %s: %s", triton_cache, e)
+        return
+    os.environ["TRITON_CACHE_DIR"] = triton_cache
+    logger.debug("Using Triton cache directory: %s", triton_cache)
 
 
 @contextlib.contextmanager
