@@ -516,3 +516,21 @@ def softmax_step(S, M, L):
     # update constants
     L_new = L * alpha + l_j
     return m_j, L_new, P, alpha
+
+
+@triton.jit
+def merge_softmax_state(M, L, acc, M_part, L_part, acc_part):
+    """Fold the softmax state of the next KV range into the running state
+    (`[R]`, `[R, D]`). A part with no visible key leaves it unchanged."""
+    M_new = tl.maximum(M, M_part)
+    alpha = tl.exp(M - M_new)
+    beta = tl.exp(M_part - M_new)
+    has_keys = M_part > float("-inf")
+    L = tl.where(has_keys, tl.fma(L_part, beta, L * alpha), L)
+    acc = tl.where(
+        has_keys[:, None],
+        tl.fma(acc_part, beta[:, None], acc * alpha[:, None]),
+        acc,
+    )
+    M = tl.where(has_keys, M_new, M)
+    return M, L, acc
