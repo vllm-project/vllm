@@ -30,6 +30,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.linear.base import LinearAttention
+from vllm.model_executor.layers.mamba.ops.scatter_states import scatter_states
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     RMSNormGated,
@@ -159,11 +160,14 @@ def linear_attention_prefill_and_mix(
         for part, (part_start, part_end) in enumerate(zip(bounds, bounds[1:])):
             if part > 0:
                 assert checkpoint is not None
-                # The null block marks a checkpoint block that was not reserved.
-                dst = checkpoint.state_indices[_prefill_idx]
-                kv_cache[dst] = torch.where(
-                    dst != NULL_BLOCK_ID, slice_layer_cache, kv_cache[dst]
-                )
+                # Skip NULL_BLOCK_ID without host sync or writes to the null block.
+                dst = checkpoint.state_indices[_prefill_idx : _prefill_idx + 1]
+                if (kv_cache.is_cuda or kv_cache.is_xpu) and (
+                    dst.device == kv_cache.device
+                ):
+                    scatter_states(kv_cache, slice_layer_cache.unsqueeze(0), dst)
+                elif int(dst.item()) != NULL_BLOCK_ID:
+                    kv_cache[dst[0]].copy_(slice_layer_cache)
             out_slice = prefix_fn(
                 q[part_start:part_end].transpose(0, 1).contiguous(),
                 k[part_start:part_end].transpose(0, 1).contiguous(),
