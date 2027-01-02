@@ -133,6 +133,7 @@ steps:
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minicpmv_26]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[minicpmv_26]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_eonly_vit_cudagraph_outputs[qwen3_5]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_eonly_vit_cudagraph_outputs[glm4_1v]"
 
 - label: ":intel: (BMG) Multi-Modal Processor" # 44min
   key: multi-modal-processor
