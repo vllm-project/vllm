@@ -584,11 +584,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         cannot rely on this.
         """
         if self._fatal is not None:
-            for transfer in reversed(self._transfers):
-                if transfer.job_id in job_ids:
-                    transfer.failed = True
-                    transfer.num_bytes = 0
-                    return
+            self.wait(job_ids)
             return
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:

@@ -596,6 +596,27 @@ def test_make_compute_wait_raises_a_fatal_load() -> None:
         handler.shutdown()
 
 
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_make_compute_wait_after_fatal_submit(device_to_cpu: bool) -> None:
+    fatal = TimeoutError("peer stalled")
+    submit = MagicMock(side_effect=[None, None, fatal])
+    handler = _submittable_handler(submit, device_to_cpu=device_to_cpu)
+    assert _submit(handler, 1) and _submit(handler, 2) and _submit(handler, 3)
+
+    handler.make_compute_wait({99})  # Another handler's job.
+    if device_to_cpu:
+        handler.make_compute_wait({1, 2})
+    else:
+        with pytest.raises(TimeoutError) as exc:
+            handler.make_compute_wait({1, 2, 3})
+        assert exc.value is fatal
+
+    for transfer in handler._transfers:
+        assert transfer.failed
+        assert transfer.num_bytes == 0
+        assert transfer.stream.synchronized == 0
+
+
 def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
     """The worker broadcasts wait() ids to every handler; only the one that
     owns a matching job may raise its fatal."""
