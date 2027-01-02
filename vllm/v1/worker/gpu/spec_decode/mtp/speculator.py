@@ -54,11 +54,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
 
-    def on_prefill_end(self, num_reqs: int) -> None:
+    def compact_prefill_rows(self, num_reqs: int) -> None:
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
         # steps 1+ can reuse them from the shared buffer.
-        if self.share_mtp_topk_indices and self.num_speculative_steps > 1:
+        if self.share_mtp_topk_indices:
             self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None:
