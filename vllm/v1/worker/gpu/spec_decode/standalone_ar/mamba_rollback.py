@@ -9,6 +9,7 @@ attention-only standalone draft models pay zero memory or runtime overhead.
 """
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from math import prod
 from typing import Any
@@ -17,6 +18,7 @@ import numpy as np
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.triton_utils import tl, triton
@@ -33,6 +35,21 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.utils import AttentionGroup
+
+
+def build_non_spec_draft_vllm_config(base_cfg: VllmConfig) -> VllmConfig:
+    """Return a shallow execution view of `base_cfg` with speculation and
+    ReplaySSM disabled, without re-running target-only `VllmConfig.__post_init__`
+    validation (e.g. Engram or per-request spec-decode metrics guards).
+    """
+    cfg = copy(base_cfg)
+    cfg.speculative_config = None
+    cache_cfg = copy(base_cfg.cache_config)
+    cache_cfg.use_replayssm = False
+    if cache_cfg.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES:
+        cache_cfg.mamba_ssm_cache_dtype = "auto"
+    cfg.cache_config = cache_cfg
+    return cfg
 
 
 @dataclass(slots=True)

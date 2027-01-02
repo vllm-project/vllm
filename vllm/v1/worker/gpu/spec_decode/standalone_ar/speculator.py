@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.standalone_ar.mamba_rollback import (
     MambaDraftRollbackManager,
+    build_non_spec_draft_vllm_config,
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
@@ -92,11 +93,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             else self.vllm_config
         )
         if self._mamba_rollback is not None:
-            return replace(
-                base_cfg,
-                speculative_config=None,
-                cache_config=replace(base_cfg.cache_config, use_replayssm=False),
-            )
+            return build_non_spec_draft_vllm_config(base_cfg)
         return base_cfg
 
     def set_attn(
@@ -131,7 +128,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         super().load_model(target_model)
         self._mamba_rollback = MambaDraftRollbackManager.maybe_create(
             vllm_config=self.vllm_config,
-            attn_vllm_config=self._draft_vllm_config,
+            attn_vllm_config=build_non_spec_draft_vllm_config(self._draft_vllm_config),
             draft_attn_layer_names=self.draft_attn_layer_names,
             max_num_reqs=self.max_num_reqs,
             num_speculative_steps=self.num_speculative_steps,
@@ -146,18 +143,10 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     ) -> nn.Module:
         spec = self.speculative_config
         assert spec is not None
-        draft_base = spec.apply_draft_overrides(self.vllm_config)
-        # Resolve draft load_config before clearing speculative_config so
-        # speculative_config.draft_load_config overrides are preserved.
-        draft_load_config = get_draft_load_config(draft_base)
-        # Standalone draft models never run target-side spec verification and
-        # manage recurrent-state checkpoints directly rather than ReplaySSM.
         draft_vllm_config = replace(
-            draft_base,
+            spec.apply_draft_overrides(self.vllm_config),
             model_config=self.draft_model_config,
             quant_config=None,
-            speculative_config=None,
-            cache_config=replace(draft_base.cache_config, use_replayssm=False),
             parallel_config=replace(
                 spec.draft_parallel_config,
                 rank=self.vllm_config.parallel_config.rank,
@@ -167,11 +156,14 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.parallel_config.data_parallel_index
         )
         self._draft_vllm_config = draft_vllm_config
+        # Build a shallow execution view with speculation and ReplaySSM
+        # disabled without re-running engine-level VllmConfig validation.
+        draft_model_vllm_config = build_non_spec_draft_vllm_config(draft_vllm_config)
         with set_model_tag("draft_model"):
             return get_model(
-                vllm_config=draft_vllm_config,
+                vllm_config=draft_model_vllm_config,
                 prefix="draft_model",
-                load_config=draft_load_config,
+                load_config=get_draft_load_config(draft_vllm_config),
             )
 
     @torch.inference_mode()
