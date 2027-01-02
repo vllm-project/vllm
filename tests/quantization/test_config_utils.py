@@ -3,10 +3,16 @@
 """Tests quantization configuration matching utilities."""
 
 import pytest
+from transformers import GteConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.quantization.utils import quant_config_args
+from vllm.config import set_current_vllm_config
 from vllm.config.quantization import QuantizationConfigArgs
-from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsLinearMethod,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
@@ -22,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_layer_name_after_index,
     is_equal_or_regex_match,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 
 
 def test_is_equal_or_regex_match():
@@ -218,3 +225,39 @@ def test_quark_and_compressed_tensors_ignore_fused_layers_identically(patterns):
 
     assert should_ignore_layer(layer_name, patterns, fused_mapping)
     assert quark_should_ignore_layer(layer_name, patterns, fused_mapping)
+
+
+def test_gte_checkpoint_ignore_reaches_the_named_layers(dist_init):
+    """Layers that a GTE checkpoint's quantization config ignores by name stay
+    unquantized, and only those."""
+    fp8 = {"num_bits": 8, "type": "float"}
+    hf_config = GteConfig(
+        hidden_size=32, num_hidden_layers=2, num_attention_heads=2, vocab_size=64
+    ).to_dict() | {
+        "architectures": ["GteNewForSequenceClassification"],
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": fp8 | {"strategy": "channel"},
+                    "input_activations": fp8 | {"strategy": "token", "dynamic": True},
+                }
+            },
+            "ignore": [
+                "new.encoder.layer.0.attention.qkv_proj",
+                "new.encoder.layer.0.attention.o_proj",
+                r"re:.*encoder\.layer\.0\.mlp\..*",
+            ],
+        },
+    }
+    vllm_config = create_test_vllm_config(hf_config)
+    with set_current_vllm_config(vllm_config):
+        model = initialize_model(vllm_config)
+
+    quant_methods = [
+        {type(m.quant_method) for m in layer.modules() if isinstance(m, LinearBase)}
+        for layer in model.new.encoder.layers
+    ]
+    assert quant_methods == [{UnquantizedLinearMethod}, {CompressedTensorsLinearMethod}]

@@ -149,7 +149,7 @@ class BertWithRopeAttention(nn.Module):
             output_size=hidden_size,
             bias=bias,
             quant_config=quant_config,
-            prefix=f"{prefix}.dense",
+            prefix=f"{prefix}.out_proj",
         )
 
     def forward(
@@ -400,7 +400,7 @@ class BertWithRopeBlock(nn.Module):
             quant_config=quant_config,
             bias=bias,
             rotary_kwargs=rotary_kwargs,
-            prefix=f"{prefix}.attention",
+            prefix=f"{prefix}.attn",
         )
 
         if moe:
@@ -474,7 +474,7 @@ class BertWithRopeEncoder(nn.Module):
                     moe=every_n > 0 and (layer_idx % every_n == 1),
                     fused_up_gate=fused_up_gate,
                     rotary_kwargs=rotary_kwargs,
-                    prefix=f"{prefix}.layer.{layer_idx}",
+                    prefix=f"{prefix}.layers.{layer_idx}",
                 )
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -514,7 +514,7 @@ class BertWithRope(nn.Module, SupportsQuant):
             bias=getattr(self.config, "bias", True),
             fused_up_gate=self.fused_up_gate,
             rotary_kwargs=self.config.rotary_kwargs,
-            prefix=f"{prefix}.encoder",
+            prefix=maybe_prefix(prefix, "encoder"),
         )
 
         if add_pooling_layer:
@@ -627,7 +627,7 @@ class GteNewModel(BertWithRope, SupportsLoRA):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
             "new.": "",
-            "layer": "layers",
+            ".layer.": ".layers.",
             "attention.qkv_proj": "attn.qkv_proj",
             "attention.o_proj": "attn.out_proj",
         }
