@@ -6,10 +6,20 @@ from typing import cast
 import numpy as np
 import pytest
 import torch
+from transformers import Gemma3nForCausalLM, Gemma3nTextConfig
 
-from vllm.config import CompilationConfig, VllmConfig
+from vllm import SamplingParams
+from vllm.config import (
+    CompilationConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.compilation import CompilationMode
+from vllm.inputs import TokensPrompt
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.gemma3n import (
+    Gemma3nSelfDecoder,
     Gemma3nTextModel,
     _kv_sharing_weights_mapper,
 )
@@ -151,6 +161,142 @@ def test_gemma4_expert_names_strip_language_model_prefix() -> None:
         ("model.layers.0.experts.3.down_proj.weight_packed", None),
         ("model.layers.0.router.per_expert_scale", None),
     ]
+
+
+def _tiny_gemma3n_text_config() -> Gemma3nTextConfig:
+    return Gemma3nTextConfig(
+        architectures=["Gemma3nForCausalLM"],
+        vocab_size=128,
+        vocab_size_per_layer_input=96,
+        hidden_size=64,
+        hidden_size_per_layer_input=16,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_kv_shared_layers=0,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=["sliding_attention", "full_attention"],
+        laurel_rank=16,
+        activation_sparsity_pattern=[0.0, 0.0],
+        max_position_embeddings=64,
+        pad_token_id=0,
+        bos_token_id=2,
+        eos_token_id=1,
+    )
+
+
+def _randomize_module(module: torch.nn.Module) -> None:
+    with torch.no_grad():
+        for param in module.parameters():
+            if param.dim() > 1:
+                param.normal_(0, 0.3)
+            else:
+                param.uniform_(0.5, 1.5)
+
+
+@pytest.mark.cpu_test
+def test_gemma3n_self_decoder_computes_per_layer_embeddings(
+    dist_init, tmp_path
+) -> None:
+    """Text-only callers omit `per_layer_inputs`; the decoder must look up
+    `embed_tokens_per_layer` from `input_ids`. Explicit PLE tensors, as the
+    multimodal wrapper supplies, must still be honored. Profiling runs with
+    neither `input_ids` nor `per_layer_inputs` keep the projection-only path."""
+    torch.manual_seed(0)
+    hf_config = _tiny_gemma3n_text_config()
+    hf_config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="float32",
+            max_model_len=64,
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+        )
+    )
+    with set_current_vllm_config(vllm_config):
+        decoder = Gemma3nSelfDecoder(
+            vllm_config=vllm_config,
+            decoder_layers=[],
+            layer_idx_start=0,
+        )
+    _randomize_module(decoder)
+    process_weights_after_loading(
+        decoder, vllm_config.model_config, torch.device("cpu")
+    )
+
+    # Token 100 is in the main vocab but outside vocab_size_per_layer_input.
+    input_ids = torch.tensor([5, 17, 42, 8, 100], dtype=torch.long)
+    positions = torch.arange(input_ids.numel(), dtype=torch.long)
+    hidden_states_0 = decoder.embed_input_ids(input_ids)
+    per_layer_embeds = decoder.get_per_layer_input_embeddings(input_ids).reshape(
+        -1,
+        hf_config.num_hidden_layers,
+        hf_config.hidden_size_per_layer_input,
+    )
+    expected = decoder.get_per_layer_inputs(hidden_states_0, per_layer_embeds)
+
+    _, from_input_ids = decoder(input_ids, positions)
+    torch.testing.assert_close(from_input_ids, expected)
+
+    _, from_embeds_and_ids = decoder(
+        input_ids, positions, inputs_embeds=hidden_states_0
+    )
+    torch.testing.assert_close(from_embeds_and_ids, expected)
+
+    _, from_explicit = decoder(input_ids, positions, per_layer_inputs=per_layer_embeds)
+    torch.testing.assert_close(from_explicit, expected)
+
+    _, profiling = decoder(None, positions, inputs_embeds=hidden_states_0)
+    projection_only = decoder.get_per_layer_inputs(hidden_states_0, None)
+    torch.testing.assert_close(profiling, projection_only)
+    assert not torch.allclose(profiling, expected)
+
+
+@pytest.mark.cpu_test
+def test_gemma3n_for_causal_lm_logprobs_match_hf(vllm_runner, tmp_path) -> None:
+    """Serving `Gemma3nForCausalLM` must include per-layer embeddings; omitting
+    them produces logprobs far from the HuggingFace reference."""
+    torch.manual_seed(0)
+    hf_config = _tiny_gemma3n_text_config()
+    hf_model = Gemma3nForCausalLM(hf_config).eval()
+    with torch.no_grad():
+        for param in hf_model.parameters():
+            if param.dim() > 1:
+                param.normal_(0, 0.3)
+            else:
+                param.uniform_(0.5, 1.5)
+    hf_model.save_pretrained(tmp_path)
+
+    prompt = [5, 17, 42, 8, 63, 30, 11, 77]
+    with torch.no_grad():
+        expected = (
+            hf_model(torch.tensor([prompt])).logits[0, -1].float().log_softmax(-1)
+        )
+
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        enforce_eager=True,
+        max_model_len=64,
+        max_logprobs=hf_config.vocab_size,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+    ) as llm:
+        outputs = llm.llm.generate(
+            TokensPrompt(prompt_token_ids=prompt),
+            SamplingParams(
+                max_tokens=1,
+                logprobs=hf_config.vocab_size,
+                detokenize=False,
+            ),
+        )
+    logprobs = outputs[0].outputs[0].logprobs[0]
+    max_diff = max(
+        abs(expected[tok].item() - lp.logprob) for tok, lp in logprobs.items()
+    )
+    assert max_diff < 1e-4
 
 
 @pytest.mark.cpu_test
