@@ -444,6 +444,7 @@ class MambaDraftRollbackManager:
             last_token_indices=last_token_indices,
         )
         self._restore_step0_states(
+            input_batch=input_batch,
             block_tables=block_tables,
             idx_mapping=idx_mapping,
             step0_seq_lens=input_buffers.seq_lens[:num_reqs],
@@ -582,6 +583,7 @@ class MambaDraftRollbackManager:
     def _restore_step0_states(
         self,
         *,
+        input_batch: InputBatch,
         block_tables: BlockTables,
         idx_mapping: torch.Tensor,
         step0_seq_lens: torch.Tensor,
@@ -594,12 +596,31 @@ class MambaDraftRollbackManager:
         BLOCK_SIZE = 1024
         needs_prestep = self._needs_prestep[:num_reqs]
         num_accepted = self._num_accepted[:num_reqs]
+        enable_prefix_caching = self.vllm_config.cache_config.enable_prefix_caching
+        if enable_prefix_caching:
+            q_lens = (
+                input_batch.query_start_loc[1 : num_reqs + 1]
+                - input_batch.query_start_loc[:num_reqs]
+            )
+            prefix_lens = (input_batch.seq_lens[:num_reqs] - q_lens).clamp(min=0)
+            has_prefix_gpu = prefix_lens > 0
+            safe_prefix_lens = prefix_lens.clamp(min=1)
+        else:
+            has_prefix_gpu = None
+            safe_prefix_lens = None
         for group_id, spec, state_tensors, ckpt_tensors in self._ensure_checkpoints():
             step0_live_blocks = self._resolve_live_blocks(
                 block_tables, group_id, spec, step0_seq_lens, num_reqs
             )
             prestep_live_blocks = prestep_live_blocks_by_group.get(
                 group_id, step0_live_blocks
+            )
+            prefix_live_blocks = (
+                self._resolve_live_blocks(
+                    block_tables, group_id, spec, safe_prefix_lens, num_reqs
+                )
+                if safe_prefix_lens is not None
+                else None
             )
             for state_2d, ckpt_3d in zip(state_tensors, ckpt_tensors):
                 row_elems = state_2d.shape[1]
@@ -619,6 +640,18 @@ class MambaDraftRollbackManager:
                     row_elems,
                     BLOCK_SIZE=BLOCK_SIZE,
                 )
+                if prefix_live_blocks is not None and has_prefix_gpu is not None:
+                    _copy_mamba_prefix_state_kernel[grid](
+                        state_2d,
+                        idx_mapping,
+                        prefix_live_blocks,
+                        step0_live_blocks,
+                        is_cont_gpu,
+                        has_prefix_gpu,
+                        state_2d.stride(0),
+                        row_elems,
+                        BLOCK_SIZE=BLOCK_SIZE,
+                    )
 
     def _prepare_step0_inputs(
         self,
@@ -835,6 +868,39 @@ def _restore_mamba_step0_kernel(
         )
         val = tl.load(ckpt_ptr + src_base + idx, mask=mask)
         tl.store(state_ptr + dst_base + idx, val, mask=mask)
+
+
+@triton.jit
+def _copy_mamba_prefix_state_kernel(
+    state_ptr,
+    idx_mapping_ptr,
+    prefix_block_ids_ptr,
+    dst_block_ids_ptr,
+    is_cont_ptr,
+    has_prefix_ptr,
+    state_stride_b,
+    row_elems,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Migrate cached prefix Mamba state into the new destination block for
+    non-continuation (new / resumed / chunked-prefill) requests."""
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    is_cont = tl.load(is_cont_ptr + row) != 0
+    has_prefix = tl.load(has_prefix_ptr + row) != 0
+    if is_cont or not has_prefix:
+        return
+    req_idx = tl.load(idx_mapping_ptr + row)
+    src_blk = tl.load(prefix_block_ids_ptr + row)
+    dst_blk = tl.load(dst_block_ids_ptr + row)
+    if req_idx < 0 or src_blk < 0 or dst_blk < 0 or src_blk == dst_blk:
+        return
+    idx = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = idx < row_elems
+    src_base = src_blk.to(tl.int64) * state_stride_b
+    dst_base = dst_blk.to(tl.int64) * state_stride_b
+    val = tl.load(state_ptr + src_base + idx, mask=mask)
+    tl.store(state_ptr + dst_base + idx, val, mask=mask)
 
 
 @triton.jit

@@ -92,7 +92,11 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             else self.vllm_config
         )
         if self._mamba_rollback is not None:
-            return replace(base_cfg, speculative_config=None)
+            return replace(
+                base_cfg,
+                speculative_config=None,
+                cache_config=replace(base_cfg.cache_config, use_replayssm=False),
+            )
         return base_cfg
 
     def set_attn(
@@ -142,14 +146,18 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     ) -> nn.Module:
         spec = self.speculative_config
         assert spec is not None
-        # Standalone draft models never run target-side spec verification;
-        # clearing speculative_config keeps layer init (e.g. ReplaySSM mode)
-        # consistent with the draft attention metadata builder.
+        draft_base = spec.apply_draft_overrides(self.vllm_config)
+        # Resolve draft load_config before clearing speculative_config so
+        # speculative_config.draft_load_config overrides are preserved.
+        draft_load_config = get_draft_load_config(draft_base)
+        # Standalone draft models never run target-side spec verification and
+        # manage recurrent-state checkpoints directly rather than ReplaySSM.
         draft_vllm_config = replace(
-            spec.apply_draft_overrides(self.vllm_config),
+            draft_base,
             model_config=self.draft_model_config,
             quant_config=None,
             speculative_config=None,
+            cache_config=replace(draft_base.cache_config, use_replayssm=False),
             parallel_config=replace(
                 spec.draft_parallel_config,
                 rank=self.vllm_config.parallel_config.rank,
@@ -163,7 +171,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             return get_model(
                 vllm_config=draft_vllm_config,
                 prefix="draft_model",
-                load_config=get_draft_load_config(draft_vllm_config),
+                load_config=draft_load_config,
             )
 
     @torch.inference_mode()
