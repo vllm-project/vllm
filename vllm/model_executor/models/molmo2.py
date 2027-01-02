@@ -596,10 +596,12 @@ class ImagePoolingAttention(nn.Module):
         self.total_num_kv_heads = num_key_value_heads
         if self.total_num_kv_heads >= tp_size:
             assert self.total_num_kv_heads % tp_size == 0
+            self.num_kv_heads = self.total_num_kv_heads // tp_size
+            self.num_kv_head_replicas = 1
         else:
             assert tp_size % self.total_num_kv_heads == 0
-
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+            self.num_kv_heads = 1
+            self.num_kv_head_replicas = tp_size // self.total_num_kv_heads
 
         self.kv_size = self.num_kv_heads * self.head_dim
 
@@ -610,12 +612,24 @@ class ImagePoolingAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.q_proj",
         )
+        kv_tp_rank = (
+            get_tensor_model_parallel_rank() // self.num_kv_head_replicas
+            if self.num_kv_head_replicas > 1
+            else None
+        )
+        kv_tp_size = (
+            tp_size // self.num_kv_head_replicas
+            if self.num_kv_head_replicas > 1
+            else None
+        )
         self.merged_kv = MergedColumnParallelLinear(
             self.input_dim,
             [self.total_num_kv_heads * self.head_dim] * 2,
             bias=use_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.merged_kv",
+            tp_rank=kv_tp_rank,
+            tp_size=kv_tp_size,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
