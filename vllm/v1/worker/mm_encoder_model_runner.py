@@ -24,6 +24,12 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
     make_empty_encoder_model_runner_output,
 )
+from vllm.v1.worker.gpu.buffer_utils import (
+    record_uva_pool_step_completion,
+    synchronize_uva_pool_completions,
+    uva_pool_capture_guard,
+    with_uva_pool_registry,
+)
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -74,13 +80,15 @@ class MMEncoderModelRunner(GPUModelRunner):
         return {}
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def capture_model(self, *, profile_only: bool = False) -> int:
         encoder_runner = self.model_state.encoder_runner
         if not encoder_runner.has_cudagraph():
             return 0
 
         start_time = time.perf_counter()
-        with freeze_gc_for_cudagraph_capture():
+        synchronize_uva_pool_completions()
+        with freeze_gc_for_cudagraph_capture(), uva_pool_capture_guard():
             torch.accelerator.empty_cache()
             start_free_memory = torch.accelerator.get_memory_info()[0]
             encoder_runner.capture()
@@ -120,6 +128,7 @@ class MMEncoderModelRunner(GPUModelRunner):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -140,7 +149,9 @@ class MMEncoderModelRunner(GPUModelRunner):
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
             if scheduler_output.total_num_scheduled_tokens == 0:
-                return self._no_forward(scheduler_output)
+                output = self._no_forward(scheduler_output)
+                record_uva_pool_step_completion()
+                return output
 
             batch_req_state, _ = self.gather_batch_req_state(scheduler_output, False)
             assert batch_req_state is not None
@@ -170,7 +181,9 @@ class MMEncoderModelRunner(GPUModelRunner):
         ) as ec_connector_output:
             self.model_state.execute_mm_encoder(scheduled_encoder_inputs)
 
-        return ModelRunnerOutput.with_ec_conn_output(
+        output = ModelRunnerOutput.with_ec_conn_output(
             make_empty_encoder_model_runner_output(scheduler_output),
             ec_connector_output,
         )
+        record_uva_pool_step_completion()
+        return output

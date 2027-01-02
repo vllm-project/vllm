@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -17,6 +18,16 @@ DEVICES = [
     f"{DEVICE_TYPE}:{i}"
     for i in range(1 if torch.accelerator.device_count() == 1 else 2)
 ]
+
+
+@pytest.fixture(autouse=True)
+def _reset_uva_pool_registry():
+    """Keep completion-registry tests independent of their execution order."""
+    token = buffer_utils._ACTIVE_POOL_REGISTRY.set(None)
+    try:
+        yield
+    finally:
+        buffer_utils._ACTIVE_POOL_REGISTRY.reset(token)
 
 
 @pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
@@ -90,12 +101,15 @@ def test_staged_write_uses_uva_contents(device, uva_target):
 
         staged.stage_write(2, 3, [11, 12, 13])
         staged.apply_write()
+        buffer_utils.record_uva_pool_step_completion()
         torch.accelerator.synchronize()
         staged.stage_write(1, 7, [21, 22])
         staged.apply_write()
+        buffer_utils.record_uva_pool_step_completion()
         torch.accelerator.synchronize()
         staged.stage_write(0, 1020, range(1500))
         staged.apply_write()
+        buffer_utils.record_uva_pool_step_completion()
         torch.accelerator.synchronize()
 
         assert staged.gpu[2, 3:6].tolist() == [11, 12, 13]
@@ -140,6 +154,10 @@ def test_uva_pool_overwrites_exposed_prefix(input_type, size):
             # An empty list has no trailing shape; preserve NumPy's rejection.
             with pytest.raises(ValueError, match="could not broadcast"):
                 pool.copy_to_uva([])
+            # The failed host write still advanced the ring selection before
+            # NumPy rejected the shape. Finish that synthetic step so the next
+            # iteration does not model a second write in the same step.
+            buffer_utils.record_uva_pool_step_completion()
             continue
         shape = (length, *size[1:])
         expected = (
@@ -169,6 +187,7 @@ def test_uva_pool_overwrites_exposed_prefix(input_type, size):
         assert pool.size == size
         # Blocking read also retires GPU readers before the next slot reuse.
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        buffer_utils.record_uva_pool_step_completion()
 
 
 @pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
@@ -190,6 +209,200 @@ def test_uva_pool_copy_to_gpu_preserves_shape_and_out(use_out, input_type):
         if use_out:
             assert result is out
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        buffer_utils.record_uva_pool_step_completion()
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_pool_completion_waits_before_slot_reuse(device):
+    """A slot's GPU readers must finish before the CPU recycles the slot."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+        first = np.full(8, 1, dtype=np.int32)
+        second = np.full(8, 2, dtype=np.int32)
+        third = np.full(8, 3, dtype=np.int32)
+
+        uva = pool.copy_to_uva(first)
+        torch.cuda._sleep(200_000_000)
+        # Enqueue a GPU reader after the delay; recycling the ring slot must not
+        # overwrite the host source before this read completes.
+        snapshot = uva.clone()
+        buffer_utils.record_uva_pool_step_completion()
+        pool.copy_to_uva(second)
+        pool.copy_to_uva(third)
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_pool_protects_same_step_slot_reuse(device):
+    """A pool remains safe when one step advances a ring more than once."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+        first = np.full(8, 1, dtype=np.int32)
+        second = np.full(8, 2, dtype=np.int32)
+        third = np.full(8, 3, dtype=np.int32)
+
+        # Establish the previous engine step. Same-step tracking starts after
+        # a completion generation has been published.
+        pool.copy_to_uva(np.zeros(8, dtype=np.int32))
+        buffer_utils.record_uva_pool_step_completion()
+        torch.accelerator.synchronize()
+        uva = pool.copy_to_uva(first)
+        torch.cuda._sleep(200_000_000)
+        snapshot = uva.clone()
+        # These are all host writes from one engine step. The third write wraps
+        # to the first slot before this step's completion is recorded.
+        pool.copy_to_uva(second)
+        pool.copy_to_uva(third)
+        buffer_utils.record_uva_pool_step_completion()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="host thread pool probe requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_pool_registry_survives_host_write_thread(device):
+    """A pool keeps its completion registry across host worker threads."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+        first = np.full(8, 1, dtype=np.int32)
+        second = np.full(8, 2, dtype=np.int32)
+        third = np.full(8, 3, dtype=np.int32)
+        stream = torch.accelerator.current_stream()
+
+        uva = pool.copy_to_uva(first)
+        torch.cuda._sleep(200_000_000)
+        snapshot = uva.clone()
+        buffer_utils.record_uva_pool_step_completion()
+
+        def write_two_generations() -> None:
+            pool.copy_to_uva(second)
+            pool.copy_to_uva(third)
+            # This intentionally runs without the runner decorator. The
+            # single-worker fallback must recover the pool registry after the
+            # ContextVar was not inherited by the host thread.
+            buffer_utils.record_uva_pool_step_completion(stream)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(write_two_generations).result()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_pool_protects_same_step_wrap_before_first_completion(device):
+    """A pool protects a ring wrap even before the first step event exists."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+        first = np.full(8, 1, dtype=np.int32)
+        second = np.full(8, 2, dtype=np.int32)
+        third = np.full(8, 3, dtype=np.int32)
+
+        uva = pool.copy_to_uva(first)
+        torch.cuda._sleep(200_000_000)
+        snapshot = uva.clone()
+        # No completion has been published yet. The third write wraps to the
+        # first slot and must use a new generation instead of overwriting it.
+        pool.copy_to_uva(second)
+        pool.copy_to_uva(third)
+        buffer_utils.record_uva_pool_step_completion()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_uva_backed_tensor_completion_tracks_read_only_steps(device):
+    """A persistent UVA tensor refreshes its slot completion on read-only steps."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        backed = buffer_utils.UvaBackedTensor(8, torch.int32)
+        backed.np[:] = 1
+        backed.copy_to_uva()
+        buffer_utils.record_uva_pool_step_completion()
+
+        torch.cuda._sleep(200_000_000)
+        snapshot = backed.gpu.clone()
+        # No new host write in this step; the completion must still advance so
+        # the reader is retired before the slot is reused later.
+        buffer_utils.record_uva_pool_step_completion()
+
+        backed.np[:] = 2
+        backed.copy_to_uva()
+        backed.np[:] = 3
+        backed.copy_to_uva()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(
+            snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32)
+        )
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalling the stream requires a CUDA-like platform",
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_staged_write_completion_waits_before_slot_reuse(device):
+    """Staged-write UVA pools are retired before a later step reuses them."""
+    device = torch.device(device)
+    with torch.accelerator.device_index(device.index):
+        warmup = StagedWriteTensor((1, 2), torch.int32, device, max_concurrency=2)
+        warmup.stage_write_elem(0, 0)
+        warmup.apply_write()
+        torch.accelerator.synchronize()
+
+        staged = StagedWriteTensor((3, 4), torch.int32, device, max_concurrency=2)
+        torch.cuda._sleep(200_000_000)
+        for row, value in ((0, 1), (1, 2), (2, 3)):
+            staged.stage_write_elem(row, value)
+            staged.apply_write()
+            buffer_utils.record_uva_pool_step_completion()
+        torch.accelerator.synchronize()
+
+        out = staged.gpu.cpu()
+        assert out[0, 0].item() == 1
+        assert out[2, 0].item() == 3
 
 
 @pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
@@ -233,6 +446,7 @@ def test_staged_write_inflight(uva_target, dtype):
                 snapshot = state.gpu.clone()
                 event = torch.Event()
                 event.record(stream)
+                buffer_utils.record_uva_pool_step_completion(stream)
             pending.append((event, snapshot, expected.clone()))
         for event, snapshot, reference in pending:
             event.synchronize()
@@ -262,6 +476,7 @@ def test_staged_write_input_types(uva_target):
             state.stage_write(4, 3, [b + 17])
             state.apply_write()
             torch.accelerator.synchronize()
+            buffer_utils.record_uva_pool_step_completion()
 
             assert state.gpu.tolist() == [
                 [0, b + 1, b + 2, b + 3, 0, 0, 0, 0],
@@ -358,9 +573,10 @@ def test_non_uva_buffer_copies_without_stream_sync():
         full = buffer.uva()
     finally:
         torch.cuda.set_sync_debug_mode(0)
-    # The next step overwrites the host buffer right after the copy is issued.
-    buffer.np[:] = -1
+    # Keep the host source stable until both asynchronous copies finish. The
+    # test checks that issuing the copies itself does not trigger host sync.
     torch.accelerator.synchronize()
+    buffer.np[:] = -1
 
     assert prefix.tolist() == list(range(4))
     assert full.tolist() == list(range(8))
@@ -449,3 +665,42 @@ def test_registered_host_tensor_is_unregistered_on_free(monkeypatch):
     del view
     gc.collect()
     assert unregistered == [(address, 0)]
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="stalls the stream on CUDA-like platforms",
+)
+def test_uva_pool_completion_prevents_late_read_overwrite():
+    """A late reader keeps its UVA generation until the step completion."""
+    pool = buffer_utils.UvaBufferPool(8, torch.int32, max_concurrency=2)
+    first = np.full(8, 1, dtype=np.int32)
+    second = np.full(8, 2, dtype=np.int32)
+    third = np.full(8, 3, dtype=np.int32)
+
+    uva = pool.copy_to_uva(first)
+    torch.cuda._sleep(200_000_000)
+    snapshot = uva.clone()
+    record_completion = getattr(
+        buffer_utils, "record_uva_pool_step_completion", lambda: None
+    )
+    record_completion()
+    pool.copy_to_uva(second)
+    pool.copy_to_uva(third)
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(snapshot.cpu(), torch.full((8,), 1, dtype=torch.int32))
+
+
+@pytest.mark.skipif(not is_uva_available(), reason="UVA is not available.")
+def test_uva_pool_retired_buffers_are_released_explicitly():
+    """Retained graph storage is released after the graph lifetime ends."""
+    pool = buffer_utils.UvaBufferPool(1, torch.int32, max_concurrency=2)
+    pool.copy_to_uva(np.zeros(1, dtype=np.int32))
+    pool.copy_to_uva(np.zeros(2, dtype=np.int32))
+    assert len(pool._retired_buffers) == 1
+
+    buffer_utils.clear_uva_pool_retired_buffers()
+
+    assert pool._retired_buffers == []

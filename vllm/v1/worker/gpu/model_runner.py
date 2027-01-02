@@ -125,7 +125,15 @@ from vllm.v1.worker.gpu.attn_utils import (
     warn_if_kv_cache_dtype_recipe_unused,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import (
+    clear_uva_pool_retired_buffers,
+    initialize_uva_pool_registry,
+    record_uva_pool_step_completion,
+    set_default_max_concurrency,
+    synchronize_uva_pool_completions,
+    uva_pool_capture_guard,
+    with_uva_pool_registry,
+)
 from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
     prepare_dcp_local_seq_lens,
@@ -223,6 +231,7 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    @initialize_uva_pool_registry
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -427,6 +436,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
 
+    @with_uva_pool_registry
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -736,6 +746,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
         return configs
 
+    @with_uva_pool_registry
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -968,6 +979,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
+    @with_uva_pool_registry
     def _dummy_run(
         self,
         num_tokens: int,
@@ -1070,6 +1082,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
+            record_uva_pool_step_completion()
             return None, None
 
         assert self.execute_model_state is not None
@@ -1143,12 +1156,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        record_uva_pool_step_completion()
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.sampler is not None
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
+            record_uva_pool_step_completion()
             return
         num_reqs = hidden_states.shape[0]
         logits = self.model.compute_logits(hidden_states)
@@ -1162,6 +1178,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Default pass: compiles the kernels the first real step uses (logits in
         # the model dtype, no per-request processing).
         self.sampler(logits, dummy_input_batch)
+        record_uva_pool_step_completion()
         if current_platform.is_cpu():
             # The CPU worker sizes the KV cache from process RSS, which would
             # keep the extra pass's buffers, and has no warmup OOM to prevent.
@@ -1173,13 +1190,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.sampler.add_request(req_idx, warmup_params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
+        record_uva_pool_step_completion()
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
+        record_uva_pool_step_completion()
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def profile_run(self, randomize_inputs: bool = False) -> None:
         attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
@@ -1238,6 +1259,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
 
+    @with_uva_pool_registry
     def release_graphs(self) -> None:
         """Release graphs owned by the runner and its components.
 
@@ -1253,6 +1275,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state.encoder_runner.clear()
         # Live outputs can keep the old pool allocated but unusable for capture.
         current_platform.reset_global_graph_pool()
+        clear_uva_pool_retired_buffers()
 
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
@@ -1265,6 +1288,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
         capture_encoder = (
@@ -1283,7 +1307,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
-        with freeze_gc_for_cudagraph_capture():
+        synchronize_uva_pool_completions()
+        with freeze_gc_for_cudagraph_capture(), uva_pool_capture_guard():
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -1976,6 +2001,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @with_uva_pool_registry
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -2015,7 +2041,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
-                return self.kv_connector.add_kv_checksums(output)
+                output = self.kv_connector.add_kv_checksums(output)
+                record_uva_pool_step_completion()
+                return output
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -2071,7 +2099,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         cudagraph_stats = None
         if not dummy_run:
@@ -2429,6 +2459,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
+            # Non-last pipeline stages return directly from GPUWorker after
+            # sending these tensors, so sample_tokens() cannot record the
+            # completion event for this step.
+            record_uva_pool_step_completion()
             return self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
@@ -2436,6 +2470,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @with_uva_pool_registry
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
@@ -2478,7 +2513,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         # Last rank: sample tokens
         assert hidden_states is not None
@@ -2659,7 +2696,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.kv_connector.add_kv_checksums(async_output)
+        record_uva_pool_step_completion()
+        return output
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch, num_sampled: torch.Tensor
@@ -2695,6 +2734,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @with_uva_pool_registry
     def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
@@ -2714,7 +2754,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            output = self.kv_connector.add_kv_checksums(output)
+            record_uva_pool_step_completion()
+            return output
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -2737,7 +2779,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.kv_connector.add_kv_checksums(async_output)
+        record_uva_pool_step_completion()
+        return output
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.

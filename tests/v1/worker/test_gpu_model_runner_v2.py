@@ -213,6 +213,12 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
         add_kv_checksums=lambda output: output,
     )
     runner.eplb = SimpleNamespace(step=Mock())
+    record_completion = Mock()
+    monkeypatch.setattr(
+        model_runner_module,
+        "record_uva_pool_step_completion",
+        record_completion,
+    )
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
         attn_metadata=None,
@@ -232,6 +238,7 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     postprocess_num_computed_tokens.assert_called_once_with(global_batch)
     postprocess_state.assert_called_once_with(global_batch.idx_mapping, 0)
     restore_for_sampling.assert_not_called()
+    record_completion.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
