@@ -12,6 +12,8 @@ from tests.tool_parsers.common_tests import (
 from tests.tool_parsers.utils import (
     run_tool_extraction,
     run_tool_extraction_nonstreaming,
+    run_tool_extraction_streaming,
+    split_string_into_token_deltas,
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 
@@ -155,3 +157,38 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
         assert extracted.tools_called is False
         assert extracted.tool_calls == []
         assert extracted.content == malformed_input
+
+    @pytest.mark.parametrize("chunk_size", [3, 5])
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"x": 12345},
+            {"x": 1, "y": 22},
+            {"x": "text"},
+            {"x": [1, 2, 3]},
+        ],
+    )
+    @pytest.mark.parametrize("indent", [None, 2])
+    def test_streaming_multi_token_deltas_keep_argument_tail(
+        self, tool_parser, tokenizer, args, indent, chunk_size
+    ):
+        # Several tokens of the last arguments can arrive in the same delta as
+        # the tool call end token. None of the arguments may be dropped.
+        model_output = (
+            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>foo\n"
+            f"```json\n{json.dumps(args, indent=indent)}\n```"
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        )
+        token_deltas = split_string_into_token_deltas(tokenizer, model_output)
+        deltas = [
+            "".join(token_deltas[i : i + chunk_size])
+            for i in range(0, len(token_deltas), chunk_size)
+        ]
+
+        reconstructor = run_tool_extraction_streaming(
+            tool_parser, deltas, assert_one_tool_per_delta=False
+        )
+
+        assert len(reconstructor.tool_calls) == 1
+        assert reconstructor.tool_calls[0].function.name == "foo"
+        assert json.loads(reconstructor.tool_calls[0].function.arguments) == args
