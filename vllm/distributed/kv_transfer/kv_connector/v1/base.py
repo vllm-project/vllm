@@ -176,6 +176,21 @@ class KVConnectorRole(enum.Enum):
     WORKER = 1
 
 
+class LoadPhase(enum.Enum):
+    """Where in the step a call to `start_load_kv()` happens.
+
+    Only passed to connectors that return
+    `supports_phased_load_submission = True`.
+    """
+
+    # Before the step's forward: what this step reads must be loaded.
+    BEFORE_FORWARD = 0
+
+    # After the step's forward is submitted (from `post_forward()`): what a
+    # later step reads may be loaded now.
+    AFTER_FORWARD = 1
+
+
 class KVConnectorHandshakeMetadata(ABC):  # noqa: B024
     """Metadata used for out of band connector handshake between
     P/D workers. This needs to serializable.
@@ -225,6 +240,32 @@ class KVConnectorBase_V1(ABC):
         finished transfers sooner, followed by `build_connector_worker_meta()`
         when they find any. These calls are made on the thread that runs the
         model, on its stream. Defaults to False.
+        """
+        return False
+
+    @property
+    def supports_phased_load_submission(self) -> bool:
+        """Whether `start_load_kv()` accepts the `phase` keyword and may be
+        called more than once per step.
+
+        `has_sync_kv_loads` is a property of the step: some request it
+        schedules needs its hit before this step's forward. The loads of a
+        step are classified per request, so a step can hold both kinds. A
+        connector that returns True is called with
+        `LoadPhase.BEFORE_FORWARD` for the loads the forward reads, and with
+        `LoadPhase.AFTER_FORWARD` from `post_forward()` for the rest. It must
+        submit each of its load jobs at most once, and the two calls together
+        must cover every job bound to the step.
+
+        Connectors that return False are called exactly once per step, as
+        before, with no `phase` keyword. Defaults to False.
+
+        A connector that returns True can still receive that unphased call.
+        `MultiConnector` returns False when any child does, and forwards the
+        call to every child. The unphased call is the step's only call, so
+        the connector must submit every load of the step. When the step has
+        sync loads the call comes from `pre_forward()`, and those loads must
+        be finished before it returns.
         """
         return False
 
@@ -469,7 +510,10 @@ class KVConnectorBase_V1(ABC):
 
         Args:
             forward_context (ForwardContext): the forward context.
-            **kwargs: additional arguments for the load operation
+            **kwargs: additional arguments for the load operation. A connector
+                with `supports_phased_load_submission` may be called twice in
+                a step, with `phase` (a `LoadPhase`). It may also be called
+                once with no `phase`; see `supports_phased_load_submission`.
 
         Note:
             The number of elements in kv_caches and layer_names should be
