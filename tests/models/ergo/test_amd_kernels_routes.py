@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's amd_kernels routes on gfx950 with `amd_kernels`: the weights
 `shared_ffn` computes on, the packed `wo` the projection route computes on,
-and the activations the routed experts run on."""
+the activations the routed experts run on, and the logits of the shuffled
+lm_head in the head dtype."""
 
 import json
 
@@ -256,3 +257,81 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+def _fp32_lm_head_ready() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    try:
+        from amd_kernels.gemm.bf16_n32768_k8192 import OUT_DTYPES
+    except ImportError:
+        return False
+    return on_gfx950() and torch.float32 in OUT_DTYPES
+
+
+@pytest.mark.skipif(
+    not _fp32_lm_head_ready(), reason="needs gfx950, amd_kernels with fp32 logits"
+)
+@pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
+@override_parallel_groups(SingleRankGroup())
+def test_head_on_the_shuffled_lm_head(default_vllm_config, tmp_path, head_dtype):
+    """Route `ergo_lm_head` keeps the TP8 lm_head shard in its shuffled layout,
+    and the Ergo logits processor returns the logits of the row-major weight in
+    the head dtype, also above `STOCK_ABOVE_ROWS` rows (an FP32 head's row-major
+    copy on a server that can form such calls) and, after a reload, in a call
+    captured before it."""
+    from tests.models.ergo.amd import mono_reference as M
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.ergo.amd import akr_spec
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(M.CONFIG | {"head_dtype": str(head_dtype).removeprefix("torch.")})
+    )
+    vc = default_vllm_config
+    vc.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    assert vc.model_config.head_dtype == head_dtype
+    vc.scheduler_config.max_num_seqs = 576
+    akr_spec.ROUTES.reset()
+    lm_head = ParallelLMHead(32768, 8192, params_dtype=torch.bfloat16).cuda()
+    akr_spec.install_lm_head_method(lm_head)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+
+    def load(w):
+        # a cold start or checkpoint-format reload: the quant method, then
+        # ErgoForCausalLM's load hook
+        lm_head.weight.data.copy_(w)
+        lm_head.quant_method.process_weights_after_loading(lm_head)
+        akr_spec.refresh_lm_head_rows(lm_head)
+
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen, device="cuda") * scale).bfloat16()
+
+    def check(x, logits, w):
+        # the fp64 product rounded once to the head dtype
+        ref = (x.double() @ w.double().t()).to(head_dtype).double()
+        assert logits.dtype == head_dtype
+        tol = 1e-5 if head_dtype == torch.float32 else 1e-3
+        assert (logits.double() - ref).norm() <= tol * ref.norm(), x.shape[0]
+
+    w = randn(32768, 8192, scale=0.02)
+    load(w)
+    # non-vacuity: no row-major reader of the weight could compute these logits
+    assert lm_head.akr_shuffled and not torch.equal(lm_head.weight.data, w)
+    if head_dtype == torch.float32:
+        # non-vacuity: the calls above STOCK_ABOVE_ROWS read the row-major copy
+        assert torch.equal(lm_head.akr_rows_weight, w)
+    head = akr_spec.ErgoLogitsProcessor(32768)
+    for rows in (7, 288, 289, 576):
+        x = randn(rows, 8192)
+        check(x, head(lm_head, x, skip_gather=True), w)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = head(lm_head, x, skip_gather=True)
+    w = randn(32768, 8192, scale=0.02)
+    load(w)
+    graph.replay()
+    check(x, logits, w)

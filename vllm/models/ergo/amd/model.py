@@ -21,7 +21,6 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -49,7 +48,13 @@ from .akr_glue import (
     replicated_vocab_table_enabled,
 )
 from .akr_spec import ROUTES as spec_routes
-from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
+from .akr_spec import (
+    ErgoLogitsProcessor,
+    install_lm_head_method,
+    model_state_cls,
+    refresh_lm_head_rows,
+    register_drafter,
+)
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
@@ -573,7 +578,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             # The draft loads after this target: build it with the drafter
             # routes.
             register_drafter()
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor = ErgoLogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
         self.moe_layers = [m.experts for m in moe_ffns]
@@ -622,6 +627,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of `compute_logits`, not gathered."""
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def process_weights_after_loading(self) -> None:
+        refresh_lm_head_rows(self.lm_head)
 
     @staticmethod
     def _transpose_in_out(
