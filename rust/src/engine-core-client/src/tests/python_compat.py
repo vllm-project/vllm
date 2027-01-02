@@ -41,6 +41,7 @@ class EngineCoreSamplingParams(msgspec.Struct, dict=True, omit_defaults=True):
     max_tokens: int = 16
     min_tokens: int = 0
     thinking_token_budget: int | None = None
+    thinking_loop_break: bool | str | None = None
     min_p: float = 0.0
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
@@ -187,6 +188,7 @@ request = EngineCoreRequest(
         max_tokens=32,
         min_tokens=1,
         thinking_token_budget=256,
+        thinking_loop_break="ramp",
         min_p=0.0,
         frequency_penalty=0.0,
         presence_penalty=0.0,

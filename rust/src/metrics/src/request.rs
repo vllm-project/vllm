@@ -54,6 +54,7 @@ pub struct RequestMetrics {
     pub generation_tokens: Family<EngineLabels, U64Counter>,
     pub corrupted_requests: Family<EngineLabels, U64Counter>,
     pub watermark_requests: WatermarkStatusCounterFamily,
+    pub thinking_loop_breaks: Family<EngineLabels, U64Counter>,
 
     // Frontend admission.
     pub admission_rejections: AdmissionRejectionCounterFamily,
@@ -134,6 +135,14 @@ impl RequestMetrics {
             "vllm:watermark_requests",
             "Finished requests by watermark status (only with watermark_config).",
             watermark_requests.clone(),
+        );
+
+        let thinking_loop_breaks = Family::default();
+        registry.register(
+            "vllm:thinking_loop_breaks",
+            "Repeating reasoning loops detected and ended by reasoning loop breaking \
+             (ReasoningConfig.loop_break_*).",
+            thinking_loop_breaks.clone(),
         );
 
         // Frontend admission.
@@ -265,6 +274,7 @@ impl RequestMetrics {
             generation_tokens,
             corrupted_requests,
             watermark_requests,
+            thinking_loop_breaks,
             admission_rejections,
             request_success,
             request_prompt_tokens,

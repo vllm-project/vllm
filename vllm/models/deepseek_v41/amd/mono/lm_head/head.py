@@ -91,8 +91,9 @@ def unsupported_reason(sampler, req_idx: int, sampling_params) -> str | None:
     if _state(sampler, BadWordsState).num_bad_words.np[req_idx]:
         return "bad words"
     thinking = sampler.thinking_budget_state
-    if thinking.enabled and thinking.use_thinking_budget[req_idx]:
-        return "a thinking budget"
+    # Negative without a budget or loop breaking, as in the forcing kernels.
+    if thinking.enabled and thinking.thinking_token_budget.np[req_idx] >= 0:
+        return "a thinking budget or loop breaking"
     return None
 
 

@@ -254,6 +254,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
+            thinking_loop_break: None,
             logprobs: output_text_logprobs.then_some(top_logprobs),
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,

@@ -41,7 +41,9 @@ use crate::protocol::output::{
     RequestBatchOutputs, UtilityCallOutput,
 };
 use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
-use crate::protocol::sampling::EngineCoreSamplingParams;
+use crate::protocol::sampling::{
+    EngineCoreSamplingParams, ThinkingLoopBreak, ThinkingLoopBreakRelease,
+};
 use crate::protocol::stats::{KvConnectorStats, SchedulerStats};
 use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 use crate::protocol::tensor::{WireArrayData, WireTensor};
@@ -171,6 +173,7 @@ fn sample_request_with_id(request_id: &str) -> EngineCoreRequest {
             max_tokens: 32,
             min_tokens: 1,
             thinking_token_budget: Some(256),
+            thinking_loop_break: Some(ThinkingLoopBreak::Release(ThinkingLoopBreakRelease::Ramp)),
             stop_token_ids: vec![151643],
             eos_token_id: Some(151645),
             all_stop_token_ids: BTreeSet::from([151643, 151645]),
@@ -4194,6 +4197,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             max_tokens: 16,
             min_tokens: 0,
             thinking_token_budget: None,
+            thinking_loop_break: None,
             logprobs: None,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,

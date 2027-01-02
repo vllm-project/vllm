@@ -236,6 +236,14 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "routed_experts_prompt_start",
         });
     }
+    if sampling_params
+        .thinking_loop_break
+        .is_some_and(|loop_break| !loop_break.follows_server_config())
+    {
+        return Err(Error::Unsupported {
+            field: "thinking_loop_break",
+        });
+    }
 
     Ok(())
 }

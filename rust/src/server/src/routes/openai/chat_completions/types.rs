@@ -11,7 +11,7 @@ use serde_json::Value;
 use serde_with::{DefaultOnNull, SerializeDisplay};
 use vllm_chat::ChatDocument;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
-use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
+use vllm_engine_core_client::protocol::sampling::{RepetitionDetectionParams, ThinkingLoopBreak};
 use vllm_llm::WeightVersionSpan;
 use vllm_text::TruncationSide;
 
@@ -183,6 +183,9 @@ pub struct ChatCompletionRequest {
     /// to "no budget").
     pub thinking_token_budget: Option<i64>,
 
+    /// Per-request control of server-configured reasoning loop breaking.
+    pub thinking_loop_break: Option<ThinkingLoopBreak>,
+
     /// Whether to include reasoning content in the response
     #[serde(default = "default_true")]
     pub include_reasoning: bool,
@@ -306,6 +309,7 @@ impl Default for ChatCompletionRequest {
             tool_choice: None,
             reasoning_effort: None,
             thinking_token_budget: None,
+            thinking_loop_break: None,
             include_reasoning: true,
             parallel_tool_calls: None,
             user: None,

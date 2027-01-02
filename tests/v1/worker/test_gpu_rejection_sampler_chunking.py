@@ -606,6 +606,7 @@ def test_rejection_sampler_reports_num_nans_per_request():
         return_sampling_mask=False,
         logprob_token_ids_state=None,
         get_logprobs_dims=lambda _idx_mapping_np: None,
+        thinking_budget_state=SimpleNamespace(take_loop_breaks=lambda *_: None),
         req_states=SimpleNamespace(
             prefill_len=SimpleNamespace(
                 gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)

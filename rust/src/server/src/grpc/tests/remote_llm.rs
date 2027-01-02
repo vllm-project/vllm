@@ -1507,6 +1507,11 @@ async fn remote_llm_rejects_unsupported_fields() {
     };
     let cases = [
         ("n", with("n", json!(2)), None),
+        (
+            "thinking_loop_break",
+            with("thinking_loop_break", json!(false)),
+            None,
+        ),
         ("vllm_xargs", with("vllm_xargs", json!({"key": 1})), None),
         (
             "kv_transfer_params",
@@ -1542,6 +1547,7 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
+        thinking_loop_break: 400 BadRequestError param="thinking_loop_break" "`thinking_loop_break` is not supported"
         vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
         kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
         X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called""#]].assert_eq(&lines.join("\n"));

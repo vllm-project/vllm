@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
-use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
+use vllm_engine_core_client::protocol::sampling::{RepetitionDetectionParams, ThinkingLoopBreak};
 use vllm_llm::WeightVersionSpan;
 use vllm_text::{Prompt, TruncationSide};
 
@@ -209,6 +209,9 @@ pub struct CompletionRequest {
     /// `-1` for unlimited (mirroring the Python frontend, which normalizes `-1`
     /// to "no budget").
     pub thinking_token_budget: Option<i64>,
+
+    /// Per-request control of server-configured reasoning loop breaking.
+    pub thinking_loop_break: Option<ThinkingLoopBreak>,
 
     /// Request scheduling priority (lower means earlier; default 0)
     pub priority: Option<i32>,

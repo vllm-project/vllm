@@ -179,6 +179,7 @@ pub(super) fn prepare_chat_request(
             max_tokens,
             min_tokens: request.min_tokens,
             thinking_token_budget: request.thinking_token_budget,
+            thinking_loop_break: request.thinking_loop_break,
             logprobs,
             prompt_logprobs,
             prompt_logprob_token_ids: None,

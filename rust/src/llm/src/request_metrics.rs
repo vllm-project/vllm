@@ -263,9 +263,10 @@ impl AdmissionRejectionCounters {
 }
 
 /// Cached handles for request metrics derived from engine-core lifecycle
-/// events (`QUEUED`, `SCHEDULED`, `PREEMPTED`), which engines only emit when
-/// they record stats.
+/// events (`QUEUED`, `SCHEDULED`, `PREEMPTED`, `THINKING_LOOP_BREAK`), which
+/// engines only emit when they record stats.
 struct EventMetricHandles {
+    thinking_loop_breaks: U64Counter,
     request_num_preemptions: HistogramMetric,
     request_queue_time_seconds: HistogramMetric,
     request_prefill_time_seconds: HistogramMetric,
@@ -460,6 +461,11 @@ impl RequestMetricsTracker {
                 // `vllm:num_preemptions` counts from scheduler stats; the
                 // event only feeds this request's preemption histogram.
                 EngineCoreEventType::Preempted => self.num_preemptions += 1,
+                EngineCoreEventType::ThinkingLoopBreak => {
+                    if let Some(events) = &self.handles.events {
+                        events.thinking_loop_breaks.inc();
+                    }
+                }
             }
         }
     }
@@ -524,6 +530,7 @@ pub(crate) fn resolve_request_metric_handles(
             .request_time_per_output_token_seconds
             .get_or_create_owned(&labels),
         events: engine_stats_enabled.then(|| EventMetricHandles {
+            thinking_loop_breaks: metrics.thinking_loop_breaks.get_or_create_owned(&labels),
             request_num_preemptions: metrics.request_num_preemptions.get_or_create_owned(&labels),
             request_queue_time_seconds: metrics
                 .request_queue_time_seconds
@@ -576,6 +583,7 @@ pub fn current_unix_timestamp_secs() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use expect_test::expect;
     use vllm_engine_core_client::protocol::output::{EngineCoreEvent, EngineCoreEventType};
     use vllm_engine_core_client::protocol::stats::PrefillStats;
     use vllm_metrics::METRICS;
@@ -585,6 +593,37 @@ mod tests {
     use super::{
         RequestMetricsTracker, RequestTimestamps, diff_or_zero, resolve_request_metric_handles,
     };
+
+    #[test]
+    fn thinking_loop_break_events_are_counted_without_changing_timestamps() {
+        METRICS.request.set_max_model_len(4096);
+        let handles = Arc::new(resolve_request_metric_handles("loop-break", 7, true));
+        let mut tracker = RequestMetricsTracker::new(handles, 100.0, 64, None, None, true);
+        let exported = || {
+            let rendered = METRICS.render().unwrap();
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with("vllm:thinking_loop_breaks_total{")
+                        && line.contains("loop-break")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // The series exists before the first break, as in Python.
+        expect![[r#"vllm:thinking_loop_breaks_total{model_name="loop-break",engine="7"} 0"#]]
+            .assert_eq(&exported());
+
+        tracker.observe_events(&[EngineCoreEvent {
+            r#type: EngineCoreEventType::ThinkingLoopBreak,
+            timestamp: 9.0,
+        }]);
+        expect![[r#"vllm:thinking_loop_breaks_total{model_name="loop-break",engine="7"} 1"#]]
+            .assert_eq(&exported());
+        assert_eq!(tracker.timestamps(), RequestTimestamps::default());
+        assert_eq!(tracker.num_preemptions, 0);
+    }
 
     #[test]
     fn tracker_updates_timing_state_across_prefill_decode_and_finish() {

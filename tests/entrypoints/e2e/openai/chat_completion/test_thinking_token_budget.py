@@ -3,7 +3,8 @@
 
 """E2E tests for `thinking_token_budget` with reasoning models.
 
-Covers Qwen3-0.6B and Qwen3.5 FP8 + MTP.
+Covers Qwen3-0.6B and Qwen3.5 FP8 + MTP, and the reasoning loop breaking that
+shares the budget's forcing machinery.
 """
 
 import asyncio
@@ -13,6 +14,8 @@ from typing import Literal
 import openai
 import pytest
 import pytest_asyncio
+import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer, multi_gpu_only, requires_fp8
 from vllm.platforms import current_platform
@@ -379,3 +382,113 @@ async def test_streaming_with_thinking_disabled_stays_in_content(
 
     assert "".join(content_chunks).strip() != ""
     assert reasoning_chunks == []
+
+
+# Thresholds low enough that a word repeated inside the reasoning trips them.
+LOOP_BREAK_CONFIG = {
+    "reasoning_start_str": REASONING_START_STR,
+    "reasoning_end_str": (
+        "I have to give the solution based on the reasoning directly now.</think>"
+    ),
+    "loop_break_max_pattern_size": 8,
+    "loop_break_min_pattern_size": 1,
+    "loop_break_min_count": 3,
+    "loop_break_min_reasoning_tokens": 16,
+    "loop_break_check_interval": 1,
+}
+LOOP_MESSAGES = [
+    {
+        "role": "user",
+        "content": "Repeat after me inside your thinking, exactly ten times: "
+        "ha ha ha ha ha ha ha ha ha ha. Then answer: what is 2+2?",
+    }
+]
+
+
+@pytest.fixture(scope="module")
+def loop_break_server():
+    """A Qwen3-0.6B server with loop breaking on."""
+    args = [
+        "--reasoning-parser",
+        "qwen3",
+        "--reasoning-config",
+        json.dumps(LOOP_BREAK_CONFIG),
+        "--max-model-len",
+        "2048",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.2",
+        "--no-async-scheduling",
+    ]
+    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
+        yield remote_server
+
+
+def _thinking_loop_breaks(server: RemoteOpenAIServer) -> float:
+    """The value the server exports for `vllm:thinking_loop_breaks_total`."""
+    response = requests.get(server.url_for("metrics"))
+    response.raise_for_status()
+    # Match the sample, not its family: the frontends name the family differently.
+    values = [
+        sample.value
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:thinking_loop_breaks_total"
+    ]
+    assert values, "vllm:thinking_loop_breaks_total is not exported"
+    return sum(values)
+
+
+@pytest.mark.asyncio
+async def test_thinking_loop_breaks_are_counted(loop_break_server):
+    """A broken loop adds one to `vllm:thinking_loop_breaks_total` and an
+    opted-out request adds none."""
+    async with loop_break_server.get_async_client() as client:
+        before = _thinking_loop_breaks(loop_break_server)
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=LOOP_MESSAGES,
+            max_tokens=512,
+            temperature=0.0,
+            extra_body={"thinking_loop_break": False},
+        )
+        assert _thinking_loop_breaks(loop_break_server) == before
+
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=LOOP_MESSAGES,
+            max_tokens=512,
+            temperature=0.0,
+        )
+        assert _thinking_loop_breaks(loop_break_server) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_thinking_loop_break_respects_token_limits(loop_break_server):
+    """A request that forbids part of `reasoning_end_str` keeps its limits and
+    is left out of loop breaking; the same loop without limits is broken."""
+    letter = 57  # "Z"
+    async with loop_break_server.get_async_client() as client:
+
+        async def loop(**limits) -> tuple[set[int], float]:
+            before = _thinking_loop_breaks(loop_break_server)
+            completion = await client.completions.create(
+                model=MODEL_NAME,
+                prompt="<think>\n",
+                max_tokens=64,
+                temperature=0.0,
+                logit_bias={str(letter): 100},
+                extra_body={"return_token_ids": True, **limits},
+            )
+            breaks = _thinking_loop_breaks(loop_break_server) - before
+            return set(completion.choices[0].token_ids), breaks
+
+        tokens, breaks = await loop()
+        assert tokens > {letter}
+        assert breaks == 1
+
+        for limits in (
+            {"allowed_token_ids": [letter]},
+            {"bad_words": ["</think>"]},
+        ):
+            assert await loop(**limits) == ({letter}, 0), limits
