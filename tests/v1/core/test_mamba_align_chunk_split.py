@@ -28,6 +28,7 @@ from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -1002,6 +1003,43 @@ def test_mamba_prefill_split_declarative_matrix(
     for slot, bid in enumerate(mamba_blocks):
         if bid and (end := manager.get_block_hash_info(bid).num_tokens) is not None:
             assert slot * spec.block_size < end <= (slot + 1) * spec.block_size
+
+
+@pytest.mark.parametrize(
+    "budget, length, expected",
+    [
+        (1940, 2013, [1920, 93]),
+        (93, 220, [64, 64, 92]),
+        (48, 80, [48, 32]),
+        (93, 180, [93, 87]),
+    ],
+)
+def test_gdn_prefill_chunk_alignment(budget, length, expected):
+    """Soft alignment applies to intermediate chunks, without starving short budgets."""
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    scheduler = create_scheduler(
+        max_num_batched_tokens=budget,
+        mamba_layer_config=mamba_layer(spec),
+        enable_prefix_caching=False,
+    )
+    (chunks,) = _prefill_chunks(scheduler, *create_requests(1, num_tokens=length))
+    assert [end - start for start, end in chunks] == expected
+
+
+def test_mamba2_prefill_does_not_use_gdn_tile_alignment():
+    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        max_num_batched_tokens=321,
+        mamba_layer_config=mamba_layer(spec),
+        enable_prefix_caching=False,
+    )
+    (chunks,) = _prefill_chunks(scheduler, *create_requests(1, num_tokens=577))
+    assert chunks == [(0, 321), (321, 577)]
 
 
 def _aligned_scheduler(block_size=64, prefix_caching=False, **kwargs):
