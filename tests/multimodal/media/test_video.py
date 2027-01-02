@@ -126,13 +126,17 @@ def test_video_request_budget_charges_decoded_frames_once(
 ):
     data = _write_opencv_test_video(tmp_path, side=32, num_frames=8)
     frame_bytes = 32 * 32 * 3
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 4 * frame_bytes)
+    monkeypatch.setitem(
+        vars(envs), "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 4 * frame_bytes
+    )
     budget = MediaDecodedBudget()
     video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
 
-    frames, _ = video_io.load_bytes(data).media
+    result = video_io.load_bytes(data)
+    frames, _ = result.media
 
     assert frames.shape == (4, 32, 32, 3)
+    assert result.decoded_budget is budget
     assert budget.used == frames.nbytes
 
 
