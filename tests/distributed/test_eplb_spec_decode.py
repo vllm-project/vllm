@@ -58,7 +58,7 @@ class FakeEplbState:
     instances: list[FakeEplbState] = []
 
     def __init__(self, parallel_config, device: torch.device):
-        self.add_model_calls: list[tuple[object, object, str | None]] = []
+        self.add_model_calls: list[tuple[object, object, str | None, bool]] = []
         FakeEplbState.instances.append(self)
 
     def add_model(
@@ -67,8 +67,9 @@ class FakeEplbState:
         model_config: object,
         *,
         model_name: str | None = None,
+        is_draft: bool = False,
     ) -> None:
-        self.add_model_calls.append((model, model_config, model_name))
+        self.add_model_calls.append((model, model_config, model_name, is_draft))
 
 
 @pytest.fixture
@@ -96,7 +97,9 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
     if model_type == "deepseek_v4":
         from vllm.models.deepseek_v4.nvidia import dspark as dspark_module
     else:
-        from vllm.models.deepseek_v41.nvidia import dspark as dspark_module
+        from vllm.models.deepseek_v41.nvidia import (  # type: ignore[no-redef]
+            dspark as dspark_module,
+        )
 
     param_name = "model.layers.0.ffn.experts.routed_experts.w13_weight"
     param = nn.Parameter(torch.full((5, 2), -1.0))
@@ -119,7 +122,9 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
         return True
 
     param.weight_loader = load_local_expert
-    draft = object.__new__(dspark_module.DSparkDeepseekV4ForCausalLM)
+    draft = object.__new__(
+        dspark_module.DSparkDeepseekV4ForCausalLM  # type: ignore[type-abstract]
+    )
     nn.Module.__init__(draft)
     draft.model = SimpleNamespace(
         layers=[
@@ -154,7 +159,7 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
 def test_eplb_registers_dspark_draft_when_supported(
     dspark_vllm_config, monkeypatch: pytest.MonkeyPatch, model_type
 ):
-    """Register DSpark MoE drafts only on platforms that support draft EPLB."""
+    """Register DSpark MoE drafts with EPLB."""
     dspark_vllm_config.speculative_config.draft_model_config.hf_config.model_type = (
         model_type
     )
@@ -184,22 +189,17 @@ def test_eplb_registers_dspark_draft_when_supported(
         load_dummy_weights=False,
     )
 
-    supports_draft_eplb = not current_platform.is_rocm()
-    assert registered is supports_draft_eplb
-    assert controller.state is not None
-    expected_calls = (
-        [
-            (
-                draft,
-                dspark_vllm_config.speculative_config.draft_model_config,
-                "dspark (draft)",
-            )
-        ]
-        if supports_draft_eplb
-        else []
-    )
-    assert controller.state.add_model_calls == expected_calls
-    assert speculator.eplb_state is (controller.state if supports_draft_eplb else None)
+    assert registered
+    assert isinstance(controller.state, FakeEplbState)
+    assert controller.state.add_model_calls == [
+        (
+            draft,
+            dspark_vllm_config.speculative_config.draft_model_config,
+            "dspark (draft)",
+            True,
+        )
+    ]
+    assert speculator.eplb_state is controller.state
 
 
 def test_eplb_skips_dspark_registration_with_dummy_weights(
@@ -232,7 +232,7 @@ def test_eplb_skips_dspark_registration_with_dummy_weights(
     )
 
     assert registered is False
-    assert controller.state is not None
+    assert isinstance(controller.state, FakeEplbState)
     assert controller.state.add_model_calls == []
 
 
@@ -247,7 +247,7 @@ def test_eplb_skips_dspark_registration_with_dummy_weights(
             (
                 "eagle",
                 "meta-llama/Llama-4-Scout-17B-16E-Instruct",
-                "vllm-project/EAGLE-Llama-4-Scout-17B-16E-Instruct",
+                "vllm/EAGLE-Llama-4-Scout-17B-16E-Instruct",
                 4,
                 0.92,
                 1,
@@ -316,7 +316,7 @@ def test_eplb_spec_decode(
 
 @large_gpu_mark(min_gb=80)
 def test_eplb_spec_decode_qwen3_next_mtp_async() -> None:
-    """Ensure async EPLB works with MTP speculative decoding for Qwen3-Next."""
+    """Default async policy subprocess works with Qwen3-Next MTP decoding."""
     TASK = "gsm8k"
     FILTER = "exact_match,strict-match"
     RTOL = 0.03
@@ -330,7 +330,6 @@ def test_eplb_spec_decode_qwen3_next_mtp_async() -> None:
         model_max_len=4096,
         use_async=True,
     )
-
     results = lm_eval.simple_evaluate(
         model="vllm",
         model_args=model_args,

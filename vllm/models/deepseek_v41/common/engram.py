@@ -26,6 +26,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
+from typing import Any, BinaryIO
 
 import numpy as np
 import torch
@@ -52,7 +53,11 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import (
+    get_runtime_scratch_device,
+    is_weights_pre_processed,
+    set_weight_attrs,
+)
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -61,8 +66,12 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -570,7 +579,6 @@ def _engram_lookup_kernel(
     PEER_ROWS: tl.constexpr = 0,
     WORD: tl.constexpr = tl.uint8,
     PACKED_FP4: tl.constexpr = False,
-    SOFTWARE_FP8: tl.constexpr = False,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -578,9 +586,7 @@ def _engram_lookup_kernel(
     Only this rank's heads are read; padded heads write zeros for all-gather.
     `weight`/`scales` may address pinned host memory through UVA. If SORTED,
     `ids` holds rows relative to vocab_start in table order and `sorted_dst`
-    their output rows. SOFTWARE_FP8 (GPUs below SM89, which Triton gives no
-    FP8 type): `weight` holds the E4M3 bytes as uint8 and they are decoded
-    with integer operations, which is exact.
+    their output rows.
     """
     cols = tl.arange(0, DIM)
     scale_cols = cols // QUANT_BLOCK
@@ -610,7 +616,7 @@ def _engram_lookup_kernel(
             owner = local // PEER_ROWS
             peer = tl.load(weight + owner, mask=owned, other=0)
             local -= owner * PEER_ROWS
-            if PACKED_FP4 or SOFTWARE_FP8:
+            if PACKED_FP4:
                 row_weight = peer.to(tl.pointer_type(tl.uint8))
             else:
                 row_weight = peer.to(tl.pointer_type(tl.float8e4nv))
@@ -670,20 +676,9 @@ def _engram_lookup_kernel(
             )
             # ue8m0 is a power of two, so its byte *is* the fp32 exponent field.
             scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            if SOFTWARE_FP8:
-                # E4M3: a normal code's exponent and mantissa shift into the
-                # fp32 fields (bias 7 -> 127); a subnormal code is m * 2^-9.
-                code = values.to(tl.int32)
-                magnitude = code & 0x7F
-                normal = ((magnitude << 20) + (120 << 23)).to(tl.float32, bitcast=True)
-                subnormal = (magnitude & 7).to(tl.float32) * 0.001953125
-                decoded = tl.where(magnitude < 8, subnormal, normal)
-                decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
-            else:
-                decoded = values.to(tl.float32)
             tl.store(
                 out + dst[:, None] * DIM + cols[None, :],
-                (decoded * scale).to(tl.bfloat16),
+                (values.to(tl.float32) * scale).to(tl.bfloat16),
                 mask=valid[:, None],
             )
 
@@ -831,16 +826,18 @@ class DPSharedEngramStorage:
         self._views = split_table(gpu)
 
     @staticmethod
-    def share_shm_table(
+    def share_shm_file(
         num_bytes: int, group: GroupCoordinator
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
         """Map and register one /dev/shm file across a node-local DP group.
 
-        Returns CPU and GPU views of the file. Raises on every rank, leaving
-        nothing mapped, if any rank fails.
+        Returns CPU and GPU views plus the open backing file handle (whose
+        inode survives unlink). Raises on every rank, leaving nothing mapped
+        or open, if any rank fails.
         """
         with ExitStack() as stack:
             path = error = None
+            backing_file = None
             if group.rank_in_group == 0 and not (error := _shm_shortfall(num_bytes)):
                 try:
                     backing_file = stack.enter_context(
@@ -857,9 +854,10 @@ class DPSharedEngramStorage:
                 )
 
             mapping = None
+            file: BinaryIO | None = None
             try:
-                with open(path, "r+b") as file:
-                    mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                file = stack.enter_context(open(path, "r+b"))
+                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -869,8 +867,9 @@ class DPSharedEngramStorage:
                 )
             # Unlink while the file is still sparse, so a crash during the slow
             # registration below cannot orphan the table.
-            stack.close()
-            assert mapping is not None
+            if backing_file is not None:
+                backing_file.close()
+            assert mapping is not None and file is not None
 
             owner = tensor = None
             try:
@@ -878,9 +877,10 @@ class DPSharedEngramStorage:
                 pointer = owner.ctypes.data
                 _allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
-                result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-                if result.value != 0:
-                    raise RuntimeError(f"cudaHostRegister failed: {result}")
+                if (err := register_host_range(pointer, num_bytes)) != 0:
+                    raise RuntimeError(
+                        f"cudaHostRegister failed: {host_error_text(err)}"
+                    )
                 finalizer = weakref.finalize(
                     owner, DPSharedEngramStorage._unregister, mapping, pointer
                 )
@@ -900,15 +900,29 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            return tensor, get_accelerator_view_from_cpu_tensor(tensor)
+            gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
+            stack.pop_all()
+            return tensor, gpu_view, file
+
+    @staticmethod
+    def share_shm_table(
+        num_bytes: int, group: GroupCoordinator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map and register one /dev/shm file across a node-local DP group.
+
+        Returns CPU and GPU views of the file. Raises on every rank, leaving
+        nothing mapped, if any rank fails.
+        """
+        host, gpu, backing = DPSharedEngramStorage.share_shm_file(num_bytes, group)
+        backing.close()
+        return host, gpu
 
     @staticmethod
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
-        result = torch.cuda.cudart().cudaHostUnregister(pointer)
-        if result.value != 0:
-            logger.warning("Engram cudaHostUnregister failed: %s", result)
+        if (err := unregister_host_range(pointer)) != 0:
+            logger.warning("Engram cudaHostUnregister failed: %s", host_error_text(err))
 
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -938,6 +952,8 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
             "storing the offloaded tables per rank instead of sharing them."
         )
         return False
+    if torch.get_default_device().type == "meta":
+        return True
     num_bytes = sum(layout.num_embeddings) * (
         layout.row_bytes + layout.head_dim // block_size
     )
@@ -972,10 +988,10 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner[:: mmap.PAGESIZE] = 0
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-    if result.value != 0:
+    if (err := register_host_range(pointer, num_bytes)) != 0:
         logger.warning(
-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
+            "Engram cudaHostRegister failed: %s; using pinned memory.",
+            host_error_text(err),
         )
         return None
     # Tensor views retain owner; its finalizer retains mapping until unregister.
@@ -1043,6 +1059,7 @@ class ParallelEngramEmbedding(nn.Module):
         # GPU tables split rows over the DP group and every rank reads its own
         # tokens' rows from the owning peer's HBM, so lookups need no collective.
         self._peer_group: GroupCoordinator | None = None
+        self._symm_handle: Any = None
         if (
             not cpu_offload
             and self.dp_size > 1
@@ -1218,6 +1235,11 @@ class ParallelEngramEmbedding(nn.Module):
         of the group has finished loading its own."""
         if not self.peer_rows:
             return
+        if self._symm_handle is None:
+            raise RuntimeError(
+                "Pre-processed weight loading cannot rebuild DeepSeek-V4.1 "
+                "symmetric-memory Engram peer tables; use disk loading"
+            )
         assert self._peer_group is not None
         torch.accelerator.synchronize()
         self._peer_group.barrier()
@@ -1250,8 +1272,10 @@ class ParallelEngramEmbedding(nn.Module):
         src = (self.weight.data_ptr(), self.weight_scale_inv.data_ptr())
         if self._view_src != src:
             self._views = (
-                get_accelerator_view_from_cpu_tensor(self.weight.data),
-                get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(self.weight.data),
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    self.weight_scale_inv.data
+                ),
             )
             self._view_src = src
         assert self._views is not None
@@ -1302,11 +1326,6 @@ class ParallelEngramEmbedding(nn.Module):
             and (out.stride(0) | out.data_ptr()) % 8 == 0
         )
         grid = min(triton.cdiv(rows, block_r), max_grid)
-        software_fp8 = (
-            not self.packed_fp4 and not current_platform.has_device_capability(89)
-        )
-        if software_fp8 and not self.peer_rows:
-            weight = weight.view(torch.uint8)
         _engram_lookup_kernel[(grid,)](
             self.peer_ptrs if self.peer_rows else weight,
             scales,
@@ -1330,7 +1349,6 @@ class ParallelEngramEmbedding(nn.Module):
             OUT_STRIDE=out.stride(0),
             PEER_ROWS=self.peer_rows,
             PACKED_FP4=self.packed_fp4,
-            SOFTWARE_FP8=software_fp8,
             WORD=tl.uint64 if wide else tl.uint8,
             num_warps=8 if block_r == 128 else 4,
         )
@@ -1591,20 +1609,29 @@ class EngramBatch:
             dtype=torch.uint8,
             device=device,
         )
-        max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
-        if table.cpu_offload:
-            from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
-                EngramPeerExchange,
-            )
-
-            self.peer_exchange = EngramPeerExchange.create(layers, max_peer_slot)
+        self.init_peer_exchange()
         for layer in layers:
             layer._batch = self
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
             )
+
+    def init_peer_exchange(self) -> None:
+        """Create the symmetric-memory peer exchange once weights are loaded."""
+        if (
+            not self.layers[0].embed_tokens.cpu_offload
+            or self.peer_exchange is not None
+            or self.layers[0].embed_tokens.weight.is_meta
+        ):
+            return
+        from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+            EngramPeerExchange,
+        )
+
+        self.peer_exchange = EngramPeerExchange.create(self.layers, self._max_peer_slot)
 
     @classmethod
     def create(cls, layers: list["Engram"], max_tokens: int) -> "EngramBatch | None":
@@ -1694,10 +1721,6 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
-    # A model's own TP all-gather of a 2-D tensor's last dimension for the
-    # TP-sharded heads and wkv output (set_column_gather); None uses the TP
-    # group's.
-    _gather_columns: Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def __init__(
         self,
@@ -1778,6 +1801,7 @@ class Engram(nn.Module):
             self.embed_tokens.part_n_hash_cols,
             head_dim,
             dtype=torch.bfloat16,
+            device=get_runtime_scratch_device(),
         )
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
@@ -1785,6 +1809,14 @@ class Engram(nn.Module):
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
+
+    def process_weights_after_loading(self) -> None:
+        if (
+            is_weights_pre_processed()
+            and self._batch is not None
+            and self is self._batch.layers[0]
+        ):
+            self._batch.init_peer_exchange()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
@@ -1834,24 +1866,10 @@ class Engram(nn.Module):
             return _gather_engram_rows(staged, num_tokens)
         return self.staged_rows[:num_tokens]
 
-    def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
-        """All-gather the TP-sharded heads and wkv output with `gather` (a
-        2-D tensor's last dimension, every rank's columns side by side)
-        instead of the TP group's all-gather. For TP-sharded tables without
-        sequence parallelism or a DP-shared table."""
-        assert self.embed_tokens.tp_size > 1 and self.embed_tokens.dp_size == 1
-        assert not self.use_sequence_parallel and self._batch is None
-        self._gather_columns = gather
-        self.wkv.gather_output = False
-
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
         """Gather heads, returning only local tokens when SP is enabled."""
         rows = self._ready_rows(hash_ids.shape[0])
         if self.embed_tokens.tp_size == 1:
-            return rows[:, : self.embed_tokens.n_hash_cols]
-        if self._gather_columns is not None:
-            dim = rows.shape[-1]
-            rows = self._gather_columns(rows.flatten(1)).unflatten(1, (-1, dim))
             return rows[:, : self.embed_tokens.n_hash_cols]
         if self.use_sequence_parallel:
             tp_size = self.embed_tokens.tp_size
@@ -1883,8 +1901,6 @@ class Engram(nn.Module):
             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
-        if self._gather_columns is not None:
-            kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
         if self.use_sequence_parallel:

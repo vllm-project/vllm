@@ -42,21 +42,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig
 from vllm.forward_context import ForwardContext
-from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker
-
-logger = init_logger(__name__)
+from .worker import MooncakeStoreWorker, _is_mla_group
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -136,6 +132,16 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess.REGISTERS
 
     @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # Operator opt-in when all peers sharing the store use the same KV layout.
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("canonical_kv") is True
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
         if extra_config.get("reuse_pd_transfer_engine") is True:
@@ -163,6 +169,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         from vllm.v1.core.single_type_kv_cache_manager import (
             CrossAttentionManager,
+            FullAttentionManager,
             MambaManager,
         )
 
@@ -172,8 +179,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "MooncakeStore requires at least one prefix-cacheable KV cache group"
             )
+        pcp = vllm_config.parallel_config.prefill_context_parallel_size
+        hybrid_pcp = len(store_group_ids) > 1 and pcp > 1
         for group_id in store_group_ids:
-            config = kv_cache_config.kv_cache_groups[group_id].manager_config
+            group = kv_cache_config.kv_cache_groups[group_id]
+            config = group.manager_config
             if issubclass(config.manager_cls, CrossAttentionManager):
                 unsupported.append(f"group {group_id}: cross-attention")
             params = config.params
@@ -182,9 +192,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 and not params.enable_prefix_caching
             ):
                 unsupported.append(f"group {group_id}: Mamba without prefix caching")
-        pcp = vllm_config.parallel_config.prefill_context_parallel_size
-        if len(store_group_ids) > 1 and pcp > 1:
-            unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
+            if hybrid_pcp and not (
+                _is_mla_group(group)
+                and (
+                    issubclass(config.manager_cls, FullAttentionManager)
+                    or not group.dcp_sharded
+                )
+            ):
+                unsupported.append(
+                    f"group {group_id}: PCP > 1 (pcp={pcp}) "
+                    "requires full or replicated sliding-window MLA"
+                )
         if unsupported:
             raise ValueError(
                 "MooncakeStoreConnector does not support: " + "; ".join(unsupported)
@@ -273,9 +291,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
@@ -377,7 +395,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_mem_pool_context()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -427,8 +445,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        # Polls between steps have no metadata.
+        metadata = self._connector_metadata
+        assert metadata is None or isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
 
     def get_block_ids_with_load_errors(self) -> set[int]:

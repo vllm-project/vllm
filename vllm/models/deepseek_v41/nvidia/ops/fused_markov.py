@@ -6,6 +6,7 @@ per logit instead of Gumbel-max's hash and two logs; temperature 0 is argmax."""
 
 import torch
 
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.triton_utils import LOG2E, tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     _DRAFT_NOISE_SALT,
@@ -138,6 +139,19 @@ def _markov_select_kernel(
     tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
 
 
+def write_draft_confidences(spec, num_reqs: int, sample_hidden: torch.Tensor) -> None:
+    """The confidence head's output for the sampled drafts, as the speculator's
+    loop writes it: a position's reads its hidden state and the token before it."""
+    if not spec.use_confidence_head:
+        return
+    anchor = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+    drafts = spec.draft_tokens[:num_reqs]
+    prev = torch.cat((anchor[:, None], drafts[:, :-1]), dim=1)
+    spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
+        sample_hidden, spec.model.markov_embed(prev), drafts.shape
+    )
+
+
 class FusedMarkovSampler:
     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so CUDA graphs keep the addresses."""
@@ -149,15 +163,17 @@ class FusedMarkovSampler:
         self.vocab_size, self.rank = vocab_size, rank
         self.num_blocks = triton.cdiv(vocab_size, _BLOCK_SIZE)
         self.block_p = triton.next_power_of_2(self.num_blocks)
-        self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype)
-        self.partial_max = torch.empty(max_num_reqs, self.block_p, dtype=torch.float32)
+        device = get_runtime_scratch_device()
+        self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype, device=device)
+        self.partial_max = torch.empty(
+            max_num_reqs, self.block_p, dtype=torch.float32, device=device
+        )
         self.partial_sum = torch.empty_like(self.partial_max)
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         model, n_spec = spec.model, spec.num_speculative_steps
-        base_logits = model.compute_draft_logits(
-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-        )
+        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+        base_logits = model.compute_draft_logits(sample_hidden)
         markov_embed = model.markov_embed(
             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
         )
@@ -200,4 +216,5 @@ class FusedMarkovSampler:
                 **consts,
             )
             markov_embed = self.markov_embed[:num_reqs]
+        write_draft_confidences(spec, num_reqs, sample_hidden)
         return True

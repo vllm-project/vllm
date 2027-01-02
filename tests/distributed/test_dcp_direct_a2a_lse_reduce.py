@@ -97,6 +97,9 @@ def _assert_q_gather_matches_reference(
         * actual.element_size()
     )
     assert remaining_storage_bytes >= required_storage_bytes
+    # DirectDCPQGatherWorkspace reuses one final_query buffer per ubatch, so
+    # all ranks must finish reading `actual` before the next gather or replay.
+    dist.barrier()
 
 
 def _distributed_run(fn, world_size: int, extra_env: dict[str, str]) -> None:
@@ -345,7 +348,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16)
+    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -533,9 +536,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        sparse_mla,
-        "get_dcp_group",
-        lambda: MagicMock(world_size=2),
+        "vllm.distributed.parallel_state._DCP", MagicMock(world_size=2, rank_in_group=0)
     )
     monkeypatch.setattr(
         sparse_mla,
@@ -544,7 +545,8 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     )
 
     manager = object.__new__(dcp.MLADCPManager)
-    manager.init_kv_gather = MagicMock()
+    init_kv_gather = MagicMock()
+    monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
     layer = MagicMock(dcp_manager=manager, use_shardq=False)
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
@@ -558,6 +560,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     config.parallel_config.cp_kv_cache_interleave_size = 1
     config.compilation_config.static_forward_context = {"layer": layer}
 
+    builder: sparse_mla.SparseMLACommonMetadataBuilder
     builder = sparse_mla.SparseMLACommonMetadataBuilder(
         MagicMock(),
         ["layer"],
@@ -566,7 +569,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     )
 
     assert builder.dcp_manager is manager
-    manager.init_kv_gather.assert_called_once_with(
+    init_kv_gather.assert_called_once_with(
         builder.chunked_prefill_workspace,
         builder.chunked_prefill_workspace_size,
     )
@@ -599,7 +602,7 @@ def _distributed_direct_q_gather_worker(env: dict[str, str]) -> None:
     try:
         rank = dist.get_rank()
         world_size = dist.get_world_size()
-        heads_per_rank, head_dim, max_num_tokens = 6, 576, 128
+        heads_per_rank, head_dim, max_num_tokens = 6, 576, 512
         padded_num_heads = 128 if world_size == 4 else None
         active_ubatch = [0]
         dcp.dbo_current_ubatch_id = lambda: active_ubatch[0]
@@ -619,7 +622,7 @@ def _distributed_direct_q_gather_worker(env: dict[str, str]) -> None:
             )
 
             cases = (
-                ((1, False), (128, True), (17, True), (5, False))
+                ((1, False), (128, True), (17, True), (5, False), (512, True))
                 if dtype == torch.bfloat16
                 else ((17, True),)
             )
@@ -1381,10 +1384,12 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
             ),
         ),
     ],
+    ids=["ws2", "ws4"],
 )
 @pytest.mark.parametrize(
     "lse_layout,lse_dtype,lse_base_e",
     [("packed", "bfloat16", "0"), ("transposed", "float32", "1")],
+    ids=["packed", "transposed"],
 )
 @pytest.mark.parametrize(
     "impl",

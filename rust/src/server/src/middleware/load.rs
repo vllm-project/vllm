@@ -23,6 +23,8 @@ const TRACKED_HANDLERS: &[&str] = &[
     "/v1/messages/count_tokens",
     "/v1/chat/completions",
     "/v1/completions",
+    "/v1/decisions",
+    "/v1/systemone",
     "/v1/audio/transcriptions",
     "/v1/audio/translations",
     "/v1/embeddings",
@@ -43,10 +45,7 @@ pub async fn track_server_load(
     req: Request,
     next: Next,
 ) -> Response {
-    let handler = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or_else(|| "none", |path| path.as_str());
+    let handler = req.extensions().get::<MatchedPath>().map_or("none", |path| path.as_str());
 
     if !TRACKED_HANDLERS.contains(&handler) {
         return next.run(req).await;

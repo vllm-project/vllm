@@ -216,7 +216,7 @@ def test_custom_executor_async(distributed_executor_backend, tmp_path):
 class _FakeResponseMQ:
     """Stands in for a worker response MessageQueue."""
 
-    def __init__(self, responses: list[tuple[Any, Any]]):
+    def __init__(self, responses: list[tuple[int, Any, Any]]):
         self._responses = list(responses)
 
     def dequeue(self, timeout: float | None = None):
@@ -234,14 +234,21 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
         _FakeResponseMQ(
             [
                 (
+                    1,
                     WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                    KVConnectorOutput(finished_recving={"req1"}, invalid_block_ids={7}),
+                    (
+                        "worker failed",
+                        KVConnectorOutput(
+                            finished_recving={"req1"}, invalid_block_ids={7}
+                        ),
+                    ),
                 )
             ]
         ),
         _FakeResponseMQ(
             [
                 (
+                    1,
                     WorkerProc.ResponseStatus.SUCCESS,
                     ModelRunnerOutput(
                         req_ids=[],
@@ -266,7 +273,12 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
     future = executor.collective_rpc(
         "sample_tokens", non_block=True, kv_output_aggregator=aggregator
     )
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "One or more workers failed: Worker 0: worker failed"
+        if enable_ft
+        else "Worker 0 failed with error 'worker failed'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         future.result()
 
     if enable_ft:
@@ -286,22 +298,23 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
         assert aggregator._salvaged_outputs == []
 
 
+@pytest.mark.parametrize("enable_ft", [True, False])
 @pytest.mark.parametrize("non_block", [False, True])
 @pytest.mark.parametrize("connector", [None, "ec", "kv"])
 @pytest.mark.parametrize("second_fails", [False, True])
 def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
-    non_block, connector, second_fails
+    enable_ft, non_block, connector, second_fails
 ):
-    """FT retries must consume fresh replies, including RPCs without KV output."""
-    executor = _make_failed_step_executor(enable_ft=True)
+    """Retries must consume fresh replies whether FT is enabled or not."""
+    executor = _make_failed_step_executor(enable_ft=enable_ft)
     success = WorkerProc.ResponseStatus.SUCCESS
     failure = WorkerProc.ResponseStatus.FAILURE
     executor.response_mqs = [
-        _FakeResponseMQ([(failure, "device error"), (success, "recovered0")]),
+        _FakeResponseMQ([(1, failure, "device error"), (2, success, "recovered0")]),
         _FakeResponseMQ(
             [
-                (failure if second_fails else success, "previous step"),
-                (success, "recovered1"),
+                (1, failure if second_fails else success, "previous step"),
+                (2, success, "recovered1"),
             ]
         ),
     ]
@@ -311,10 +324,18 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
     elif connector == "kv":
         kwargs["kv_output_aggregator"] = KVOutputAggregator(expected_finished_count=2)
 
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    expected_error = (
+        "Worker 0: device error"
+        if enable_ft
+        else "Worker 0 failed with error 'device error'"
+    )
+    with pytest.raises(RuntimeError, match=expected_error) as exc_info:
         ret = executor.collective_rpc("check_health", non_block=non_block, **kwargs)
         if non_block:
             ret.result()
+
+    if enable_ft and second_fails:
+        assert "Worker 1: previous step" in str(exc_info.value)
 
     assert executor.collective_rpc("handle_ft_command") == [
         "recovered0",

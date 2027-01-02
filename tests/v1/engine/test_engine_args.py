@@ -14,6 +14,7 @@ from vllm.config import ModelConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.hashing import _xxhash
@@ -252,9 +253,11 @@ def test_extensible_kv_cache_from_cli():
     assert engine_args.enable_extensible_kv_cache is False
 
 
-# Off CUDA the platform check trips first, before the behavior under test.
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"
+# Off platforms with a VMM driver the platform check trips first, before the
+# behavior under test.
+requires_vmm_device = pytest.mark.skipif(
+    current_platform.get_vmm_driver_cls() is None,
+    reason="requires a platform with a VMM driver",
 )
 # ROCm refuses single-chunk KV cache access, which POSIX fd importers need.
 requires_cuda_not_rocm = pytest.mark.skipif(
@@ -263,7 +266,7 @@ requires_cuda_not_rocm = pytest.mark.skipif(
 )
 
 
-@requires_cuda
+@requires_vmm_device
 def test_extensible_kv_cache_defaults():
     """Unset, the extensible KV cache is on for the V2 runner on CUDA and the
     budget is the whole device; turned off, or where unsupported, the standard
@@ -308,7 +311,7 @@ def test_extensible_kv_cache_defaults():
     "manual_size",
     [dict(kv_cache_memory_bytes=1 << 30), dict(num_gpu_blocks_override=64)],
 )
-@requires_cuda
+@requires_vmm_device
 def test_extensible_kv_cache_rejects_manual_kv_cache_size(manual_size):
     """Measured sizing and a manual size conflict: silently clamping the manual
     one would misreport the cache, so an explicit request is an error."""
@@ -341,7 +344,7 @@ def _fake_executor(vllm_config, collective_rpc):
     return fake
 
 
-@requires_cuda
+@requires_vmm_device
 def test_extensible_kv_cache_falls_back_when_driver_unsupported():
     calls: list[str] = []
 
@@ -421,13 +424,18 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
     from vllm.config.vllm import VllmConfig
 
     monkeypatch.setattr(
-        vllm.platforms, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(
+            get_vmm_driver_cls=lambda: "vllm.utils.vmm_driver.CudaVmmDriver"
+        ),
     )
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -521,7 +529,6 @@ def test_external_connector_kv_cache_access(connector, access, multi):
 
 
 _NIXL_ACCESS = KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
-_LEGACY_IPC = KVCacheAccess.LEGACY_IPC
 
 # vLLM's LMCacheMPConnector imports the optional lmcache package, which is
 # only installed on some platforms (e.g. not on XPU).
@@ -538,7 +545,7 @@ requires_lmcache = pytest.mark.skipif(
         (["OffloadingConnector", "NixlConnector"], _NIXL_ACCESS),
         pytest.param(
             ["NixlConnector", "LMCacheMPConnector"],
-            _NIXL_ACCESS | _LEGACY_IPC,
+            _NIXL_ACCESS | KVCacheAccess.EXPORTS_FD,
             marks=requires_lmcache,
         ),
     ],
@@ -584,7 +591,7 @@ def test_lmcache_mp_connector_without_hook_uses_legacy_ipc(
 
 
 def _nixl_config_for_extensible_kv_cache(
-    monkeypatch, *, rocm, requested, imex_channel, transfer=None
+    monkeypatch, *, rocm, requested, imex_channel, transfer=None, xpu=False
 ):
 
     import vllm.platforms
@@ -601,7 +608,16 @@ def _nixl_config_for_extensible_kv_cache(
         # MultiConnector builds each child's KVTransferConfig, whose
         # kv_buffer_device defaults to the platform's device_type.
         SimpleNamespace(
-            device_type="cuda", is_cuda_alike=lambda: True, is_rocm=lambda: rocm
+            device_type="xpu" if xpu else "cuda",
+            get_vmm_driver_cls=lambda: (
+                "vllm.utils.vmm_driver.XpuVmmDriver"
+                if xpu
+                else "vllm.utils.vmm_driver.HipVmmDriver"
+                if rocm
+                else "vllm.utils.vmm_driver.CudaVmmDriver"
+            ),
+            is_rocm=lambda: rocm,
+            is_xpu=lambda: xpu,
         ),
     )
     monkeypatch.setattr(
@@ -612,6 +628,7 @@ def _nixl_config_for_extensible_kv_cache(
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -620,25 +637,30 @@ def _nixl_config_for_extensible_kv_cache(
     )
 
 
-@pytest.mark.parametrize("rocm", [False, True])
+@pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
 @pytest.mark.parametrize("requested", [None, True])
-def test_extensible_kv_cache_off_for_rocm_registering_connector(
-    monkeypatch, rocm, requested
+def test_extensible_kv_cache_off_for_registering_connector(
+    monkeypatch, platform, requested
 ):
-    """UCX and RDMA cannot yet register driver-mapped memory on ROCm, so a
-    connector that registers the KV cache keeps the extensible cache off there
+    """UCX and RDMA cannot yet register driver-mapped memory on ROCm or XPU, so
+    a connector that registers the KV cache keeps the extensible cache off there
     by default and an explicit request is an error; CUDA is unaffected."""
     from vllm.config.vllm import VllmConfig
 
     config = _nixl_config_for_extensible_kv_cache(
-        monkeypatch, rocm=rocm, requested=requested, imex_channel=True
+        monkeypatch,
+        rocm=platform == "rocm",
+        xpu=platform == "xpu",
+        requested=requested,
+        imex_channel=True,
     )
-    if rocm and requested:
-        with pytest.raises(ValueError, match="ROCm"):
+    unsupported = platform != "cuda"
+    if unsupported and requested:
+        with pytest.raises(ValueError, match="ROCm" if platform == "rocm" else "XPU"):
             VllmConfig._resolve_extensible_kv_cache(config)
         return
     VllmConfig._resolve_extensible_kv_cache(config)
-    assert config.cache_config.enable_extensible_kv_cache is not rocm
+    assert config.cache_config.enable_extensible_kv_cache is not unsupported
 
 
 @pytest.mark.parametrize("requested", [None, True])
@@ -682,12 +704,17 @@ def test_extensible_kv_cache_with_nixl_needs_an_imex_channel_by_default(
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize("requested", [None, True])
 def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
-    """LMCacheMPConnector shares the KV cache through legacy CUDA IPC, which
-    cannot export driver-mapped memory on any platform."""
+    """With `lmcache.mp.use_vmm_api` off, LMCacheMPConnector shares the KV
+    cache through legacy CUDA IPC, which cannot export driver-mapped memory on
+    any platform."""
     import vllm.platforms
     from vllm.config.vllm import VllmConfig
 
-    lmcache = {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}
+    lmcache = {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"lmcache.mp.use_vmm_api": False},
+    }
     transfer = (
         KVTransferConfig(
             kv_connector="MultiConnector",
@@ -705,7 +732,9 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
         # MultiConnector builds each child's KVTransferConfig, whose
         # kv_buffer_device defaults to the platform's device_type.
         SimpleNamespace(
-            device_type="cuda", is_cuda_alike=lambda: True, is_rocm=lambda: False
+            device_type="cuda",
+            get_vmm_driver_cls=lambda: "vllm.utils.vmm_driver.CudaVmmDriver",
+            is_rocm=lambda: False,
         ),
     )
     config = SimpleNamespace(
@@ -713,6 +742,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             _extensible_kv_cache_resolved=False,
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -779,7 +809,7 @@ def test_posix_fd_importer_keeps_the_extensible_kv_cache_next_to_nixl(
     assert config.cache_config.enable_extensible_kv_cache
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("multi", [False, True])
 def test_extensible_kv_cache_rejects_connector_memory_pool(multi):
     """A connector's custom memory pool (Mooncake NVLink/BAREX) must own the KV
@@ -809,7 +839,49 @@ def test_extensible_kv_cache_rejects_connector_memory_pool(multi):
         make_config(enable_extensible_kv_cache=True)
 
 
-@requires_cuda
+@pytest.mark.parametrize("driver_cls", [None, "custom.VmmDriver"])
+@pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_uses_platform_vmm_driver_cls(
+    monkeypatch, driver_cls, requested
+):
+    """Out-of-tree platforms opt into extensible KV cache solely by returning a
+    driver class from `Platform.get_vmm_driver_cls()`; returning None keeps it
+    off by default and rejects an explicit request."""
+    import vllm.platforms
+    from vllm.config.vllm import VllmConfig
+    from vllm.platforms.interface import Platform, PlatformEnum
+
+    class _FakePlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "custom"
+        device_type = "custom"
+
+        @classmethod
+        def get_vmm_driver_cls(cls) -> str | None:
+            return driver_cls
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", _FakePlatform())
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            _extensible_kv_cache_resolved=False,
+            enable_extensible_kv_cache=requested,
+            kv_cache_memory_bytes=None,
+            kv_cache_host_pinned=False,
+            num_gpu_blocks_override=None,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        kv_transfer_config=None,
+    )
+    if driver_cls is None and requested:
+        with pytest.raises(ValueError, match="VMM driver"):
+            VllmConfig._resolve_extensible_kv_cache(config)
+        return
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is (driver_cls is not None)
+
+
+@requires_vmm_device
 def test_extensible_kv_cache_connector_needs_block_compact_layout():
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 

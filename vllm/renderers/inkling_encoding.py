@@ -98,9 +98,9 @@ class InklingTextTokenizer(Protocol):
     def encode_special(self, token: str) -> int: ...
 
 
-# OpenAI content-part type spellings that mean image / audio (rendering only
+# Content-part type spellings that mean image / audio (rendering only
 # needs the kind, not the bytes — the bytes are handled by the MM processor).
-_IMAGE_PART_TYPES = frozenset({"image", "input_image", "image_url"})
+_IMAGE_PART_TYPES = frozenset({"image", "input_image", "image_url", "image_pil"})
 _AUDIO_PART_TYPES = frozenset({"audio", "input_audio", "audio_url"})
 
 DEFAULT_REASONING_EFFORT = 0.9
@@ -420,11 +420,19 @@ def _tool_call_name_and_args(tool_call_value: Any) -> tuple[str, Mapping[str, An
 
     raw_args = function.get("arguments") or {}
     if isinstance(raw_args, str):
-        args = json.loads(raw_args) if raw_args.strip() else {}
+        if not raw_args.strip():
+            args: Any = {}
+        else:
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                # Match _postprocess_messages fallback so malformed tool-call
+                # history does not make subsequent turns unrecoverable.
+                args = {}
     else:
         args = raw_args
     if not isinstance(args, Mapping):
-        raise TypeError("tool call function arguments must decode to an object")
+        args = {}
     return name, args
 
 

@@ -51,6 +51,7 @@ class _InboundLoadState:
     """
 
     job_id: int  # opaque ID assigned by the manager to this load request
+    keys: list[OffloadKey]
     submitted_at: float
     # _P2P_LOAD_TIMEOUT_S or _PD_LOAD_TIMEOUT_S, fixed at submit time.
     timeout_s: float
@@ -83,6 +84,10 @@ class _ClientRequestState:
     # OffloadKeys registered but not yet flushed onto the wire. Drained and
     # cleared by the next flush_pending_lookups.
     unsent: list[OffloadKey] = field(default_factory=list)
+    # Keys the peer answered MISS in a round a fetch has since closed. The
+    # peer holds nothing for them, so they are not lookup state; they only
+    # spare a re-probe. Dropped when the request finishes.
+    known_misses: set[OffloadKey] = field(default_factory=set)
     # Current lookup round. LookupMsgs carry it, each fetch closes it and
     # advances it, so every round's supply/demand/completion is isolated
     # on the wire. PD clients never probe, but each nonempty fetch also
@@ -113,6 +118,7 @@ class LoadResult(NamedTuple):
     # once this is set.
     deferred_release: threading.Event | None = None
     request_finished: bool = False
+    successful_keys: list[OffloadKey] | None = None
 
 
 class ClientCloseResult(NamedTuple):
@@ -161,8 +167,13 @@ class ClientRole:
         # Per-request progress deadlines. Only newly resolved probes extend
         # them; additional keys and repeated scheduler polls do not.
         self._lookup_deadlines: dict[str, float] = {}
-        # First load whose AbortAck never arrived. Sticky: the peer has
-        # stopped confirming that its WRITEs ended, so the session faults it.
+        # kv_request_ids whose probes a response resolved since the last drain.
+        # The manager refreshes each one's lookup before the next engine step.
+        self._resolved_lookups: list[str] = []
+        # An abort still owes an ack if TransferDone arrived first.
+        # Retain its original abort time after releasing the load.
+        self._pending_abort_acks: dict[tuple[str, int], float] = {}
+        # First abort whose acknowledgement timed out. Sticky until close.
         self._expired_abort_ack: tuple[str, int] | None = None
 
     # ------------------------------------------------------------------
@@ -183,9 +194,17 @@ class ClientRole:
         `peer_lookup_open` is only read by `finish`, and every path
         that clears the last probe (fetch / finish / close) also settles
         it, so dropping on emptiness never loses a flag still in use.
+        `known_misses` keeps the entry until `finish`, so a load completing
+        doesn't discard them.
         """
         st = self._requests.get(kv_request_id)
-        if st is not None and not st.loads and not st.probes and not st.unsent:
+        if (
+            st is not None
+            and not st.loads
+            and not st.probes
+            and not st.unsent
+            and not st.known_misses
+        ):
             del self._requests[kv_request_id]
 
     def _on_load_terminal(self, kv_request_id: str, st: _ClientRequestState) -> None:
@@ -234,8 +253,13 @@ class ClientRole:
 
     @property
     def has_active_loads(self) -> bool:
-        """True if any kv_request_id has a fetch in flight."""
-        return bool(self._active_loads)
+        """True while a fetch or its abort acknowledgement is outstanding."""
+        return bool(self._active_loads or self._pending_abort_acks)
+
+    @property
+    def has_pending_results(self) -> bool:
+        """True while completed load results have not yet been collected."""
+        return bool(self._completed_loads)
 
     def get_expired_lookup(self) -> tuple[str, float] | None:
         """Return an expired request and seconds without progress, if any."""
@@ -277,13 +301,41 @@ class ClientRole:
             len(block_ids),
             send_ready,
         )
-        st = self._get_or_create_request(kv_request_id)
+        st = self._requests.get(kv_request_id)
+        if (
+            st is not None
+            and st.probed
+            and keys
+            and (not st.probes or not all(st.probes.get(key) is True for key in keys))
+        ):
+            reason = "no active probes" if not st.probes else "unconfirmed probe keys"
+            logger.error(
+                "P2PSession %s: failing symmetric fetch job_id=%d for "
+                "kv_request_id=%s (%s; requested=%d, probes=%d)",
+                self._peer_id,
+                job_id,
+                kv_request_id,
+                reason,
+                len(keys),
+                len(st.probes),
+            )
+            self._completed_loads.append(
+                LoadResult(
+                    job_id=job_id,
+                    kv_request_id=kv_request_id,
+                    success=False,
+                )
+            )
+            return
+        if st is None:
+            st = self._get_or_create_request(kv_request_id)
         round_seq = st.round_seq
         st.round_seq += 1
+        fetch_keys = list(keys)
         fetch = {
             TYPE_KEY: FetchMsg.TYPE,
             FetchMsg.KV_REQUEST_ID: kv_request_id,
-            FetchMsg.KEYS: list(keys),
+            FetchMsg.KEYS: fetch_keys,
             FetchMsg.BLOCK_INDEXES: [int(idx) for idx in block_ids],
             FetchMsg.ROUND_SEQ: round_seq,
         }
@@ -291,22 +343,18 @@ class ClientRole:
             job_id=job_id,
             submitted_at=time.monotonic(),
             timeout_s=_P2P_LOAD_TIMEOUT_S if st.probed else _PD_LOAD_TIMEOUT_S,
+            keys=fetch_keys,
             pending_fetch=fetch,
         )
         self._active_loads.add(kv_request_id)
         st.peer_lookup_open = False
         self._send(fetch)
-        # Issuing the fetch closes this lookup round, so drop all probe
-        # state. Once the peer serves the fetch both sides unpin, so a
-        # stale cached True would let a later lookup() return HIT for a
-        # block the producer may have evicted; clearing forces a fresh
-        # probe under the next round.
-        if st.probed and keys:
-            assert st.probes, (
-                f"symmetric fetch for {kv_request_id} has keys but no probes"
-            )
-            assert all(st.probes.get(key) is True for key in keys)
-        st.probes.clear()
+        # Issuing the fetch closes this lookup round, and the peer unpins
+        # once it serves it: a cached HIT, and a probe sent under this
+        # round, are re-probed under the next one. A MISS pins nothing and
+        # is kept; keys not yet sent go out under the next round.
+        st.known_misses.update(key for key, hit in st.probes.items() if hit is False)
+        st.probes = dict.fromkeys(st.unsent)
         self._lookup_deadlines.pop(kv_request_id, None)
 
     def mark_fetch_sent(self, msg: dict) -> bool:
@@ -334,7 +382,7 @@ class ClientRole:
             for load in st.loads.values()
         )
 
-    def finish(self, kv_request_id: str) -> None:
+    def finish(self, kv_request_id: str, *, notify_peer: bool = False) -> None:
         """Finish a request: abort in-flight loads and release lookup state.
 
         Called from the session's `finish_request`. Sends an
@@ -345,6 +393,9 @@ class ClientRole:
         `cb.finish_request`). A later round's supply can be parked
         while an earlier round's load is still in flight, so both can be
         owed at once.
+
+        notify_peer also sends the terminal for a PD consumer that never
+        fetched and therefore has no client state.
 
         Then drop all probe/lookup state. Never-sent fetches fail locally on
         the next poll. Sent loads fail at once and keep their blocks until
@@ -358,7 +409,9 @@ class ClientRole:
         ]
         st = self._requests.get(kv_request_id)
         if st is None:
-            return
+            if not notify_peer:
+                return
+            st = self._get_or_create_request(kv_request_id)
         for round_seq, load in st.loads.items():
             load.request_finished = True
             if load.aborted_at is not None:
@@ -369,7 +422,8 @@ class ClientRole:
                 self._abort_load(kv_request_id, round_seq, load)
         st.probes.clear()
         st.unsent.clear()
-        if st.peer_lookup_open:
+        st.known_misses.clear()
+        if st.peer_lookup_open or notify_peer:
             st.peer_lookup_open = False
             self._send(
                 {
@@ -385,22 +439,38 @@ class ClientRole:
         self._maybe_prune(kv_request_id)
 
     def on_transfer_done(
-        self, kv_request_id: str, success: bool, round_seq: int
+        self,
+        kv_request_id: str,
+        success: bool,
+        round_seq: int,
+        successful_prefix_len: int,
     ) -> None:
         """Handle a TransferDoneMsg from the peer."""
         st = self._requests.get(kv_request_id)
-        load = st.loads.pop(round_seq, None) if st is not None else None
+        load = st.loads.get(round_seq) if st is not None else None
+        if st is not None and load is not None:
+            if successful_prefix_len and successful_prefix_len >= len(load.keys):
+                raise ValueError("successful_prefix_len does not fit the fetch round")
+            del st.loads[round_seq]
         if st is not None and load is not None and load.release is not None:
             # Already reported failed; the peer's WRITEs are over.
+            assert load.aborted_at is not None
+            self._pending_abort_acks[(kv_request_id, round_seq)] = load.aborted_at
             load.release.set()
             self._on_load_terminal(kv_request_id, st)
         elif st is not None and load is not None:
+            successful_keys = None
+            if successful_prefix_len:
+                successful_keys = load.keys[:successful_prefix_len]
+                if st.probed:
+                    st.known_misses.add(load.keys[successful_prefix_len])
             self._completed_loads.append(
                 LoadResult(
                     job_id=load.job_id,
                     kv_request_id=kv_request_id,
                     success=success,
                     request_finished=load.request_finished,
+                    successful_keys=successful_keys,
                 )
             )
             self._on_load_terminal(kv_request_id, st)
@@ -421,12 +491,18 @@ class ClientRole:
 
     def on_abort_ack(self, kv_request_id: str, round_seq: int) -> None:
         """Handle an AbortAckMsg from the peer."""
+        # The peer replies to the older abort before processing a later fetch.
+        if self._pending_abort_acks.pop((kv_request_id, round_seq), None) is not None:
+            return
+
         st = self._requests.get(kv_request_id)
-        load = st.loads.pop(round_seq, None) if st is not None else None
+        load = st.loads.get(round_seq) if st is not None else None
         if st is not None and load is not None:
             # Every abort reported the load failed when it was sent; the
             # ack only releases its blocks.
-            assert load.release is not None
+            if load.release is None:
+                raise ValueError("AbortAck does not match an aborting load")
+            del st.loads[round_seq]
             load.release.set()
             self._on_load_terminal(kv_request_id, st)
         else:
@@ -454,19 +530,20 @@ class ClientRole:
         - Once a LookupRespMsg has resolved the entry: returns the cached
           bool result on every call without popping it.
 
-        A resolved entry is retained until a fetch closes the round
-        (`request_blocks` clears all probes) or the request finishes
-        (`finish` clears all entries for the id). A request's
-        block set can be re-probed across steps, so popping on read would
-        make a repeat probe of an already-resolved key look brand-new and
-        re-queue it, emitting a redundant LookupMsg for an answer we
-        already hold. Keeping the entry until fetch makes repeat probes
-        free; clearing at fetch forces a fresh probe under the next
-        round, since the block is unpinned once served.
+        A resolved entry is retained until a fetch closes the round or the
+        request finishes (`finish` clears all entries for the id). A
+        request's block set can be re-probed across steps, so popping on
+        read would make a repeat probe of an already-resolved key look
+        brand-new and re-queue it, emitting a redundant LookupMsg for an
+        answer we already hold. At fetch a HIT is dropped, forcing a fresh
+        probe under the next round since the block is unpinned once
+        served, while a MISS is kept for the rest of the request.
         """
         st = self._get_or_create_request(kv_request_id)
         st.probed = True
         okey = OffloadKey(key)
+        if okey in st.known_misses:
+            return False
         if okey in st.probes:
             return st.probes[okey]
         st.probes[okey] = None
@@ -557,10 +634,18 @@ class ClientRole:
             if key in st.probes:
                 progressed |= st.probes[key] is None
                 st.probes[key] = hit
+        if progressed:
+            self._resolved_lookups.append(kv_request_id)
         if all(hit is not None for hit in st.probes.values()):
             self._lookup_deadlines.pop(kv_request_id, None)
         elif progressed:
             self._lookup_deadlines[kv_request_id] = time.monotonic() + _LOOKUP_TIMEOUT_S
+
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose probes a response just resolved."""
+        resolved = self._resolved_lookups
+        self._resolved_lookups = []
+        return resolved
 
     def collect_results(self) -> list[LoadResult]:
         """Walk load timeouts and drain completed loads.
@@ -639,6 +724,12 @@ class ClientRole:
             del st.loads[round_seq]
             self._on_load_terminal(req_id, st)
 
+        if self._expired_abort_ack is None:
+            for key, aborted_at in self._pending_abort_acks.items():
+                if now - aborted_at >= _ABORT_ACK_TIMEOUT_S:
+                    self._expired_abort_ack = key
+                    break
+
         results = self._completed_loads
         self._completed_loads = []
         return results
@@ -671,4 +762,5 @@ class ClientRole:
         self._active_loads.clear()
         self._completed_loads.clear()
         self._lookup_deadlines.clear()
+        self._pending_abort_acks.clear()
         return ClientCloseResult(failed_jobs=failed_jobs, failed_req_ids=failed_req_ids)

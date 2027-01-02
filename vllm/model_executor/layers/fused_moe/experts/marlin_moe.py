@@ -4,6 +4,7 @@
 
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -38,6 +39,9 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     get_marlin_workspace,
     marlin_moe_intermediate_size,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Static128BlockSym,
@@ -49,11 +53,15 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticAsym,
     kInt8Static,
     kMxfp4Static,
+    kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 
 def _fused_marlin_moe(
@@ -512,6 +520,31 @@ def batched_fused_marlin_moe(
 
 
 class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+            prepare_moe_mxfp4_layer_for_marlin,
+        )
+
+        return prepare_moe_mxfp4_layer_for_marlin(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -534,6 +567,13 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             max_num_tokens=max_num_tokens,
             num_dispatchers=num_dispatchers,
         )
+        # Round the inputs of both GEMMs to MXFP8 values when the experts were
+        # trained against MXFP8 activations.
+        self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -604,6 +644,22 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         else:
             raise NotImplementedError("Unsupported quantization type.")
 
+    def _maybe_emulate_act_quant(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.emulate_mxfp8_activations:
+            return x
+        return mxfp8_e4m3_quant_dequant(x)
+
+    def activation(
+        self,
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs,
+    ) -> None:
+        super().activation(activation, output, input, **kwargs)
+        if self.emulate_mxfp8_activations:
+            mxfp8_e4m3_quant_dequant(output, out=output)
+
     def moe_problem_size(
         self,
         a1: torch.Tensor,
@@ -634,6 +690,27 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
 
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+            prepare_fp8_moe_layer_for_marlin,
+            prepare_mxfp8_moe_layer_for_marlin,
+        )
+
+        if getattr(layer, "weight_block_size", None) == [1, 32]:
+            return prepare_mxfp8_moe_layer_for_marlin(
+                layer, w13, w2, w13_scale, w2_scale
+            )
+        return prepare_fp8_moe_layer_for_marlin(layer, w13, w2, w13_scale, w2_scale)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
@@ -695,6 +772,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         assert self.w1_scale is not None
         assert self.w2_scale is not None
 
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
         if hooked and (apply_router_weight_on_input or ctx is not None):
@@ -752,10 +830,15 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         # Marlin uses moe_align_block_size (same as TritonExperts) so
         # intermediate_cache1 is indexed by flat (token, expert) pair index,
         # which is compatible with add_lora_fused_moe's scatter mechanism.
-
-        M = hidden_states.size(0)
-        top_k_num = topk_ids.size(1)
-        lora_state: dict = {}
+        w13_num_shards = 2 if activation.is_gated else 1
+        lora = self.fork_w13_lora(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            expert_map,
+            w13_out_dim=w13_num_shards * marlin_moe_intermediate_size(w1, w2),
+            input_is_unquantized=True,
+        )
 
         def activation_with_lora(
             act_enum: MoEActivation,
@@ -765,34 +848,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids: torch.Tensor | None = None,
             expert_map: torch.Tensor | None = None,
         ) -> None:
-            # act_input  = intermediate_cache1 (M*topk, 2N for gated)
-            # act_output = intermediate_cache2 (M*topk, N)
-
-            (
-                sorted_token_ids_lora,
-                expert_ids_lora,
-                num_tokens_post_padded_lora,
-                token_lora_mapping,
-            ) = self.apply_w13_lora(
-                ctx,
-                y=act_input,
-                x=hidden_states,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                expert_map=expert_map,
-                w1=w1,
-                w2=w2,
-                num_tokens=M,
-                top_k_num=top_k_num,
-            )
-            lora_state.update(
-                {
-                    "sorted": sorted_token_ids_lora,
-                    "eids": expert_ids_lora,
-                    "npad": num_tokens_post_padded_lora,
-                    "tlm": token_lora_mapping,
-                }
-            )
+            self.join_w13_lora(lora, act_input)
             self.activation(
                 act_enum,
                 act_output,
@@ -800,7 +856,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 topk_ids=topk_ids,
                 expert_map=expert_map,
             )
-            lora_state["cache2"] = act_output
+            self.fork_w2_lora(lora, act_output)
 
         def moe_sum_with_lora(
             moe_out: torch.Tensor,
@@ -808,21 +864,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids: torch.Tensor,
             expert_map: torch.Tensor | None,
         ) -> None:
-            # moe_out shape: (M, topk, K)
-            self.apply_w2_lora(
-                ctx,
-                y=moe_out,
-                x=lora_state["cache2"],
-                topk_weights=topk_weights,
-                sorted_token_ids_lora=lora_state["sorted"],
-                expert_ids_lora=lora_state["eids"],
-                num_tokens_post_padded_lora=lora_state["npad"],
-                token_lora_mapping=lora_state["tlm"],
-                num_tokens=M,
-                w1=w1,
-                w2=w2,
-                top_k_num=top_k_num,
-            )
+            self.join_w2_lora(lora, moe_out)
             self.moe_sum(moe_out, out, topk_ids, expert_map)
 
         return fused_marlin_moe(
@@ -933,6 +975,7 @@ class BatchedMarlinExperts(MarlinExpertsBase):
         apply_router_weight_on_input: bool,
     ):
         assert expert_tokens_meta is not None, "Num valid tokens per batch is required"
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
 
         def activation_func(
             act: MoEActivation,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Once};
@@ -21,20 +22,20 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats, SpecDecodeStep,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::protocol::sampling_mask::{MaybeWireSamplingMask, SamplingMask};
-use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_engine_core_client::protocol::stats::{PrefillStats, SchedulerStats};
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
-    EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _, GeneratePromptInfo,
-    GenerateRequest, WeightVersionSpan, WeightVersions,
+    AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
+    GeneratePromptInfo, GenerateRequest, MmInputs, WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -171,7 +172,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
             max_tokens,
             ..EngineCoreSamplingParams::for_test()
         },
-        mm_features: None,
+        mm_inputs: None,
         arrival_time: Some(42.5),
         cache_salt: None,
         trace_headers: None,
@@ -182,6 +183,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
         reasoning_parser_kwargs: None,
         reasoning_ended: None,
         lora_request: None,
+        stop_strings: None,
     }
 }
 
@@ -252,6 +254,10 @@ async fn generate_streams_outputs() {
                     push,
                     RequestBatchOutputs {
                         outputs: vec![
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(1),
+                                ..request_output(&request.request_id, vec![], None)
+                            },
                             request_output_with_logprobs(
                                 &request.request_id,
                                 vec![1, 2],
@@ -280,6 +286,11 @@ async fn generate_streams_outputs() {
     let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc).await;
     let mut stream = llm.generate(sample_generate_request("req-delta", 3)).await.unwrap();
     let internal_id = stream.request_id().to_string();
+
+    let progress = stream.next().await.unwrap().unwrap();
+    assert!(progress.remaining_prefill_tokens.is_some());
+    assert!(progress.prompt_info.is_none());
+    assert!(progress.token_ids.is_empty());
 
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.request_id, internal_id);
@@ -316,6 +327,13 @@ async fn generate_streams_outputs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generate_merges_outputs_by_stream_interval() {
     init_tracing();
+    // Each combination resolves to an effective interval of three tokens.
+    for (server, request) in [(2, Some(3)), (3, Some(1)), (3, None)] {
+        check_merged_stream_outputs(server, request).await;
+    }
+}
+
+async fn check_merged_stream_outputs(server_interval: u32, request_interval: Option<u32>) {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-stream-interval".to_vec();
@@ -365,6 +383,15 @@ async fn generate_merges_outputs_by_stream_interval() {
                         Some(token_logprobs(token_ids)),
                         None,
                     );
+                    output.spec_decode_stats = Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 3,
+                        detailed: true,
+                        steps: vec![SpecDecodeStep {
+                            drafted: 3,
+                            accepted: step as u32 % 3,
+                            verified: 2,
+                        }],
+                    }));
                     // One [layer, top_k] = [1, 2] routing row per token.
                     let rows: Vec<u8> = token_ids.iter().flat_map(|&id| [id as u8, 0]).collect();
                     output.routed_experts = Some(Box::new(WireNdArray::from_raw(
@@ -388,12 +415,11 @@ async fn generate_merges_outputs_by_stream_interval() {
         },
     );
 
-    // The request's interval raises the frontend-level one.
     let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc)
         .await
-        .with_stream_interval(NonZeroU32::new(2).unwrap());
+        .with_stream_interval(NonZeroU32::new(server_interval).unwrap());
     let mut request = sample_generate_request("req-stream-interval", 7);
-    request.sampling_params.stream_interval = NonZeroU32::new(3);
+    request.sampling_params.stream_interval = request_interval.map(|n| NonZeroU32::new(n).unwrap());
     let outputs: Vec<_> = llm
         .generate(request)
         .await
@@ -434,6 +460,30 @@ async fn generate_merges_outputs_by_stream_interval() {
         start,
         end,
     };
+    let collect_steps = |end: usize, trim: usize| {
+        let mut totals = None;
+        for (i, output) in outputs[..=end].iter().enumerate() {
+            let mut chunks = output.spec_decode_chunks.clone();
+            if i == end {
+                chunks.drop_trailing(trim);
+            }
+            chunks.fold_into(&output.request_id, &mut totals).unwrap();
+        }
+        totals.unwrap()
+    };
+    let all = collect_steps(2, 0);
+    assert_eq!(all.histogram, [2, 2, 2, 0]);
+    assert_eq!(all.per_step_accepted, [0, 1, 2, 0, 1, 2]);
+    // Stop on token 2 of [2, 3, 4, 5], excluding later verify steps.
+    let stopped = collect_steps(1, 3);
+    assert_eq!(stopped.histogram, [1, 1, 0, 0]);
+    assert_eq!(stopped.per_step_accepted, [0, 1]);
+    assert_eq!(
+        (stopped.num_draft_tokens, stopped.num_verified_tokens),
+        (6, 4)
+    );
+    // Token 4 shares its step with token 5. Keep the whole step.
+    assert_eq!(collect_steps(1, 1).per_step_accepted, [0, 1, 2, 0]);
     // Each output carries the labels of its own tokens, merged like the tokens.
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();
@@ -605,21 +655,23 @@ async fn collect_output_rejects_partial_sampling_mask() {
         sampling_mask: Some(SamplingMask {
             rows: vec![vec![1, 33, 99]],
         }),
-        spec_decode_metrics: None,
+        spec_decode_chunks: Default::default(),
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
+        aux_objects: None,
+        remaining_prefill_tokens: None,
         timestamps: Default::default(),
     };
 
     let error = futures::stream::iter([Ok(output)]).collect_output().await.unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::SamplingMaskTokenCountMismatch {
             token_count: 2,
             row_count: 1,
             ..
         }
-    ));
+    );
 }
 
 /// Prefiller reuse controls response usage while decoder metrics retain KV work.
@@ -763,12 +815,12 @@ async fn generate_propagates_unexpected_close_errors() {
     let internal_id = stream.request_id().to_string();
 
     let error = stream.next().await.unwrap().unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::EngineCoreClient(vllm_engine_core_client::Error::RequestStreamClosed {
             request_id
         }) if request_id == internal_id
-    ));
+    );
     assert!(stream.next().await.is_none());
 
     let _ = shutdown_tx.send(());
@@ -819,7 +871,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
     let mm_request = |request_id: &str, identifiers: [&str; 2]| {
         let mut request = sample_generate_request(request_id, 1);
         request.prompt_token_ids = vec![11; 1300];
-        request.mm_features = Some(
+        request.mm_inputs = Some(MmInputs::Features(
             identifiers
                 .iter()
                 .zip([0, 650])
@@ -833,9 +885,10 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                         is_embed: None,
                     },
                     mm_hash: None,
+                    is_metadata_only: false,
                 })
                 .collect(),
-        );
+        ));
         request
     };
 
@@ -844,14 +897,12 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::MmEmbedsExceedEncoderCache {
-                num_embeds: 1200,
-                max_embeds: 1000
-            }
-        ),
+    assert_matches!(
+        error,
+        Error::MmEmbedsExceedEncoderCache {
+            num_embeds: 1200,
+            max_embeds: 1000
+        },
         "{error:?}"
     );
 
@@ -921,11 +972,9 @@ async fn prompt_logprobs_rejected_when_engine_lacks_them() {
         (prompt_logprob_token_ids, "prompt_logprob_token_ids"),
     ] {
         let error = llm.generate(request).await.map(|_| ()).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::PromptLogprobsUnsupported { parameter } if parameter == expected
-            ),
+        assert_matches!(
+            error,
+            Error::PromptLogprobsUnsupported { parameter } if parameter == expected,
             "{error:?}"
         );
     }
@@ -1233,11 +1282,14 @@ async fn connecting_exports_zero_valued_request_metrics_before_any_request() {
                 || line.starts_with("vllm:prompt_tokens_total")
                 || line.starts_with("vllm:generation_tokens_total")
                 || line.starts_with("vllm:e2e_request_latency_seconds_count")
+                || line.starts_with("vllm:admission_rejections_total")
         })
         .map(|line| line.replace(&model_name, "<model>"))
         .collect();
     series.sort();
     expect_test::expect![[r#"
+        vllm:admission_rejections_total{model_name="<model>",reason="max_num_queued_reqs"} 0
+        vllm:admission_rejections_total{model_name="<model>",reason="max_num_queued_tokens"} 0
         vllm:e2e_request_latency_seconds_count{model_name="<model>",engine="3"} 0
         vllm:generation_tokens_total{model_name="<model>",engine="3"} 0
         vllm:prompt_tokens_total{model_name="<model>",engine="3"} 0
@@ -1297,6 +1349,24 @@ async fn generate_records_request_metrics_in_prometheus_output() {
                                 ]),
                             )
                         }],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+
+                // The scheduler also preempted a request that was then aborted,
+                // whose PREEMPTED event never reaches the frontend. Stats are
+                // recorded after a batch's outputs are delivered, so report
+                // them before the final output.
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        engine_index: 4,
+                        scheduler_stats: Some(Box::new(SchedulerStats {
+                            num_preempted_reqs: 2,
+                            ..Default::default()
+                        })),
                         ..Default::default()
                     }
                     .into(),
@@ -1363,8 +1433,10 @@ async fn generate_records_request_metrics_in_prometheus_output() {
     assert!(rendered.contains(&format!(
         "vllm:corrupted_requests_total{{model_name=\"{model_name}\",engine=\"4\"}} 1"
     )));
+    // The counter follows the scheduler; the event feeds only this request's
+    // histogram.
     assert!(rendered.contains(&format!(
-        "vllm:num_preemptions_total{{model_name=\"{model_name}\",engine=\"4\"}} 1"
+        "vllm:num_preemptions_total{{model_name=\"{model_name}\",engine=\"4\"}} 2"
     )));
     assert!(rendered.contains(&format!(
         "vllm:request_num_preemptions_sum{{model_name=\"{model_name}\",engine=\"4\"}} 1.0"
@@ -1580,6 +1652,7 @@ async fn generate_without_engine_stats_exports_only_frontend_observed_metrics() 
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
+        lora_version: None,
     });
     let mut stream = llm.generate(request).await.unwrap();
 
@@ -1703,5 +1776,98 @@ async fn dropping_stream_records_abort_terminal_request_metrics() {
         "vllm:request_num_preemptions_count{{model_name=\"{model_name}\",engine=\"5\"}} 1"
     )));
 
+    llm.shutdown().await.unwrap();
+}
+
+/// The limits follow the outputs engine-core-client receives, not the reads of
+/// each request's stream: only a barrier request's stream is read, and its
+/// output comes last in each batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_limits_follow_engine_outputs_not_stream_reads() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (outputs_tx, mut outputs_rx) = tokio::sync::mpsc::unbounded_channel::<EngineCoreOutputs>();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-admission".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                loop {
+                    tokio::select! {
+                        outputs = outputs_rx.recv() => match outputs {
+                            Some(outputs) => send_outputs(push, outputs).await,
+                            None => break,
+                        },
+                        // Adds and aborts need no reply.
+                        _ = recv_engine_message(dealer) => {}
+                    }
+                }
+            })
+        },
+    );
+    // One output per request, `true` when it finishes the request.
+    let batch = |outputs: &[(&str, bool)]| -> EngineCoreOutputs {
+        let finished: BTreeSet<String> = (outputs.iter())
+            .filter(|(_, finished)| *finished)
+            .map(|(request_id, _)| request_id.to_string())
+            .collect();
+        RequestBatchOutputs {
+            outputs: (outputs.iter())
+                .map(|(request_id, finished)| {
+                    let finish_reason = finished.then_some(EngineCoreFinishReason::Length);
+                    request_output(request_id, vec![1], finish_reason)
+                })
+                .collect(),
+            finished_requests: (!finished.is_empty()).then_some(finished),
+            ..Default::default()
+        }
+        .into()
+    };
+
+    // Each request has a two-token prompt, so one prompt in prefill fills the
+    // backlog.
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc)
+        .await
+        .with_admission_limits(AdmissionLimits {
+            max_num_queued_reqs: Some(3),
+            max_num_queued_tokens: Some(2),
+        });
+    let mut barrier = llm.generate(sample_generate_request("req-barrier", 8)).await.unwrap();
+    outputs_tx.send(batch(&[(barrier.request_id(), false)])).unwrap();
+    barrier.next().await.unwrap().unwrap();
+    let first = llm.generate(sample_generate_request("req-a", 2)).await.unwrap();
+
+    // The first prompt holds the backlog until engine-core reports it, even
+    // though nothing reads its stream.
+    let error = (llm.generate(sample_generate_request("req-b", 2)).await)
+        .map(|_| ())
+        .unwrap_err();
+    assert_matches!(error, Error::PrefillBacklogFull, "{error:?}");
+    let progress = batch(&[(first.request_id(), false), (barrier.request_id(), false)]);
+    outputs_tx.send(progress).unwrap();
+    barrier.next().await.unwrap().unwrap();
+    let second = llm.generate(sample_generate_request("req-b", 2)).await.unwrap();
+
+    // Three unfinished requests fill the request limit until one finishes,
+    // again with the finished request's stream unread.
+    let error = (llm.generate(sample_generate_request("req-c", 2)).await)
+        .map(|_| ())
+        .unwrap_err();
+    assert_matches!(error, Error::QueueFull, "{error:?}");
+    let finish = batch(&[
+        (first.request_id(), true),
+        (second.request_id(), false),
+        (barrier.request_id(), false),
+    ]);
+    outputs_tx.send(finish).unwrap();
+    barrier.next().await.unwrap().unwrap();
+    let _third = llm.generate(sample_generate_request("req-c", 2)).await.unwrap();
+
+    drop((first, second));
+    drop(outputs_tx);
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
     llm.shutdown().await.unwrap();
 }

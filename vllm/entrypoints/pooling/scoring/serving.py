@@ -108,6 +108,7 @@ class ServingScores(PoolingServing):
                 ctx.request.documents,
                 ctx.request.top_n if ctx.request.top_n > 0 else len(final_res_batch),
                 num_prompt_tokens,
+                return_documents=ctx.request.return_documents is not False,
             )
         else:
             raise ValueError(f"Invalid {self.request_id_prefix} request type")
@@ -154,33 +155,35 @@ class ServingScores(PoolingServing):
         documents: ScoreInput | list[ScoreInput],
         top_n: int,
         num_prompt_tokens: int,
+        *,
+        return_documents: bool,
     ) -> JSONResponse:
         if not isinstance(documents, list):
             documents = [documents]
 
-        results: list[RerankResult] = []
-        for idx, final_res in enumerate(final_res_batch):
-            classify_res = ScoringRequestOutput.from_base(final_res)
+        scores = [
+            ScoringRequestOutput.from_base(res).outputs.score for res in final_res_batch
+        ]
+        indices = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
 
-            document = documents[idx]
-            if isinstance(document, str):
-                rerank_document = RerankDocument(text=document)
-            else:
-                rerank_document = RerankDocument(
-                    multi_modal=document.get("content", [])
-                )
+        results: list[RerankResult] = []
+        for idx in indices[:top_n]:
+            rerank_document = None
+            if return_documents:
+                document = documents[idx]
+                if isinstance(document, str):
+                    rerank_document = RerankDocument(text=document)
+                else:
+                    rerank_document = RerankDocument(
+                        multi_modal=document.get("content", [])
+                    )
 
             result = RerankResult(
                 index=idx,
                 document=rerank_document,
-                relevance_score=classify_res.outputs.score,
+                relevance_score=scores[idx],
             )
             results.append(result)
-
-        # sort by relevance, then return the top n if set
-        results.sort(key=lambda x: x.relevance_score, reverse=True)
-        if top_n < len(documents):
-            results = results[:top_n]
 
         response = RerankResponse(
             id=request_id,
@@ -199,7 +202,7 @@ class ServingScores(PoolingServing):
 
     async def flash_late_interaction(self, *args, **kwargs) -> Response:
         ctx = await self._init_ctx(self.io_processor, *args, **kwargs)
-        await self._preprocessing(self.io_processor, ctx)
+        await self._preprocess_request(self.io_processor, ctx)
 
         try:
             # stage 1: encode queries and cache token embeddings on workers.

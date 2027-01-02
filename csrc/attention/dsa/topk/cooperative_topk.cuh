@@ -125,7 +125,7 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* a, uint32_t n) {
   cuda::ptx::mbarrier_init(a, n);
 }
 __device__ __forceinline__ void mbarrier_wait(uint64_t* a, uint32_t p) {
-  while (!cuda::ptx::mbarrier_try_wait_parity(cuda::ptx::sem_relaxed,
+  while (!cuda::ptx::mbarrier_try_wait_parity(cuda::ptx::sem_acquire,
                                               cuda::ptx::scope_cta, a, p));
 }
 __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t* a,
@@ -203,7 +203,6 @@ __device__ void tma_stream_pass(const InT* scores, uint32_t length,
                                 uint32_t thr_bin, int32_t* indices,
                                 uint32_t* phases, SmemType* smem) {
   const auto tx = threadIdx.x;
-  const auto lane = tx % hist4096::kWarpSize;
   const auto ni =
       (length + kSizePerStage - 1) / kSizePerStage;  // total stages needed
   constexpr uint32_t kAlign = kTmaAlign<InT>;
@@ -233,12 +232,9 @@ __device__ void tma_stream_pass(const InT* scores, uint32_t length,
     const auto o = it * kSizePerStage;
     const auto sz = min(kSizePerStage, length - o);
 
-    if (lane == 0) {
-      mbarrier_wait(&smem->barrier[pass][b],
-                    phases[b] & 1);  // wait for the data
-    }
+    mbarrier_wait(&smem->barrier[pass][b],
+                  phases[b] & 1);  // wait for the data
     phases[b]++;  // advances the phase for next time this slot is reused
-    __syncwarp();
 
     for_each_staged_score<kBinBits>(
         smem->score_buffer[b], sz, [&](uint32_t li, uint32_t bn, float sc) {
@@ -258,6 +254,7 @@ __device__ void tma_stream_pass(const InT* scores, uint32_t length,
             atomicAdd(&smem->histogram[bn], 1);
           }
         });
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
     __syncthreads();  // ensures all threads finished processing their buffer
                       // before next TMA load
 
@@ -311,7 +308,6 @@ __device__ void large_topk(const InT* __restrict__ row_input,
                            uint32_t* phases, hist4096::Tie* tie_ws) {
   const auto rank = blockIdx.y;  // this block's position in cluster
   const auto tx = threadIdx.x;
-  const auto lane = tx % hist4096::kWarpSize;
 
   extern __shared__ __align__(128) uint8_t smem_raw[];
   auto* smem = reinterpret_cast<SmemType*>(smem_raw);
@@ -356,12 +352,9 @@ __device__ void large_topk(const InT* __restrict__ row_input,
     for (uint32_t iter = 0; iter < num_iters; iter++) {
       const auto off = iter * kSizePerStage;
       const auto sz = min(kSizePerStage, my_len - off);
-      if (lane == 0) {
-        mbarrier_wait(&smem->barrier[0][iter],
-                      phases[iter] & 1);  // wait for TMA
-      }
+      mbarrier_wait(&smem->barrier[0][iter],
+                    phases[iter] & 1);  // wait for TMA
       phases[iter]++;
-      __syncwarp();
       if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
         for_each_staged_score<kHistBits>(smem->score_buffer[iter], sz,
                                          [&](uint32_t, uint32_t bin, float) {
@@ -526,17 +519,17 @@ __device__ void large_topk(const InT* __restrict__ row_input,
       }
       __syncthreads();
       hist4096::tie_handle<TopK>(smem->tie_buffer, num_ties, s_total_above,
-                                 row_output, smem);
+                                 row_output, s_topk);
     } else {
       // The fast refiner fits one tie per thread; use the extended refiner
       // when the threshold bin exceeds that capacity.
       hist4096::tie_handle_large<TopK, kCoarseTieCapacity>(
-          tie_ws, s_total_equal, s_total_above, row_output, smem);
+          tie_ws, s_total_equal, s_total_above, row_output, s_topk);
     }
   } else {
     // TopK=2048: process directly from tie_ws (GMEM)
     hist4096::tie_handle_large<TopK>(tie_ws, s_total_equal, s_total_above,
-                                     row_output, smem);
+                                     row_output, s_topk);
   }
 }
 
@@ -621,8 +614,9 @@ __device__ void cooperative_topk_body(CooperativeTopKParams<TopK, InT> params) {
     // single-pass staging capacity.
     auto* smem = reinterpret_cast<Smem4<InT>*>(sr);
     if (tx < 2 * kStreamingStagesCS4) {
-      mbarrier_init(&smem->barrier[0][tx],
-                    1);  // init 2×2=4 barriers (2 passes × 2 stages)
+      mbarrier_init(
+          &smem->barrier[tx / kStreamingStagesCS4][tx % kStreamingStagesCS4],
+          1);  // init 2×2=4 barriers (2 passes × 2 stages)
     }
     __syncthreads();
     uint32_t hp[kStreamingStagesCS4] = {0,

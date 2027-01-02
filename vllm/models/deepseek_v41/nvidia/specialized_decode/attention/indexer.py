@@ -5,7 +5,7 @@
 `decode_rows` runs a dense indexer (`SparseAttnIndexer`) on a copy of the
 varlen decode branch of `sparse_attn_indexer`, with two additions:
 
-- Row sharding. The indexer is replicated across the TP ranks. In a uniform
+- Row sharding. The indexer is replicated across the TP ranks. In a
   decode step of at least `ROW_SHARD_MIN_ROWS` rows, each rank scores,
   selects candidates for and top-k's only its contiguous slice of the rows
   (an even number of them, so the last ranks' slices may be short or empty);
@@ -30,13 +30,19 @@ the current stream would otherwise wait for them. `finish_decode_rows`
 scores, selects and gathers once they are ready.
 
 `CandidateOverlap` moves the candidate consumers' candidate expansion and
-sparse MQA-logits schedule onto a side stream.
+sparse MQA-logits schedule onto a side stream, and in a replicated step also
+the candidate source's selection of the candidate blocks, which only the
+consumers read; that selection starts once the token top-k has finished.
+`consume_decode_rows` selects and remaps a candidate consumer's top-k of a
+pure-decode step in one kernel (`sparse_topk_small`).
 
 The row-sharded path issues TP collectives, so its gates read only host state
-that every TP rank shares: the step's row and request counts.
+that every TP rank shares: the step's row count.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -63,6 +69,7 @@ from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
 from vllm.triton_utils import triton
 from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
+    fp8_fp4_paged_sparse_mqa_logits,
     get_paged_mqa_logits_metadata,
     get_paged_sparse_mqa_logits_metadata,
     mqa_logits_mx_inputs,
@@ -82,6 +89,7 @@ from .candidate_topk import (
     supports_cooperative_candidates,
 )
 from .decode_topk_cute import decode_topk, supports_decode_topk
+from .sparse_topk_small import sparse_topk_small, supports_sparse_topk_small
 
 if TYPE_CHECKING:
     from ...ops.cute_dsl import LamportAllGather
@@ -90,32 +98,33 @@ if TYPE_CHECKING:
 # single request's slices save less than the all-gathers cost.
 ROW_SHARD_MIN_ROWS = 12
 
+# Rows per launch of the deferred candidate-block selection. Small, because each
+# CTA holds an SM beside the attention that the token top-k launched early.
+DEFERRED_BLOCKS_MAX_ROWS = 2
 
-def row_shard_rows(num_rows: int, num_requests: int, world_size: int) -> int | None:
+
+def row_shard_rows(num_rows: int, world_size: int) -> int | None:
     """Rows each rank's slice spans in a pure-decode step, or None when the
     step stays replicated. Rank `r` scores rows `[r n, (r + 1) n)`
     clipped to the step's rows.
 
     Slices start on an even row: DeepGEMM's paged MQA logits needs its int32
     `indices` 8-byte aligned. Varlen rows are independent, so a slice may
-    split a request. Steps whose rows are not a multiple of their requests
-    (some capture and profiling runs) stay replicated.
+    split a request.
     """
-    if world_size < 2 or not num_requests or num_rows % num_requests:
-        return None
-    if num_rows < ROW_SHARD_MIN_ROWS:
+    if world_size < 2 or num_rows < ROW_SHARD_MIN_ROWS:
         return None
     rows = -(-num_rows // world_size)
     return rows + rows % 2
 
 
 def row_shard_bounds(
-    num_rows: int, num_requests: int, world_size: int, rank: int
+    num_rows: int, world_size: int, rank: int
 ) -> tuple[int, int] | None:
     """Rows `[start, end)` that `rank` scores in a pure-decode step (an
     empty range for a rank past the last row), or None when the step stays
     replicated."""
-    rows = row_shard_rows(num_rows, num_requests, world_size)
+    rows = row_shard_rows(num_rows, world_size)
     if rows is None:
         return None
     start = min(rank * rows, num_rows)
@@ -190,6 +199,12 @@ class DecodeRowsPlan:
     fast_candidates: bool
     # DeepGEMM's paged MQA-logits schedule of rows ``[start, end)``.
     schedule: torch.Tensor
+    # Set by the step when ``CandidateOverlap.fork`` takes the candidate-block
+    # selection: ``_decode_rows`` then leaves it in ``blocks``, with the
+    # tensors it reads in ``block_reads``, instead of running it.
+    defer_blocks: bool = False
+    blocks: Callable[[], None] | None = None
+    block_reads: tuple[torch.Tensor, ...] = ()
 
 
 def decode_rows(
@@ -228,7 +243,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
         return None
     num_rows = metadata.num_decode_tokens
     tp_group = get_tp_group()
-    shard = row_shard_rows(num_rows, metadata.num_decodes, tp_group.world_size)
+    shard = row_shard_rows(num_rows, tp_group.world_size)
     if shard is not None and any(
         buffer is not None and buffer.shape[0] < tp_group.world_size * shard
         for buffer in (op.topk_indices_buffer, op.candidate_blocks)
@@ -238,9 +253,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
     bounds = (
         None
         if shard is None
-        else row_shard_bounds(
-            num_rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
-        )
+        else row_shard_bounds(num_rows, tp_group.world_size, tp_group.rank_in_group)
     )
     start, end = bounds or (0, num_rows)
     fast_candidates = (
@@ -352,7 +365,20 @@ def _decode_rows(
     if _selects_from_bf16(op, raw, plan.fast_candidates):
         # Straight from the BF16 logits: no upcast.
         if op.candidate_blocks is not None:
-            decode_topk(raw, row_ends, op.candidate_blocks[start:end], block_mode=True)
+            blocks = op.candidate_blocks[start:end]
+            if plan.defer_blocks and plan.shard is None:
+                plan.blocks = partial(
+                    decode_topk,
+                    raw,
+                    row_ends,
+                    blocks,
+                    True,
+                    pdl=False,
+                    max_rows=DEFERRED_BLOCKS_MAX_ROWS,
+                )
+                plan.block_reads = (raw, row_ends)
+            else:
+                decode_topk(raw, row_ends, blocks, block_mode=True)
         decode_topk(raw, row_ends, topk_rows, block_mode=False)
         return
     logits = as_fp32_logits(raw, row_ends)
@@ -442,6 +468,66 @@ def decode_schedule(
     )
 
 
+def _indexer_metadata(
+    op: SparseMQAIndexer,
+) -> DeepseekV41SparseIndexerMetadata | None:
+    attn_metadata = get_forward_context().attn_metadata
+    metadata = (
+        attn_metadata.get(op.k_cache.prefix)
+        if isinstance(attn_metadata, dict)
+        else None
+    )
+    if isinstance(metadata, DeepseekV41SparseIndexerMetadata):
+        return metadata
+    return None
+
+
+def consume_decode_rows(
+    op: SparseMQAIndexer,
+    q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+) -> bool:
+    """The decode branch of `SparseMQAIndexer.forward` for a pure-decode
+    step whose top-k rows the caller has reset, with `sparse_topk_small` in
+    place of DeepSelect and the remap; False, having issued nothing, for any
+    other step."""
+    metadata = _indexer_metadata(op)
+    if metadata is None or metadata.num_prefills > 0 or metadata.sparse_decode is None:
+        return False
+    rows = metadata.sparse_decode
+    num_rows = rows.row_ke.shape[0]
+    sparse_block_kv = metadata.sparse_block_kv
+    num_sparse = rows.sparse_indices.shape[1]
+    if not num_rows or not supports_sparse_topk_small(
+        num_sparse * sparse_block_kv, op.topk_tokens, sparse_block_kv
+    ):
+        return False
+    assert isinstance(q_quant, tuple)
+    if rows.kernel_metadata is None:
+        rows.kernel_metadata = decode_schedule(op, rows, sparse_block_kv)
+    q_values, q_scale = q_quant
+    logits = fp8_fp4_paged_sparse_mqa_logits(
+        (
+            q_values[:num_rows].view(torch.int8).unsqueeze(1),
+            q_scale[:num_rows].unsqueeze(1),
+        ),
+        kv_cache_as_quant_view(op.k_cache.kv_cache, op.head_dim, use_fp4_cache=True),
+        weights[:num_rows],
+        rows.kernel_metadata,
+        num_sparse,
+        sparse_block_kv,
+    )
+    # Paged decode rows start at 0 (``row_ks``): the remap is the table's.
+    sparse_topk_small(
+        logits,
+        rows.end,
+        rows.sparse_indices,
+        sparse_block_kv,
+        op.topk_indices_buffer[:num_rows, : op.topk_tokens],
+    )
+    return True
+
+
 class CandidateOverlap:
     """The candidate consumers' expansion and schedule on a side stream.
 
@@ -456,7 +542,10 @@ class CandidateOverlap:
     The side stream issues no collectives. The fork waits on the main stream,
     so a step's writes to the builder's `sparse_indices` / `end` cannot
     overtake the previous step's reads, and the schedule allocated on
-    `stream` is recorded as used by the main stream.
+    `stream` is recorded as used by the main stream. A fork may also take
+    the selection that writes the candidates (`DecodeRowsPlan.blocks`),
+    which then runs first on `stream`: only the expansion and the consumers'
+    own scoring read the candidates, the latter after their join.
 
     DeepGEMM's schedule kernel keeps a per-stream workspace that it creates on
     first use and refuses to create during a capture, so `warm` runs the
@@ -472,13 +561,8 @@ class CandidateOverlap:
         self._forked = False
 
     def _decode_rows(self) -> tuple[SparseMQARowsMetadata, int] | None:
-        attn_metadata = get_forward_context().attn_metadata
-        metadata = (
-            attn_metadata.get(self.consumer.k_cache.prefix)
-            if isinstance(attn_metadata, dict)
-            else None
-        )
-        if not isinstance(metadata, DeepseekV41SparseIndexerMetadata):
+        metadata = _indexer_metadata(self.consumer)
+        if metadata is None:
             return None
         rows = metadata.sparse_decode
         if rows is None or not rows.row_ke.numel():
@@ -497,23 +581,38 @@ class CandidateOverlap:
         main.wait_stream(self.stream)
         self.warmed = True
 
-    def fork(self) -> None:
-        """Start the expansion; the candidate source calls this right after
-        its indexer has written the candidates."""
+    def can_fork(self) -> bool:
+        """Whether `fork` would start the expansion on `stream` now."""
+        found = self._decode_rows() if self.warmed else None
+        return found is not None and found[0].kernel_metadata is None
+
+    def fork(
+        self,
+        select: Callable[[], None] | None = None,
+        reads: tuple[torch.Tensor, ...] = (),
+    ) -> None:
+        """Start the expansion on `stream`, after the candidate source's
+        indexer. With `select` (only once `can_fork` holds), run it first on
+        `stream`: it writes the candidates and reads `reads`."""
         found = self._decode_rows()
         if found is None or found[0].kernel_metadata is not None:
+            assert select is None
             return
         rows, sparse_block_kv = found
         main = torch.cuda.current_stream()
         self.stream.wait_stream(main)
         try:
             with torch.cuda.stream(self.stream):
+                if select is not None:
+                    select()
                 schedule = decode_schedule(self.consumer, rows, sparse_block_kv)
                 self.done.record()
         except BaseException:
             # Rejoin so that a capture reports this error, not unjoined work.
             main.wait_stream(self.stream)
             raise
+        for tensor in reads:
+            tensor.record_stream(self.stream)
         schedule.record_stream(main)
         rows.kernel_metadata = schedule
         self._forked = True

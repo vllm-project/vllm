@@ -18,10 +18,12 @@ from vllm.config.profiler import (
 )
 from vllm.distributed import stateless_destroy_torch_distributed_process_group
 from vllm.distributed.parallel_state import get_dp_group
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -65,6 +67,19 @@ class LLMEngine:
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         multiprocess_mode: bool = False,
     ) -> None:
+        if (
+            not multiprocess_mode
+            and vllm_config.model_config.checkpoint_prepare_on_startup
+        ):
+            # Only an engine core in its own process prepares at startup.
+            raise ValueError(
+                "checkpoint_prepare_on_startup requires "
+                "VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
+        if resolve_dp_lora_mode(vllm_config.lora_config, vllm_config.parallel_config):
+            raise ValueError(
+                "Data-parallel LoRA for MoE models requires AsyncLLM or vllm serve."
+            )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -75,6 +90,8 @@ class LLMEngine:
             init_tracer("vllm.llm_engine", tracing_endpoint)
 
         self.log_stats = log_stats
+        # Tracing reads the collected stats without enabling stat logging.
+        self.collect_stats = log_stats or tracing_endpoint is not None
 
         parallel_config = vllm_config.parallel_config
         executor_backend = parallel_config.distributed_executor_backend
@@ -105,7 +122,7 @@ class LLMEngine:
         # Converts EngineCoreOutputs --> RequestOutput.
         self.output_processor = OutputProcessor(
             renderer.tokenizer,
-            log_stats=self.log_stats,
+            collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
         )
@@ -120,7 +137,7 @@ class LLMEngine:
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            log_stats=self.log_stats,
+            collect_stats=self.collect_stats,
             renderer=renderer,
         )
         self._profile_session_active = False
@@ -137,7 +154,7 @@ class LLMEngine:
 
         if not multiprocess_mode:
             # for v0 compatibility
-            self.model_executor = self.engine_core.engine_core.model_executor  # type: ignore
+            self.model_executor = self.engine_core.engine_core.model_executor
 
             # Capture the model while reachable so the finalizer can drop the
             # bytecode hooks pinning it (frees GPU memory on engine deletion).
@@ -285,6 +302,18 @@ class LLMEngine:
             )
             prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
 
+        # Surface validation errors synchronously before registering request state.
+        lora_config = self.vllm_config.lora_config
+        if lora_config is not None and request.sampling_params is not None:
+            try:
+                lora_config.validate_prompt_logprobs(request.sampling_params)
+            except VLLMValidationError:
+                if request.mm_features:
+                    self.renderer.queue_mm_cache_invalidations(
+                        [f.mm_hash or f.identifier for f in request.mm_features]
+                    )
+                raise
+
         if request.lora_request is not None:
             self._register_lora(request.lora_request)
         self.input_processor.assign_request_id(request)
@@ -339,13 +368,14 @@ class LLMEngine:
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
             iteration_stats = (
-                IterationStats() if self.log_stats and outputs.outputs else None
+                IterationStats() if self.collect_stats and outputs.outputs else None
             )
             processed_outputs = self.output_processor.process_outputs(
                 outputs.outputs,
                 engine_core_timestamp=outputs.timestamp,
                 iteration_stats=iteration_stats,
                 weight_version=outputs.weight_version,
+                packed_logprobs=outputs.packed_logprobs,
             )
 
             mm_processor_cache = self.renderer.mm_processor_cache
@@ -528,9 +558,16 @@ class LLMEngine:
     def set_weight_version(self, weight_version: str) -> None:
         self.engine_core.set_weight_version(weight_version)
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
+
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self.engine_core.get_weight_version()
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return the current weight update state."""
+        return self.engine_core.get_weight_info()[1]
 
     def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:
         return self.collective_rpc("apply_model", args=(func,))

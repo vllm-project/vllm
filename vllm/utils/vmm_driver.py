@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ctypes bindings for the CUDA (`cuMem*`) and HIP (`hipMem*`) virtual memory
-management APIs, used by `vllm.utils.extensible_tensor.ExtensibleTensor`.
+management APIs, and the XPU equivalents from vllm-xpu-kernels, used by
+`vllm.utils.extensible_tensor.ExtensibleTensor`.
 """
 
 from __future__ import annotations
@@ -12,7 +13,10 @@ import os
 from collections.abc import Iterable
 from contextlib import suppress
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
 
 from vllm.logger import init_logger
 
@@ -196,6 +200,12 @@ class VmmDriver:
         """Make sure a driver context for `device_index` is current."""
         raise NotImplementedError
 
+    def uint8_tensor(
+        self, ptr: int, num_bytes: int, device_index: int
+    ) -> torch.Tensor | None:
+        """Uint8 tensor over mapped memory, or None to wrap it through DLPack."""
+        return None
+
     def _check(self, result: int) -> None:
         if result == _SUCCESS:
             return
@@ -351,6 +361,15 @@ class CudaVmmDriver(VmmDriver):
         )
         return result == _SUCCESS and bool(flag.value)
 
+    def supports_gpudirect_rdma_with_vmm(self, device_index: int) -> bool:
+        """Return whether the device supports GPUDirect RDMA on VMM allocations."""
+        if (capable := self._rdma_capable.get(device_index)) is None:
+            capable = self._device_attribute(
+                _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device_index
+            )
+            self._rdma_capable[device_index] = capable
+        return capable
+
     def _make_alloc_prop(
         self, device_index: int, export_handle_types: int = 0
     ) -> _MemAllocationProp:
@@ -358,12 +377,9 @@ class CudaVmmDriver(VmmDriver):
         # allocator does: without it, KV connectors cannot register the
         # memory with RDMA NICs (ibv_reg_mr fails with EFAULT).
         prop = super()._make_alloc_prop(device_index, export_handle_types)
-        if (capable := self._rdma_capable.get(device_index)) is None:
-            capable = self._device_attribute(
-                _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device_index
-            )
-            self._rdma_capable[device_index] = capable
-        prop.allocFlags.gpuDirectRDMACapable = int(capable)
+        prop.allocFlags.gpuDirectRDMACapable = int(
+            self.supports_gpudirect_rdma_with_vmm(device_index)
+        )
         # UCX's cuda_ipc can only map driver-mapped memory through a FABRIC handle.
         if (fabric := self._fabric_capable.get(device_index)) is None:
             fabric = (
@@ -430,7 +446,7 @@ class CudaVmmDriver(VmmDriver):
         self._check(lib.cuCtxSetCurrent(pctx))
 
 
-class HipVmmDriver(VmmDriver):
+class HipVmmDriver(VmmDriver):  # unref: ignore[unused-class]
     """HIP mirrors the CUDA VMM API with identical signatures, structs and constants."""
 
     dlpack_device_type = 10  # kDLROCM
@@ -505,6 +521,55 @@ class HipVmmDriver(VmmDriver):
             self._check(self._lib.hipSetDevice(device_index))
 
 
+class XpuVmmDriver(VmmDriver):  # unref: ignore[unused-class]
+    """Intel XPU VMM on PyTorch's SYCL context, through vllm-xpu-kernels ops."""
+
+    def __init__(self) -> None:
+        import torch
+        import vllm_xpu_kernels._C  # noqa
+        import vllm_xpu_kernels._xpu_C  # noqa
+
+        self._ops = torch.ops._xpu_C
+
+    def ensure_context(self, device_index: int) -> None:
+        # Every device shares PyTorch's SYCL context, which the ops use.
+        pass
+
+    def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        return self._ops.vmm_granularity(device_index)
+
+    def reserve(self, size: int) -> int:
+        return self._ops.vmm_reserve(size)
+
+    def free_reserved(self, ptr: int, size: int) -> None:
+        self._ops.vmm_free_reserved(ptr, size)
+
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        return self._ops.vmm_create(size, device_index)
+
+    def map(self, ptr: int, size: int, handle: int) -> None:
+        self._ops.vmm_map(ptr, size, handle)
+
+    def set_access(self, ptr: int, size: int, device_index: int) -> None:
+        self._ops.vmm_set_access(ptr, size, device_index)
+
+    def unmap(self, ptr: int, size: int) -> None:
+        self._ops.vmm_unmap(ptr, size)
+
+    def release(self, handle: int) -> None:
+        self._ops.vmm_release(handle)
+
+    def uint8_tensor(self, ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
+        # DLPack cannot be used on XPU: for XPU tensors (DLPack device
+        # type kDLOneAPI), torch.from_dlpack infers the device by querying SYCL
+        # USM pointer metadata, which rejects VMM virtual addresses.
+        return self._ops.vmm_tensor_from_ptr(ptr, num_bytes, device_index)
+
+
 def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -> bool:
     """Whether set-access rejects one of two allocations mapped side by side in
     a reservation, as HIP runtimes before ROCm/rocm-systems#2451 do.
@@ -542,13 +607,20 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
         driver.free_reserved(base, sum(sizes))
 
 
-@cache
 def get_vmm_driver() -> VmmDriver:
-    import torch
+    from vllm.platforms import current_platform
 
-    if torch.version.hip is not None:
-        return HipVmmDriver()
-    return CudaVmmDriver()
+    driver_cls = current_platform.get_vmm_driver_cls()
+    if driver_cls is None:
+        raise RuntimeError("The current platform does not provide a VMM driver.")
+    return _get_vmm_driver(driver_cls)
+
+
+@cache
+def _get_vmm_driver(driver_cls: str) -> VmmDriver:
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    return resolve_obj_by_qualname(driver_cls)()
 
 
 @cache
@@ -558,13 +630,13 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
     Checks library load, entry points, known runtime defects (by probing), and
     one reserve/create/map/set-access/unmap/release round trip of a single
     granule, created with `export_handle_types` (see `VmmDriver.create`).
-    Covers WSL2 and non-CUDA/ROCm builds.
+    Covers WSL2 and platforms without VMM support.
     """
     try:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm device is available"
+            return "no accelerator device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)

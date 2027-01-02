@@ -114,7 +114,7 @@ def _orphaned_full_attention_tail(manager, stub, prompt_len):
     """Produce the state a KV connector leaves behind, which creates a junction.
 
     NIXL reports `num_prompt_tokens - 1` external computed tokens for Mamba
-    models (`nixl/base_scheduler.py::_get_remote_prefill_token_count`), so the
+    models (`nixl/base_scheduler.py::_prefill_stop`), so the
     producer starts past its own tail stop: full attention still registers a
     partial tail the Mamba group has no state for.
     """
@@ -327,14 +327,7 @@ def test_a_junction_past_the_prompt_falls_back_and_registers_nothing():
     running = request.num_computed_tokens
     assert not mamba.req_to_blocks["r"][running // block_size].is_null
     request.shared_prefix_boundary = running
-    assert (
-        mamba._cache_partial_tail_block(
-            request,
-            running,
-            retention_interval=manager.coordinator.retention_interval,
-        )
-        is None
-    )
+    assert mamba._cache_partial_tail_block(request, running) is None
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])

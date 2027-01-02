@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import sys
 import time
 from abc import ABC, abstractmethod
+
+from vllm.v1.kv_offload.base import Locality
 
 
 class BackpressurePolicy(ABC):
@@ -145,18 +148,17 @@ class BackpressureDetector(ABC):
     @abstractmethod
     def reset(self) -> None: ...
 
-    def update(self, submit_time: float, num_bytes: int) -> None:
+    def update(self, elapsed_s: float, num_bytes: int) -> None:
         """Update pressure state from a completed store job.
 
         Args:
-            submit_time: `time.monotonic()` when the job was submitted.
+            elapsed_s: Seconds from the job's submission until it finished.
             num_bytes: Total bytes written (num_blocks * block_size_bytes).
 
         """
         if num_bytes <= 0:
             return
-        elapsed = time.monotonic() - submit_time
-        self.on_store_completed(elapsed, num_bytes)
+        self.on_store_completed(elapsed_s, num_bytes)
 
     def should_store(self, num_blocks: int) -> bool:
         """Check policy and record skip if rejected."""
@@ -167,16 +169,17 @@ class BackpressureDetector(ABC):
 
     @classmethod
     def default_config(
-        cls, tier_type: str, *, locality: str | None = None
+        cls, tier_type: str, *, locality: Locality | None = None
     ) -> dict | None:
         """Return default constructor kwargs for `tier_type`, or None.
 
         Args:
-            tier_type: The tier type string (e.g. `"fs"`, `"obj"`).
-            locality: Optional locality hint from the tier config
-                (`"LOCAL"` or `"REMOTE"`). When `"REMOTE"`, tiers
-                that would normally get local-storage watermarks (e.g.
-                `"fs"`) receive network watermarks instead.
+            tier_type: The tier's backpressure profile (e.g. `"fs"`, `"obj"`),
+                or its configured type if it has no profile.
+            locality: Optional locality hint from the tier config.
+                When `Locality.REMOTE`, tiers that would normally get
+                local-storage watermarks (e.g. `"fs"`) receive network
+                watermarks instead.
 
         """
         return None
@@ -256,9 +259,10 @@ class EMABackpressureDetector(BackpressureDetector):
     _STORAGE_TIER_TYPES = frozenset({"fs", "obj"})
 
     @classmethod
-    def default_config(cls, tier_type: str, *, locality: str | None = None) -> dict:
-        is_remote = locality is not None and locality.upper() == "REMOTE"
-        if is_remote or tier_type in cls._NETWORK_TIER_TYPES:
+    def default_config(
+        cls, tier_type: str, *, locality: Locality | None = None
+    ) -> dict:
+        if locality is Locality.REMOTE or tier_type in cls._NETWORK_TIER_TYPES:
             config: dict = {
                 "high_water_s": cls.NETWORK_HIGH_WATER_S,
                 "low_water_s": cls.NETWORK_LOW_WATER_S,
@@ -284,8 +288,48 @@ class EMABackpressureDetector(BackpressureDetector):
         policy: BackpressurePolicy | None = None,
     ):
         super().__init__(policy=policy)
+        # bool is an int subclass, so it is rejected explicitly.
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+            ("alpha", alpha),
+            ("decay_half_life_s", decay_half_life_s),
+            ("cooldown_s", cooldown_s),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number, got {value!r}")
+            try:
+                float(value)
+            except OverflowError as e:
+                raise ValueError(f"{name} must fit in a float, got {value!r}") from e
+        if type(warmup_completions) is not int:
+            raise ValueError(
+                f"warmup_completions must be an integer, got {warmup_completions!r}"
+            )
+        if warmup_completions < 0:
+            raise ValueError(
+                f"warmup_completions must be >= 0, got {warmup_completions}"
+            )
+        if failure_threshold is not None and type(failure_threshold) is not int:
+            raise ValueError(
+                f"failure_threshold must be an integer, got {failure_threshold!r}"
+            )
         if not (0 < alpha <= 1):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
+        # The comparisons below also reject NaN.
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+        ):
+            if not 0 < value < float("inf"):
+                raise ValueError(f"{name} must be > 0 and finite, got {value}")
+        if not decay_half_life_s > 0:
+            raise ValueError(
+                "decay_half_life_s must be > 0 (use inf to disable decay), "
+                f"got {decay_half_life_s}"
+            )
+        if not 0 <= cooldown_s < float("inf"):
+            raise ValueError(f"cooldown_s must be >= 0 and finite, got {cooldown_s}")
         if low_water_s > high_water_s:
             raise ValueError(
                 f"low_water_s ({low_water_s}) must be <= high_water_s ({high_water_s})"
@@ -333,7 +377,7 @@ class EMABackpressureDetector(BackpressureDetector):
         """
         now = time.monotonic()
         dt = now - self._last_update
-        if dt <= 0 or self._decay_half_life_s <= 0:
+        if dt <= 0:
             return
         self._ema *= 0.5 ** (dt / self._decay_half_life_s)
         self._last_update = now
@@ -377,7 +421,9 @@ class EMABackpressureDetector(BackpressureDetector):
         self._healthy_streak = 0
         if self._consecutive_failures < self._failure_threshold:
             return
-        self._ema = max(self._ema, self._high * self._FAILURE_EMA_FACTOR)
+        self._ema = max(
+            self._ema, min(self._high * self._FAILURE_EMA_FACTOR, sys.float_info.max)
+        )
         self._last_update = time.monotonic()
         self._under_pressure = True
         self._failure_tripped = True

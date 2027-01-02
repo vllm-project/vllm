@@ -67,7 +67,7 @@ async fn prepares_engine_inputs_like_python_processor() {
     let info = test_info(MODEL_TYPE, json!({"model_type": MODEL_TYPE}), tokenizer);
     // 41x2 RGBA PNG.
     let image = MediaContentPart::ImageUrl {
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=".to_string(),
+        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=".to_string().into(),
         detail: None,
         uuid: None,
         max_long_side_pixel: None,
@@ -79,6 +79,7 @@ async fn prepares_engine_inputs_like_python_processor() {
             vec![image.clone(), image],
             &mut tokens,
             ModelDtype::BFloat16,
+            None,
             None,
         )
         .await
@@ -102,8 +103,11 @@ async fn prepares_engine_inputs_like_python_processor() {
                     let values = (key == VISION_GRID_THW_KEY).then(|| {
                         let bytes = tensor.data.as_raw_view().unwrap();
                         bytes
-                            .chunks_exact(8)
-                            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+                            .as_chunks()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(i64::from_ne_bytes)
                             .collect::<Vec<_>>()
                     });
                     let summary = (&elem.field, tensor.dtype, tensor.shape.clone(), values);
@@ -117,6 +121,15 @@ async fn prepares_engine_inputs_like_python_processor() {
         tokens,
         [11, IMAGE_MARKER_ID, PAD, PAD, 12, IMAGE_MARKER_ID, PAD, PAD]
     );
+
+    // The first pixel is fully transparent, so it takes the checkerboard color.
+    let pixels = &features[0].data.as_ref().unwrap()[VISION_PIXELS_KEY];
+    let Some(MmKwargValue::Tensor(pixels)) = &pixels.data else {
+        panic!("{VISION_PIXELS_KEY} is not a tensor");
+    };
+    let checkerboard = half::bf16::from_f32(204.0).to_ne_bytes();
+    assert_eq!(pixels.data.as_raw_view().unwrap()[..2], checkerboard);
+
     expect![[r#"
         [
             (

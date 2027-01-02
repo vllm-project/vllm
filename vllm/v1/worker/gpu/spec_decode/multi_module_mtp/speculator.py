@@ -73,9 +73,8 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             device=self.device,
         )
 
-        self.cudagraph_manager: SpeculatorCudaGraphManager | None = None
-
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
         self.num_cached_tokens[req_index : req_index + 1].zero_()
 
     def load_draft_model(
@@ -120,7 +119,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 1
+                self.vllm_config.uniform_decode_query_len
             ),
         )
 
@@ -129,7 +128,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
-        assert self.cudagraph_manager is not None
+        assert isinstance(self.cudagraph_manager, SpeculatorCudaGraphManager)
         if self.cudagraph_manager.use_breakable_cg:
             num_layers = self.speculative_config.num_mtp_modules()
             self.cudagraph_manager.init_breakable_cg_runner(
@@ -1062,6 +1061,9 @@ def _shift_input_ids_kernel(
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
         input_ids = tl.load(input_ids_ptr + query_start + block, mask=mask)
+        # The shift is in place and the block is spread over several warps:
+        # every load must finish before any warp overwrites its neighbour.
+        tl.debug_barrier()
         tl.store(input_ids_ptr + query_start + block - 1, input_ids, mask=mask)
     draft_token = tl.load(draft_tokens_ptr + req_idx)
     tl.store(input_ids_ptr + last_token_index, draft_token)
@@ -1106,6 +1108,9 @@ def _shift_input_embeds_kernel(
             + dim_block[None, :],
             mask=mask,
         )
+        # Rows r and r - 1 of the tile live in different warps, so wait for
+        # every load before the in-place store into row r - 1.
+        tl.debug_barrier()
         tl.store(
             input_embeds_ptr
             + (query_start + query_block - 1)[:, None] * input_embeds_stride0

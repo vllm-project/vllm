@@ -113,7 +113,6 @@ class PositionEmbedding(nn.Module):
 
     def __init__(self, max_num_patch_per_side: int, hidden_size: int):
         super().__init__()
-        self.max_num_patch_per_side = max_num_patch_per_side
         self.hidden_size = hidden_size
 
         # Create learnable 2D position embeddings (frozen sin-cos)

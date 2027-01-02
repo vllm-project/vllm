@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ import torch
 import vllm.envs as envs
 from vllm import _cpu_ops as ops
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -50,15 +52,20 @@ class LogitsProcRequestState:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class LogitsContext:
-    expanded_idx_mapping: torch.Tensor
-    idx_mapping: torch.Tensor
-    idx_mapping_np: np.ndarray
-    expanded_local_pos: torch.Tensor
-    input_ids: torch.Tensor
-    pos: torch.Tensor
-    seq_lens_upper_bound_np: np.ndarray
+def custom_logits_proc_request_state(rs: CPURequestState) -> Any:
+    # MRv2 `RequestState` stand-in; `.gpu`, `.cpu` and `.np` alias one tensor.
+    def view(t: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(gpu=t, cpu=t, np=t.numpy())
+
+    return SimpleNamespace(
+        device=rs.device,
+        max_num_reqs=rs.max_num_reqs,
+        vocab_size=rs.vocab_size,
+        all_token_ids=view(rs.all_token_ids),
+        prompt_len=view(rs.prompt_len),
+        prefill_len=view(rs.prefill_len),
+        total_len=view(rs.total_len),
+    )
 
 
 class LogitsProcessor(ABC):
@@ -233,14 +240,15 @@ class _CPULogitsProcessor(LogitsProcessor):
                 yield row, req_idx
 
     def _output_tokens(
-        self, req_idx: int, row: int, ctx: LogitsContext
+        self, req_idx: int, row: int, ctx: LogitsContext, max_len: int | None = None
     ) -> torch.Tensor:
         prompt_len = int(self.req_states.prompt_len_np[req_idx])
         total_len = int(self.req_states.total_len[req_idx])
+        start = prompt_len if max_len is None else max(prompt_len, total_len - max_len)
         first_row = row - int(ctx.expanded_local_pos[row])
         return torch.cat(
             (
-                self.req_states.all_token_ids[req_idx, prompt_len:total_len],
+                self.req_states.all_token_ids[req_idx, start:total_len],
                 ctx.input_ids[first_row + 1 : row + 1].to(torch.int32),
             )
         )
@@ -280,6 +288,25 @@ class CPUPenalties(_CPULogitsProcessor):
             return logits
 
         vocab_size = logits.shape[1]
+        if not torch.any(repetition_by_row[active_rows] != 1.0):
+            output_ids = []
+            req_indices_list = req_indices.tolist()
+            for row in active_rows.tolist():
+                req_idx = req_indices_list[row]
+                output_ids.append(
+                    self._output_tokens(req_idx, row, ctx) + row * vocab_size
+                )
+
+            flat_logits = logits.view(-1)
+            output_ids_flat, counts = torch.unique(
+                torch.cat(output_ids).long(), return_counts=True
+            )
+            output_rows = output_ids_flat // vocab_size
+            frequency = frequency_by_row[output_rows]
+            presence = presence_by_row[output_rows]
+            flat_logits[output_ids_flat] -= frequency * counts + presence
+            return logits
+
         prompt_ids = []
         output_ids = []
         req_indices_list = req_indices.tolist()
@@ -315,9 +342,10 @@ class CPUPenalties(_CPULogitsProcessor):
 class CPUBadWords(_CPULogitsProcessor):
     def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState):
         super().__init__(vllm_config, req_states)
-        self.bad_words: list[tuple[tuple[int, ...], ...] | None] = [
+        self.bad_words: list[tuple[tuple[tuple[int, ...], int], ...] | None] = [
             None
         ] * req_states.max_num_reqs
+        self.max_prefix_len = [0] * req_states.max_num_reqs
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         bad_words = sampling_params.bad_words_token_ids
@@ -337,7 +365,8 @@ class CPUBadWords(_CPULogitsProcessor):
                 f"The max is {envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS}."
             )
 
-        self.bad_words[req_idx] = tuple(tuple(word) for word in bad_words)
+        self.bad_words[req_idx] = tuple((tuple(w[:-1]), w[-1]) for w in bad_words)
+        self.max_prefix_len[req_idx] = max(map(len, bad_words)) - 1
         return True
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
@@ -345,11 +374,9 @@ class CPUBadWords(_CPULogitsProcessor):
             bad_words = self.bad_words[req_idx]
             if bad_words is None:
                 continue
-            history = self._output_tokens(req_idx, row, ctx).tolist()
-            for bad_word in bad_words:
-                prefix = bad_word[:-1]
-                if len(prefix) <= len(history) and (
-                    not prefix or history[-len(prefix) :] == list(prefix)
-                ):
-                    logits[row, bad_word[-1]] = -torch.inf
+            max_len = self.max_prefix_len[req_idx]
+            history = tuple(self._output_tokens(req_idx, row, ctx, max_len).tolist())
+            for prefix, token_id in bad_words:
+                if not prefix or history[-len(prefix) :] == prefix:
+                    logits[row, token_id] = -torch.inf
         return logits

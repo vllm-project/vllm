@@ -7,7 +7,6 @@ from typing import Any
 import torch
 
 from vllm.kernels.helion.case_key import CaseKey
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
@@ -24,8 +23,6 @@ import helion
 import helion.language as hl
 
 from vllm.kernels.helion.register import register_kernel
-
-logger = init_logger(__name__)
 
 
 def generate_inputs() -> dict[CaseKey, tuple[Any, ...]]:

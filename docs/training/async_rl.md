@@ -35,11 +35,17 @@ request racing the pause call itself may instead be treated as in-flight, and
 input to an already-open streaming-input session is still accepted. Other pauses,
 such as `sleep`, keep queueing new requests.
 
-The `clear_cache` parameter controls whether to clear the KV cache and prefix cache after pausing.
+The `clear_cache` parameter controls whether to clear the KV cache, prefix cache and encoder cache
+after pausing. With `mode="keep"`, it preempts running requests, which are recomputed with the new
+weights on resume, and keeps the multimodal processor cache, which holds preprocessed inputs rather
+than model outputs and which requests kept across the pause may still read. The pause first waits for
+KV loads in flight from a KV connector. With disaggregated prefill, pause decode instances before
+prefill instances, as a load may wait for a prefill that a paused instance no longer runs.
 
 `clear_cache=True` also resets a configured KV connector's cache. To clear only the local caches,
 pause with `clear_cache=False`, then call
-`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`. Block hashes do not cover
+`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`, which fails while a KV load
+is in flight. `sleep(level=1, mode="keep", reset_connector=False)` waits for it. Block hashes do not cover
 the weights, so keep the connector's cache only if the weights do not change, or give requests a
 `cache_salt` per weight version.
 
@@ -61,7 +67,7 @@ With `VLLM_SERVER_DEV_MODE=1`, the vLLM HTTP server exposes the same functionali
 - `POST /resume` - Resume generation
 - `POST /abort_requests` - Abort in-flight requests without pausing the scheduler (send `{}` to abort all, or `{"request_ids": [...]}`)
 - `POST /update_weight_version` - Set the `weight_version` label without changing weights (send `{"new_version": "v8"}`)
-- `GET /weight_info` - Return the latest committed `weight_version`
+- `GET /weight_info` - Return the latest committed `weight_version` and the weight update `state`
 
 !!! note "Data Parallelism"
     When using data parallelism with vLLM's **internal load balancer** (i.e. `data_parallel_backend="ray"`), pause and resume are handled automatically across all DP ranks -- a single call is sufficient. When using an **external load balancer** (i.e. multiple independent vLLM instances behind a proxy), you must send pause and resume requests to **every** engine instance individually before and after the weight update, and set the weight version on every instance too.
@@ -76,11 +82,13 @@ A typical async RL loop with weight syncing looks like this:
 4. Resume generation -- in-flight requests continue with the new weights
 5. Repeat
 
+A trainer-side weight transfer engine runs steps 2 to 4 inside `send_weights()`, pausing with the init info's `pause_mode` (default `"keep"`). Don't wrap it in your own pause: `send_weights()` resumes generation when it returns.
+
 The key insight is that requests paused with `mode="keep"` will produce tokens from the **old** weights before the pause and tokens from the **new** weights after resume. The `clear_cache` parameter controls whether the KV cache is invalidated during the pause. When `clear_cache=True`, previously cached key-value entries are discarded, so all tokens generated after resume will be computed entirely with the new weights. When `clear_cache=False`, existing KV cache entries are retained, meaning some tokens in context may still reflect the old weights (stale KV cache).
 
 ## Weight Versions in Outputs
 
-To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
+To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). With a trainer-side engine, bind it to the client's `finish_weight_update` before `send_weights()`, as [Weight Checker](weight_updates/weight_checker.md) does for `baseline`. Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
 
 The final output of every sequence then carries `weight_versions`, one span per label over its output-token indexes. A request paused with `mode="keep"` across one update gets two spans:
 
@@ -94,6 +102,8 @@ for span in completion.weight_versions:
 The offsets cover the whole output, so with streamed delta outputs, collect the tokens before slicing. `/inference/v1/generate` returns the same list on each choice; see [Tokens In <> Tokens Out API](../serving/online_serving/token_in_token_out.md#weight-versions).
 
 `/v1/completions` and `/v1/chat/completions` return it on each choice when the request sets `return_weight_versions: true`. The offsets count the choice's output tokens, which `return_token_ids` returns as `token_ids`, and a streamed choice gets the list on its last chunk.
+
+Rust gRPC clients receive the spans automatically in `outputs.finish_info.weight_versions.spans` on the `Generate` response or the final `GenerateStream` message.
 
 An aborted request returns spans over its partial output. If you resubmit that output as part of a new prompt, the new request's spans start again at 0, so shift them by the number of tokens already generated before joining the two lists.
 

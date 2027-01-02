@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Multimodal (text and image in, text out) MoE from Thinking Machines Lab with 594B total and 17B active parameters, up to 1M context, attention residuals, relative-bias attention, short convolutions, and a bundled DSpark speculator."
   date_added: 2026-11-12
-  date_updated: 2026-11-20
+  date_updated: 2026-12-29
   difficulty: intermediate
   tasks:
     - multimodal
@@ -49,8 +49,7 @@ features:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 
-opt_in_features:
-  - tool_calling
+opt_in_features: []
 
 variants:
   default:
@@ -90,6 +89,7 @@ strategy_overrides:
           - "262144"
           - "--max-num-seqs"
           - "256"
+          - "--enable-batch-sharded-sampling"
       # 4x H200: 43.5 GiB KV per GPU. 262144 fits (297K-token cache), but a
       # 255K-token request looped in one of two runs, so cap at 131072.
       hopper:
@@ -98,6 +98,7 @@ strategy_overrides:
           - "131072"
           - "--max-num-seqs"
           - "256"
+          - "--enable-batch-sharded-sampling"
   # Two trays (TP8) serve the full 1M context. --no-numa-bind works around a
   # headless-node startup crash with vLLM's default NUMA binding.
   multi_node_tp:
@@ -166,7 +167,7 @@ guide: |
   adapters need BF16 expert weights; with the NVFP4/MXFP8 experts of this checkpoint, use
   attention-only adapters.
 
-  Tool calling uses the `inkling` tool-call parser (opt-in above). Its parser is unit-tested;
+  Tool calling uses the `inkling` tool-call parser. Its parser is unit-tested;
   no end-to-end tool-calling benchmark has been run yet.
 
   ## Client Usage

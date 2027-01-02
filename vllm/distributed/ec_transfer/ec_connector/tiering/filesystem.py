@@ -75,6 +75,13 @@ class ECFileEntry:
 
 
 @dataclass(frozen=True)
+class _DeferredWrite:
+    cache_key: str
+    sources: tuple[memoryview, ...]
+    file_size_bytes: int
+
+
+@dataclass(frozen=True)
 class ECReadResult:
     """Completion reported for one accepted filesystem read."""
 
@@ -283,6 +290,8 @@ class ECFileSystemTierManager:
         self._pending_delete_bytes = 0
         self._fsync = fsync
         self._executor = executor
+        self._io_failures: Counter[str] = Counter()
+        self._reported_pending = False
         self._temporary_owner = owner
         self._temporary_cleanup = dict(owner.orphaned)
         self._temporary_cleanup_bytes = sum(self._temporary_cleanup.values())
@@ -293,6 +302,7 @@ class ECFileSystemTierManager:
             self._backpressure_detector = EMABackpressureDetector(
                 high_water_s=backpressure.high_water_s,
                 low_water_s=backpressure.low_water_s,
+                failure_threshold=EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD,
             )
         self._accepting = True
         self._shutdown = False
@@ -301,6 +311,7 @@ class ECFileSystemTierManager:
         self._pending_reads: dict[int, ECFileEntry] = {}
         self._pending_writes: dict[int, ECFileEntry] = {}
         self._pending_write_keys: set[str] = set()
+        self._deferred_write: _DeferredWrite | None = None
         self._pending_deletes: dict[int, ECFileEntry] = {}
         self._deleting_keys: set[str] = set()
         self._read_pins: Counter[str] = Counter()
@@ -337,6 +348,31 @@ class ECFileSystemTierManager:
         """Return the executor's current non-blocking pressure snapshot."""
         return self._executor.stats()
 
+    def has_pending_io(self) -> bool:
+        """Return whether any filesystem I/O job is still in flight."""
+        return bool(
+            self._pending_reads
+            or self._pending_writes
+            or self._pending_deletes
+            or self._pending_temporary_deletes
+        )
+
+    def has_pending_metrics(self) -> bool:
+        """Return whether in-flight I/O or unreported metrics need a stats poll."""
+        return (
+            self.has_pending_io() or self._reported_pending or bool(self._io_failures)
+        )
+
+    def take_io_metrics(self) -> tuple[ECFileIOStats | None, Counter[str]]:
+        pending = self.has_pending_io()
+        # Report a final zero snapshot when the queues drain.
+        snapshot = self.io_stats() if pending or self._reported_pending else None
+        self._reported_pending = pending
+        failures = self._io_failures
+        if failures:
+            self._io_failures = Counter()
+        return snapshot, failures
+
     def contains(self, cache_key: str) -> bool:
         """Return an in-memory membership decision without filesystem I/O."""
         if cache_key in self._invalid_keys or cache_key not in self._entries:
@@ -363,7 +399,7 @@ class ECFileSystemTierManager:
             self._evict_to_capacity()
             return False
         key = self._lookup.key(cache_key, file_size_bytes)
-        result = self._lookup.lookup(key, ReqContext(req_id=request_id))
+        result = self._lookup.lookup([key], ReqContext(req_id=request_id))[0]
         if entry is not None:
             # Register the owner so a failed indexed read can be marked MISS.
             # Supersede the pending probe before flush; no file check is queued.
@@ -421,7 +457,7 @@ class ECFileSystemTierManager:
         file_size_bytes: int,
     ) -> bool:
         """Submit a write; publish it in memory only after completion."""
-        if not self._accepting:
+        if not self._accepting or self._deferred_write is not None:
             return False
         if file_size_bytes <= 0:
             raise ValueError("file_size_bytes must be positive")
@@ -442,8 +478,29 @@ class ECFileSystemTierManager:
         ):
             return False
         if not self._evict_to_capacity(file_size_bytes):
-            return False
+            target_bytes = self._capacity_bytes - file_size_bytes
+            if not (
+                self.used_bytes - self._pending_delete_bytes
+                <= target_bytes
+                < self.used_bytes
+            ):
+                return False
+            # Keep one store while eviction frees its space. The caller keeps
+            # the CPU blocks pinned until it receives our write completion.
+            self._deferred_write = _DeferredWrite(
+                cache_key, tuple(sources), file_size_bytes
+            )
+            self._pending_write_keys.add(cache_key)
+            return True
 
+        return self._submit_write(cache_key, sources, file_size_bytes)
+
+    def _submit_write(
+        self,
+        cache_key: str,
+        sources: Sequence[memoryview],
+        file_size_bytes: int,
+    ) -> bool:
         entry_path = get_ec_entry_path(
             self._root_dir,
             self._namespace_digest,
@@ -469,6 +526,39 @@ class ECFileSystemTierManager:
         self._reserved_write_bytes += file_size_bytes
         return True
 
+    def _submit_deferred_write(self) -> None:
+        write = self._deferred_write
+        if write is None:
+            return
+        target_bytes = self._capacity_bytes - write.file_size_bytes
+        if (
+            self.used_bytes - self._pending_delete_bytes
+            <= target_bytes
+            < self.used_bytes
+        ):
+            return
+
+        self._deferred_write = None
+        error = "eviction did not free enough capacity"
+        if self.used_bytes <= target_bytes:
+            try:
+                if self._submit_write(
+                    write.cache_key, write.sources, write.file_size_bytes
+                ):
+                    return
+                error = "executor rejected deferred write"
+            except Exception as exc:
+                error = str(exc)
+        self._pending_write_keys.remove(write.cache_key)
+        self._completed_writes.append(
+            ECWriteResult(
+                cache_key=write.cache_key,
+                success=False,
+                file_size_bytes=write.file_size_bytes,
+                error=error,
+            )
+        )
+
     def poll_completed_reads(self) -> list[ECReadResult]:
         """Drain currently available read completions without blocking."""
         self._collect_executor_completions()
@@ -485,6 +575,9 @@ class ECFileSystemTierManager:
 
     def drain(self) -> None:
         """Wait for accepted I/O and retain its results for later polling."""
+        while self._deferred_write is not None:
+            self._executor.drain()
+            self._collect_executor_completions()
         self._executor.drain()
         self._collect_executor_completions()
         # Write/read completions can enqueue internal eviction deletes.
@@ -506,6 +599,8 @@ class ECFileSystemTierManager:
 
     def _collect_executor_completions(self) -> None:
         for completion in self._executor.poll_completed():
+            if not completion.success:
+                self._io_failures[completion.operation] += 1
             if completion.operation == "read":
                 self._complete_read(completion)
             elif completion.operation == "write":
@@ -529,19 +624,26 @@ class ECFileSystemTierManager:
                 raise RuntimeError(
                     f"unknown filesystem I/O operation: {completion.operation}"
                 )
+        self._submit_deferred_write()
 
     def _complete_read(self, completion: ECFileIOCompletion) -> None:
         indexed_entry = self._pending_reads.pop(completion.job_id)
-        self._read_pins[completion.cache_key] -= 1
-        if self._read_pins[completion.cache_key] == 0:
-            del self._read_pins[completion.cache_key]
-        if not completion.success:
-            current_entry = self._entries.get(completion.cache_key)
-            if current_entry is indexed_entry:
-                self._invalid_keys.add(completion.cache_key)
-                self._entries.move_to_end(completion.cache_key, last=False)
+        key = completion.cache_key
+        self._read_pins[key] -= 1
+        if self._read_pins[key] == 0:
+            del self._read_pins[key]
+        if not completion.success and self._entries.get(key) is indexed_entry:
+            if completion.file_not_found:
+                # A peer may have republished this path since the failed open.
+                # Drop only the stale index entry, without scheduling an unlink.
+                del self._entries[key]
+                self._used_bytes -= indexed_entry.file_size_bytes
+                self._invalid_keys.discard(key)
+            else:
+                self._invalid_keys.add(key)
+                self._entries.move_to_end(key, last=False)
             self._lookup.mark_miss(
-                [self._lookup.key(completion.cache_key, indexed_entry.file_size_bytes)]
+                [self._lookup.key(key, indexed_entry.file_size_bytes)]
             )
         self._completed_reads.append(
             ECReadResult(
@@ -572,6 +674,8 @@ class ECFileSystemTierManager:
                 [self._lookup.key(completion.cache_key, entry.file_size_bytes)]
             )
         else:
+            if self._backpressure_detector is not None:
+                self._backpressure_detector.on_store_failed()
             self._temporary_cleanup[temporary_path] = entry.file_size_bytes
             self._temporary_cleanup_bytes += entry.file_size_bytes
             self._retry_temporary_cleanup()
@@ -658,14 +762,18 @@ class ECFileSystemTierManager:
 
     def _evict_to_capacity(self, required_bytes: int = 0) -> bool:
         target_bytes = self._capacity_bytes - required_bytes
+        evict_target_bytes = (
+            self._capacity_bytes
+            if self._reserved_write_bytes + self._temporary_cleanup_bytes > target_bytes
+            else target_bytes
+        )
         # Pending deletes will free space, but cannot fund a write until confirmed.
-        while (
-            self._invalid_keys - self._deleting_keys
-            or self._used_bytes + self._reserved_write_bytes > target_bytes
-        ):
+        while True:
             needs_capacity = (
-                self._used_bytes + self._reserved_write_bytes > target_bytes
+                self.used_bytes - self._pending_delete_bytes > evict_target_bytes
             )
+            if not (needs_capacity or self._invalid_keys - self._deleting_keys):
+                break
             victim: tuple[str, ECFileEntry] | None = None
             for cache_key, indexed_entry in self._entries.items():
                 if (
