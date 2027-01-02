@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from asyncio import Lock
+import asyncio
 from collections import defaultdict
 from http import HTTPStatus
 
@@ -19,8 +19,9 @@ from vllm.entrypoints.serve.lora.protocol import (
     LoadLoRAAdapterRequest,
     UnloadLoRAAdapterRequest,
 )
-from vllm.exceptions import LoRAAdapterNotFoundError
+from vllm.exceptions import LoRAAdapterNotFoundError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -113,13 +114,21 @@ class OpenAIServingModels:
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}
         self.lora_id_counter = AtomicCounter(0)
+        config = getattr(engine_client, "vllm_config", None)
+        lora_config = getattr(config, "lora_config", None)
+        self._use_static_dp_lora = (
+            config is not None
+            and lora_config is not None
+            and resolve_dp_lora_mode(lora_config, config.parallel_config) is not None
+        )
 
         self.lora_resolvers: list[LoRAResolver] = []
         for lora_resolver_name in LoRAResolverRegistry.get_supported_resolvers():
             self.lora_resolvers.append(
                 LoRAResolverRegistry.get_resolver(lora_resolver_name)
             )
-        self.lora_resolver_lock: dict[str, Lock] = defaultdict(Lock)
+        self.lora_resolver_lock: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._resolver_tasks: set[asyncio.Task] = set()
 
         self.model_config = self.engine_client.model_config
         self.renderer = self.engine_client.renderer
@@ -212,6 +221,8 @@ class OpenAIServingModels:
                             lora_request.lora_name, lora_request.lora_path
                         )
                     )
+                if self._use_static_dp_lora and isinstance(e, VLLMValidationError):
+                    return create_error_response(e)
                 return create_error_response(
                     message=str(e),
                     err_type="InternalServerError",
@@ -252,7 +263,16 @@ class OpenAIServingModels:
             if error_check_ret is not None:
                 return error_check_ret
 
-            # Safe to delete now since we hold the lock
+            if self._use_static_dp_lora:
+                lora_id = self.lora_requests[lora_name].lora_int_id
+                try:
+                    if not await self.engine_client.remove_lora(lora_id):
+                        raise RuntimeError(
+                            f"Failed to unload LoRA adapter '{lora_name}'."
+                        )
+                except Exception as e:
+                    return create_error_response(e)
+
             del self.lora_requests[lora_name]
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
@@ -322,6 +342,16 @@ class OpenAIServingModels:
             ErrorResponse (400) if adapter(s) are found but none load.
 
         """
+        if not self._use_static_dp_lora:
+            return await self._resolve_lora(lora_name)
+
+        # A disconnect must not separate the DP load from its registration.
+        task = asyncio.create_task(self._resolve_lora(lora_name))
+        self._resolver_tasks.add(task)
+        task.add_done_callback(self._resolver_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _resolve_lora(self, lora_name: str) -> LoRARequest | ErrorResponse:
         async with self.lora_resolver_lock[lora_name]:
             # First check if this LoRA is already loaded
             if lora_name in self.lora_requests:
@@ -351,7 +381,7 @@ class OpenAIServingModels:
                             resolver.__class__.__name__,
                         )
                         return lora_request
-                    except BaseException as e:
+                    except Exception as e:
                         logger.warning(
                             "Failed to load LoRA '%s' resolved by %s: %s. "
                             "Trying next resolver.",

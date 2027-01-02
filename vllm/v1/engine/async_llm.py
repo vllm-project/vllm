@@ -219,7 +219,13 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
+        self._dp_lora_manager = create_dp_lora_manager(
+            vllm_config,
+            self.engine_core,
+            self.output_processor.request_states
+            if usage_context == UsageContext.OPENAI_API_SERVER
+            else None,
+        )
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -607,6 +613,9 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
+                # abort() may have removed siblings during the previous send.
+                if not self.output_processor.has_request(child_request.request_id):
+                    continue
                 await self.engine_core.add_request_async(child_request)
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)
@@ -678,7 +687,6 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
-        await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -720,6 +728,9 @@ class AsyncLLM(EngineClient):
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
+                    # The adapter may have been unloaded while waiting for input.
+                    if not any_added and req.lora_request is not None:
+                        await self._dp_lora_manager.ensure_loaded(req.lora_request)
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
             except (asyncio.CancelledError, GeneratorExit):

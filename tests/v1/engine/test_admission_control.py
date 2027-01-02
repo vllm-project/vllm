@@ -484,6 +484,23 @@ async def test_parallel_admission_is_all_or_nothing(first_n: int):
 
 
 @pytest.mark.asyncio
+async def test_abort_stops_parallel_submission():
+    submitted = []
+
+    async def submit(child):
+        submitted.append(child.request_id)
+        if len(submitted) == 1:
+            await llm.abort("parallel")
+
+    llm = _make_request_test_llm(3, submit)
+    request = _make_engine_request("parallel", 3)
+    queue = await llm.add_request("parallel", request, request.params)
+
+    assert submitted == ["0_parallel"]
+    assert (await queue.get()).finished
+
+
+@pytest.mark.asyncio
 async def test_parallel_admission_cancellation_cleans_up_all_children():
     """Cancellation during core submission must release every reserved slot."""
     first_submission_started = asyncio.Event()

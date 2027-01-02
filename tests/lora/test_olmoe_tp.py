@@ -12,7 +12,17 @@ from safetensors.torch import load_file, save_file
 
 import vllm
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.protocol import StreamingInput
+from vllm.entrypoints.openai.models.protocol import BaseModelPath, LoRAModulePath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.lora.protocol import (
+    LoadLoRAAdapterRequest,
+    UnloadLoRAAdapterRequest,
+)
+from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
+from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
 
 from ..utils import multi_gpu_test
@@ -204,6 +214,56 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
+async def _check_dp_lora_unload(engine: AsyncLLM, path: str) -> LoRARequest:
+    models = OpenAIServingModels(
+        engine,
+        [BaseModelPath(name=MODEL_PATH, model_path=MODEL_PATH)],
+        lora_modules=[LoRAModulePath(name=name, path=path) for name in ("a", "b")],
+    )
+    await models.init_static_loras()
+    a, b = models.lora_requests["a"], models.lora_requests["b"]
+
+    # Keep B's session open even if generation finishes before the unload checks.
+    finish_input = asyncio.Event()
+
+    async def inputs():
+        yield StreamingInput(prompt=PROMPTS[0])
+        await finish_input.wait()
+
+    stream = engine.generate(
+        inputs(),
+        vllm.SamplingParams(temperature=0, max_tokens=32, ignore_eos=True),
+        request_id="busy",
+        lora_request=b,
+        data_parallel_rank=1,
+    )
+    last = await anext(stream)
+    assert not last.finished
+    busy = await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name="b"))
+    assert isinstance(busy, ErrorResponse) and busy.error.code == 400
+    assert "in use" in busy.error.message
+
+    removed = await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name="a"))
+    assert isinstance(removed, str)
+    ranks = await engine.engine_core.call_utility_all_async("list_loras")
+    assert [set(ids) for ids in ranks] == [{b.lora_int_id}] * 2
+    with pytest.raises(VLLMValidationError, match="not available"):
+        await engine.add_request(
+            "stale", PROMPTS[0], vllm.SamplingParams(), lora_request=a
+        )
+
+    finish_input.set()
+    async for output in stream:
+        last = output
+    assert last.outputs[0].finish_reason == "length"
+
+    loaded = await models.load_lora_adapter(
+        LoadLoRAAdapterRequest(lora_name="c", lora_path=path)
+    )
+    assert isinstance(loaded, str)
+    return models.lora_requests["c"]
+
+
 async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
@@ -214,10 +274,18 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
             enable_expert_parallel=ep,
-        )
+            max_loras=2 if ep else 1,
+        ),
+        usage_context=UsageContext.OPENAI_API_SERVER
+        if ep
+        else UsageContext.ENGINE_CONTEXT,
     )
     try:
-        lora = LoRARequest("1", 1, lora_path)
+        # Exercise runtime slot reuse with EP and standalone lazy loading without it.
+        if ep:
+            lora = await _check_dp_lora_unload(engine, lora_path)
+        else:
+            lora = LoRARequest("1", 1, lora_path)
         # Rank 0 must apply the adapter even before it receives any requests.
         first_outputs = await _generate_on_rank(engine, "first-use", 1, lora)
         _check(first_outputs, EXPECTED_LORA_OUTPUT)
@@ -234,6 +302,7 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 
 @pytest.mark.parametrize("ep", [False, True])
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, monkeypatch):
     """LoRA must work when the other DP rank is idle or serving base requests."""
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1" if ep else "0")
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))

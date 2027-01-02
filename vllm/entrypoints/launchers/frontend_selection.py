@@ -161,6 +161,14 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
         return f"runner-{facts.runner_type}"
     if facts.supports_transcription:
         return "transcription-model"
+    if (
+        args.enable_lora
+        and args.data_parallel_size > 1
+        and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        and facts.model_config is not None
+        and facts.model_config.is_moe
+    ):
+        return "runtime-moe-dp-lora"
     if any(name.startswith("SAGEMAKER_") for name in os.environ):
         return "sagemaker"
     if plugins := _third_party_plugins(ENDPOINT_PLUGINS_GROUP):
