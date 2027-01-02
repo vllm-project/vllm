@@ -1018,6 +1018,102 @@ def test_autotune_cache_reuses_table_across_non_kernel_launch_settings(
     assert cache_path.is_file()
 
 
+@pytest.mark.parametrize(
+    "compilation",
+    [
+        {"mode": 0},
+        {"cuda_graph_persistence": "auto"},
+        {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2]},
+    ],
+)
+def test_autotune_cache_reuses_table_across_compilation_settings(
+    tmp_path, monkeypatch, compilation
+):
+    """A start with --enable-cuda-graph-persistence, which turns torch.compile
+    off, serves the table a plain start tuned."""
+    from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+    from vllm.platforms import current_platform
+
+    # The flag needs CUDA and sets the start method in the environment.
+    monkeypatch.setattr(type(current_platform), "is_cuda", lambda _: True)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Breakable graphs, the default of some models, turn torch.compile off too.
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
+
+    def config(**kwargs):
+        return VllmConfig(
+            model_config=_autotune_model_config(tmp_path / "model", "minimax"),
+            compilation_config=CompilationConfig(
+                **{"mode": CompilationMode.VLLM_COMPILE, **kwargs}
+            ),
+        )
+
+    plain, changed = config(), config(**compilation)
+    assert plain.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert hash_factors(plain.compile_factors()) != hash_factors(
+        changed.compile_factors()
+    )
+    assert _autotune_cache_hash(changed) == _autotune_cache_hash(plain)
+
+
+@pytest.mark.parametrize("use_mla", [True, False])
+def test_cuda_graph_persistence_serves_the_table_of_a_plain_start(
+    tmp_path, monkeypatch, use_mla
+):
+    """The flag turns the extensible KV cache off, which puts MLA decode back
+    into the key. Its start still finds the table of a start that had it on."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.warmup import kernel_warmup as warmup
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        resolve_rank_flashinfer_autotune_file,
+    )
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    for name in ("get_world_group", "get_tp_group", "get_pp_group"):
+        monkeypatch.setattr(parallel_state, name, lambda: group)
+    monkeypatch.setattr(ModelConfig, "use_mla", use_mla)
+    monkeypatch.setattr(warmup, "use_flashinfer_autotune_v2", lambda runner: False)
+    monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "cache"))
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
+    tuner = SimpleNamespace(get=lambda: None)
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.autotuner", SimpleNamespace(AutoTuner=tuner)
+    )
+    served = []
+
+    def load(path, tuner, group):
+        if path.is_file():
+            served.append(path)
+        return path.is_file()
+
+    monkeypatch.setattr(warmup, "_load_shared_autotune_cache", load)
+
+    def runner(extensible_kv_cache):
+        config = VllmConfig(
+            model_config=_autotune_model_config(tmp_path / "model", "minimax")
+        )
+        config.cache_config.enable_extensible_kv_cache = extensible_kv_cache
+        model = torch.nn.Module()
+        return SimpleNamespace(vllm_config=config, get_model=lambda: model)
+
+    flagged = runner(extensible_kv_cache=False)
+    plain_table = resolve_rank_flashinfer_autotune_file(runner(True))
+    own_table = resolve_rank_flashinfer_autotune_file(flagged)
+    assert (own_table != plain_table) == use_mla
+
+    warmup.load_stored_flashinfer_tactics(flagged)
+    assert served == []
+    plain_table.write_text("{}")
+    warmup.load_stored_flashinfer_tactics(flagged)
+    assert served == [plain_table]
+    # A table of its own, which has MLA decode too, comes first.
+    own_table.write_text("{}")
+    warmup.load_stored_flashinfer_tactics(flagged)
+    assert served == [plain_table, own_table]
+
+
 @pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
 def test_text_only_table_misses_multimodal_encoder_tuning(
     tmp_path, monkeypatch, model_family

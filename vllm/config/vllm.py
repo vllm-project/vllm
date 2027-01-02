@@ -992,6 +992,42 @@ class VllmConfig:
             shapes += [(2 * intermediate // tp, hidden), (hidden, intermediate // tp)]
         return any(shape in table for shape in shapes)
 
+    def _resolve_cuda_graph_persistence(self) -> None:
+        """Turn off what persisted CUDA graphs cannot replay
+        (--cuda-graph-persistence / --enable-cuda-graph-persistence)."""
+        cc = self.compilation_config
+        if cc.cuda_graph_persistence is None:
+            return
+        if cc.cudagraph_mode == CUDAGraphMode.NONE or not current_platform.is_cuda():
+            logger.warning(
+                "CUDA graph persistence is off: it needs CUDA and CUDA graphs."
+            )
+            cc.cuda_graph_persistence = None
+            return
+        # Foundry loads its driver hook through LD_PRELOAD, which only a newly
+        # executed (spawned) process reads.
+        if (
+            envs.is_set("VLLM_WORKER_MULTIPROC_METHOD")
+            and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
+        ):
+            raise ValueError(
+                "CUDA graph persistence requires VLLM_WORKER_MULTIPROC_METHOD=spawn"
+            )
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # A restored graph cannot replay these: torch.compile output is not
+        # archived, the extensible KV cache and custom all-reduce map or
+        # register memory after capture, and FlashInfer autotuning allocates
+        # differently on SAVE and LOAD.
+        cc.mode = CompilationMode.NONE
+        self.cache_config.enable_extensible_kv_cache = False
+        self.parallel_config.disable_custom_all_reduce = True
+        self.kernel_config.enable_flashinfer_autotune = False
+        logger.info(
+            "CUDA graph persistence: torch.compile, the extensible KV cache, "
+            "custom all-reduce and FlashInfer autotuning are off; engine "
+            "processes start with spawn."
+        )
+
     def _maybe_enable_breakable_cudagraph(self) -> bool:
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
@@ -2167,6 +2203,8 @@ class VllmConfig:
                 "This is equivalent to setting -cc.mode=none"
             )
             self.compilation_config.mode = CompilationMode.NONE
+
+        self._resolve_cuda_graph_persistence()
 
         breakable_cudagraph_enabled = self._maybe_enable_breakable_cudagraph()
 
