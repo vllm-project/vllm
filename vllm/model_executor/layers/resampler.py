@@ -150,6 +150,109 @@ def get_2d_sincos_pos_embed(
     return pos_embed
 
 
+def get_1d_sincos_pos_embed_axis(
+    embed_dim: int, num_pos: int, device: torch.types.Device = "cpu"
+) -> torch.Tensor:
+    """Sin/cos table for `num_pos` positions along one grid axis.
+
+    `embed_dim` is the number of channels this axis owns, i.e. half of the
+    model's embedding size. The layout matches the per-axis half of
+    :func:`get_2d_sincos_pos_embed` for ``version=(2, 5)``: the first half of
+    the channels holds the sines and the rest the cosines.
+    """
+    pos = np.arange(num_pos, dtype=np.float32)
+    emb = get_1d_sincos_pos_embed_from_grid(embed_dim, pos, version=(2, 0))
+    return torch.from_numpy(emb).float().to(device)
+
+
+class AxisCached2DPosEmbed(nn.Module):
+    """2-D sin/cos position embeddings for a resampler, cached per axis.
+
+    The table :func:`get_2d_sincos_pos_embed` builds for ``version=(2, 5)`` is
+    separable: the first half of every entry's channels encodes the column
+    index and the second half the row index. Two 1-D tables therefore hold
+    exactly the same values as the full ``(H, W, D)`` table, with storage that
+    grows with ``H + W`` instead of ``H * W``. A wide image followed by a tall
+    one no longer leaves a ``max_h x max_w`` table behind.
+
+    Row and column maxima are tracked independently and the tables only grow,
+    so the block an image needs is always a prefix of both.
+    """
+
+    def __init__(
+        self,
+        embed_dim: int,
+        max_size: tuple[int, int] = (70, 70),
+        device: torch.types.Device = "cpu",
+    ) -> None:
+        super().__init__()
+        assert embed_dim % 2 == 0
+        self.embed_dim = embed_dim
+        self.max_size = (0, 0)
+        # Columns come first: that is the channel order of the dense table.
+        self.register_buffer("pos_embed_col", torch.empty(0), persistent=False)
+        self.register_buffer("pos_embed_row", torch.empty(0), persistent=False)
+        self._set_cache(max_size, device)
+
+    def _set_cache(
+        self, max_size: tuple[int, int], device: torch.types.Device = "cpu"
+    ) -> None:
+        max_h, max_w = max_size
+        self.pos_embed_col = get_1d_sincos_pos_embed_axis(
+            self.embed_dim // 2, max_w, device
+        )
+        self.pos_embed_row = get_1d_sincos_pos_embed_axis(
+            self.embed_dim // 2, max_h, device
+        )
+        self.max_size = (max_h, max_w)
+
+    def adjust(
+        self, tgt_sizes: torch.Tensor, device: torch.types.Device = "cpu"
+    ) -> None:
+        """Grow the cache to cover the tallest and the widest grid."""
+        max_h = int(tgt_sizes[:, 0].max().item())
+        max_w = int(tgt_sizes[:, 1].max().item())
+        new_h = max(max_h, self.max_size[0])
+        new_w = max(max_w, self.max_size[1])
+        if (new_h, new_w) == self.max_size:
+            return
+        if new_w > self.max_size[1]:
+            self.pos_embed_col = get_1d_sincos_pos_embed_axis(
+                self.embed_dim // 2, new_w, device
+            )
+        if new_h > self.max_size[0]:
+            self.pos_embed_row = get_1d_sincos_pos_embed_axis(
+                self.embed_dim // 2, new_h, device
+            )
+        self.max_size = (new_h, new_w)
+
+    def block(
+        self,
+        tgt_h: int | torch.Tensor,
+        tgt_w: int | torch.Tensor,
+        device: torch.types.Device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """The ``(tgt_h, tgt_w, embed_dim)`` block one image needs."""
+        cols = self.pos_embed_col[:tgt_w].unsqueeze(0)  # (1, w, D/2)
+        rows = self.pos_embed_row[:tgt_h].unsqueeze(1)  # (h, 1, D/2)
+        h, w = rows.shape[0], cols.shape[1]
+        block = torch.cat(
+            (cols.expand(h, w, -1), rows.expand(h, w, -1)), dim=-1
+        )  # (h, w, D)
+        return block.to(device=device, dtype=dtype)
+
+    def gather(
+        self,
+        h_idx: torch.Tensor,
+        w_idx: torch.Tensor,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Positions for flattened patch indices, shape ``(..., embed_dim)``."""
+        pos = torch.cat((self.pos_embed_col[w_idx], self.pos_embed_row[h_idx]), dim=-1)
+        return pos if dtype is None else pos.to(dtype)
+
+
 class BaseResampler(nn.Module):
     """A 2D perceiver-resampler network with one cross attention layers by
         (grid_size**2) learnable queries and 2d sincos pos_emb.

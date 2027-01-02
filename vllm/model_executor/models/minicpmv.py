@@ -51,9 +51,9 @@ from vllm.config.multimodal import (
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.resampler import (
+    AxisCached2DPosEmbed,
     BaseResampler,
     Resampler2,
-    get_2d_sincos_pos_embed,
 )
 from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.model_executor.models.minicpm import MiniCPMForCausalLM
@@ -195,31 +195,16 @@ class Resampler2_5(BaseResampler):
             prefix=prefix,
         )
 
-        self.max_size = max_size
-        self._set_2d_pos_cache(self.max_size)
+        self.pos_embed_cache = AxisCached2DPosEmbed(self.embed_dim, max_size)
 
-    def _set_2d_pos_cache(
-        self, max_size: tuple[int, int], device: torch.types.Device = "cpu"
-    ) -> None:
-        pos_embed_arr = get_2d_sincos_pos_embed(
-            self.embed_dim, max_size, version=(2, 5)
-        )
-        pos_embed = torch.from_numpy(pos_embed_arr).float().to(device)
-        self.register_buffer("pos_embed", pos_embed, persistent=False)
+    @property
+    def max_size(self) -> tuple[int, int]:
+        return self.pos_embed_cache.max_size
 
     def _adjust_pos_cache(
         self, tgt_sizes: torch.Tensor, device: torch.types.Device
     ) -> None:
-        max_h = tgt_sizes[:, 0].max().item()
-        max_w = tgt_sizes[:, 1].max().item()
-        assert isinstance(max_h, int) and isinstance(max_w, int)
-
-        if max_h > self.max_size[0] or max_w > self.max_size[1]:
-            self.max_size = (
-                max(max_h, self.max_size[0]),
-                max(max_w, self.max_size[1]),
-            )
-            self._set_2d_pos_cache(self.max_size, device)
+        self.pos_embed_cache.adjust(tgt_sizes, device=device)
 
     def forward(self, x: torch.Tensor, tgt_sizes: torch.Tensor) -> torch.Tensor:
         assert x.shape[0] == tgt_sizes.shape[0]
@@ -248,12 +233,12 @@ class Resampler2_5(BaseResampler):
         h_idx = seq_idx // tgt_w
         w_idx = seq_idx % tgt_w
 
-        h_idx = torch.clamp(h_idx, max=self.pos_embed.shape[0] - 1)
-        w_idx = torch.clamp(w_idx, max=self.pos_embed.shape[1] - 1)
+        h_idx = torch.clamp(h_idx, max=self.max_size[0] - 1)
+        w_idx = torch.clamp(w_idx, max=self.max_size[1] - 1)
 
         key_padding_mask = seq_idx >= patch_len.unsqueeze(1)
 
-        pos_embed = self.pos_embed[h_idx, w_idx].to(dtype)
+        pos_embed = self.pos_embed_cache.gather(h_idx, w_idx, dtype=dtype)
         pos_embed = torch.where(
             key_padding_mask.unsqueeze(-1), torch.zeros_like(pos_embed), pos_embed
         ).permute(1, 0, 2)  # BLD => L * B * D
@@ -413,9 +398,9 @@ class Resampler4_5(Resampler2_5):
                     )  # D
 
             pos_embed_2d.append(
-                self.pos_embed[:tgt_h, :tgt_w, :]
-                .reshape((tgt_h * tgt_w, -1))
-                .to(device=device, dtype=dtype)
+                self.pos_embed_cache.block(
+                    tgt_h, tgt_w, device=device, dtype=dtype
+                ).reshape((tgt_h * tgt_w, -1))
             )  # patches * D
             key_padding_mask[i, patch_len[i] :] = True
 

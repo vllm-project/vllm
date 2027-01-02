@@ -3,7 +3,11 @@
 import pytest
 import torch
 
-from vllm.model_executor.models.minicpmv import MiniCPMV2_6
+from vllm.model_executor.layers.resampler import (
+    AxisCached2DPosEmbed,
+    get_2d_sincos_pos_embed,
+)
+from vllm.model_executor.models.minicpmv import MiniCPMV2_6, Resampler2_5
 from vllm.model_executor.models.minicpmv4_6 import (
     MiniCPMV4_6ForConditionalGeneration,
     _expand_flags,
@@ -189,3 +193,74 @@ class TestPerItemMergerFlags:
 
         # The common case still makes a single encoder call.
         assert calls == ["16x"]
+
+
+def _dense_pos_embed(embed_dim: int, tgt_h: int, tgt_w: int) -> torch.Tensor:
+    dense = get_2d_sincos_pos_embed(embed_dim, (tgt_h, tgt_w), version=(2, 5))
+    return torch.from_numpy(dense).float()
+
+
+def _flat_pos_index(tgt_h: int, tgt_w: int, max_size: tuple[int, int]):
+    """The row/column index tensors Resampler2_5.forward builds for one grid."""
+    patch_len = tgt_h * tgt_w
+    seq_idx = torch.arange(patch_len).unsqueeze(0)
+    h_idx = torch.clamp(seq_idx // tgt_w, max=max_size[0] - 1)
+    w_idx = torch.clamp(seq_idx % tgt_w, max=max_size[1] - 1)
+    return h_idx, w_idx
+
+
+@pytest.mark.parametrize("tgt_h,tgt_w", [(1, 1), (3, 5), (2, 672), (1448, 1)])
+def test_pos_embed_cache_matches_the_dense_table(tgt_h, tgt_w):
+    embed_dim = 64
+    cache = AxisCached2DPosEmbed(embed_dim, max_size=(70, 70))
+    cache.adjust(torch.tensor([[tgt_h, tgt_w]]))
+
+    dense = _dense_pos_embed(embed_dim, tgt_h, tgt_w)
+
+    # The block an image needs, as Resampler4_5.forward reads it.
+    block = cache.block(tgt_h, tgt_w)
+    assert block.shape == (tgt_h, tgt_w, embed_dim)
+    assert torch.equal(block, dense)
+
+    # The flattened positions, as Resampler2_5.forward reads them.
+    h_idx, w_idx = _flat_pos_index(tgt_h, tgt_w, cache.max_size)
+    gathered = cache.gather(h_idx, w_idx)
+    assert gathered.shape == (1, tgt_h * tgt_w, embed_dim)
+    assert torch.equal(gathered, dense[h_idx, w_idx])
+
+
+def test_pos_embed_cache_stays_bounded_across_wide_and_tall_images():
+    embed_dim = 64
+    cache = AxisCached2DPosEmbed(embed_dim, max_size=(70, 70))
+
+    # One wide image, then one tall one: the grids that used to leave a
+    # max_h x max_w x embed_dim table behind.
+    cache.adjust(torch.tensor([[2, 672]]))
+    wide_only = cache.pos_embed_row.numel() + cache.pos_embed_col.numel()
+    cache.adjust(torch.tensor([[1448, 1]]))
+    both = cache.pos_embed_row.numel() + cache.pos_embed_col.numel()
+
+    assert cache.max_size == (1448, 672)
+    assert both == (1448 + 672) * (embed_dim // 2)
+    # Storage follows the axes, not their product.
+    assert both < 1448 * 672 * (embed_dim // 2)
+    assert both < 2 * max(wide_only, 1448 * (embed_dim // 2))
+    assert torch.equal(cache.block(1448, 1), _dense_pos_embed(embed_dim, 1448, 1))
+
+
+def test_resampler_forward_wide_then_tall(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed_dim, num_queries = 64, 2
+    resampler = Resampler2_5(num_queries, embed_dim, 4, kv_dim=embed_dim)
+    resampler.query.data.normal_()
+    resampler.proj.data.normal_(std=0.02)
+
+    for tgt_h, tgt_w in [(2, 672), (1448, 1), (2, 672)]:
+        x = torch.randn(1, tgt_h * tgt_w, embed_dim)
+        out = resampler(x, torch.tensor([[tgt_h, tgt_w]]))
+        assert out.shape == (1, num_queries, embed_dim)
+        assert torch.isfinite(out).all()
+
+    assert resampler.max_size == (1448, 672)
+    assert resampler.pos_embed_cache.pos_embed_row.shape[0] == 1448
+    assert resampler.pos_embed_cache.pos_embed_col.shape[0] == 672
