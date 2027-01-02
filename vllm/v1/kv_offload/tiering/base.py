@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
+from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -181,6 +182,10 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+    # Only applicable to failed jobs: why the job failed, if the tier knows.
+    # The back-pressure detector uses it to decide whether a failed store
+    # counts toward its failure threshold.
+    failure_kind: IOFailureKind = IOFailureKind.UNKNOWN
 
 
 @dataclass(frozen=True)

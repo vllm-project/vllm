@@ -41,6 +41,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     JobKind,
@@ -53,6 +54,7 @@ _BP_WARMUP = EMABackpressureDetector.DEFAULT_WARMUP_COMPLETIONS
 _BP_HIGH_WATER_S = 1000.0
 _BP_LOW_WATER_S = 500.0
 _BP_FAILURE_THRESHOLD = EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD
+_BP_TRANSIENT_IGNORED = EMABackpressureDetector.DEFAULT_TRANSIENT_FAILURES_IGNORED
 
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
@@ -105,6 +107,8 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         # When True, stores complete with success=False, like a tier whose
         # writes are rejected (e.g. ENOSPC on a full filesystem).
         self.fail_stores = False
+        # Kind reported with failed stores; None means the tier doesn't know.
+        self.fail_kind = IOFailureKind.UNKNOWN
         self.num_store_submissions = 0
 
     def lookup(self, keys, req_context):
@@ -119,7 +123,11 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
             for key in job_metadata.keys:
                 self.blocks[key] = True
         self._held_jobs.append(
-            JobResult(job_id=job_metadata.job_id, success=not self.fail_stores)
+            JobResult(
+                job_id=job_metadata.job_id,
+                success=not self.fail_stores,
+                failure_kind=self.fail_kind,
+            )
         )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -778,6 +786,51 @@ class TestBackpressure:
         statuses = [self.primary._policy.get(k) for k in keys]
         assert all(s is not None and s.ref_cnt == 0 for s in statuses)
 
+    def _fail_stores_with(self, fail_kind, num_stores, first_key=920):
+        bp = _ema_detector(self.tier)
+        bp._decay_half_life_s = float("inf")
+        bp._completions = _BP_WARMUP
+        self.tier.fail_stores = True
+        self.tier.fail_kind = fail_kind
+        for i in range(num_stores):
+            self._store_and_complete(to_keys([first_key + i]))
+        return bp
+
+    def test_non_transient_failures_activate_pressure(self, setup):
+        """Failures that aren't transient are throttled after the failure
+        threshold, as before."""
+        bp = self._fail_stores_with(IOFailureKind.UNKNOWN, _BP_FAILURE_THRESHOLD)
+        assert bp.is_under_pressure() is True
+
+    def test_transient_failures_activate_pressure_only_when_lasting(self, setup):
+        """A run of transient failures (e.g. the process ran out of file
+        descriptors) doesn't throttle a healthy tier until it outlasts the
+        tolerated burst; then stores stop failing one by one."""
+        n = _BP_TRANSIENT_IGNORED + _BP_FAILURE_THRESHOLD
+        bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n - 1)
+        assert bp.is_under_pressure() is False
+        assert self.tier.num_store_submissions == n - 1
+        self._store_and_complete(to_keys([999]))
+        assert bp.is_under_pressure() is True
+
+    def test_transient_allowance_restarts_after_a_successful_store(self, setup):
+        n = _BP_TRANSIENT_IGNORED
+        self._fail_stores_with(IOFailureKind.TRANSIENT, n)
+        self.tier.fail_stores = False
+        self._store_and_complete(to_keys([950]))
+        bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n, first_key=960)
+        assert bp.is_under_pressure() is False
+
+    def test_other_failures_do_not_restart_transient_allowance(self, setup):
+        """Transient failures around a failure of another kind still use up
+        one allowance, so a long run of mostly transient failures is
+        throttled."""
+        n = _BP_TRANSIENT_IGNORED - 1
+        self._fail_stores_with(IOFailureKind.TRANSIENT, n)
+        self._fail_stores_with(IOFailureKind.UNKNOWN, 1, first_key=950)
+        bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n, first_key=960)
+        assert bp.is_under_pressure() is True
+
 
 class TestStoreFailures:
     """Detector behaviour for failed stores."""
@@ -817,6 +870,22 @@ class TestStoreFailures:
         self._complete_fast_store(bp)
         for _ in range(_BP_FAILURE_THRESHOLD - 1):
             bp.on_store_failed()
+        assert bp.is_under_pressure() is False
+
+    def test_store_without_bytes_restarts_transient_allowance(self):
+        """A successful store that wrote nothing (every block already
+        present) still resets both failure counts."""
+        bp = self._make_detector()
+        bp._completions = _BP_WARMUP
+        bp._last_update = time.monotonic()
+        n = EMABackpressureDetector.DEFAULT_TRANSIENT_FAILURES_IGNORED
+        for _ in range(n):
+            bp.on_store_failed(IOFailureKind.TRANSIENT)
+        bp.on_store_failed()
+        bp.update(0.001, 0)
+        assert bp._consecutive_failures == 0
+        for _ in range(n):
+            bp.on_store_failed(IOFailureKind.TRANSIENT)
         assert bp.is_under_pressure() is False
 
     def test_failure_pressure_drops_all_stores(self):

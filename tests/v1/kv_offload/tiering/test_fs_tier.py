@@ -50,6 +50,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, JobState
+from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.manager import (
     JobKind,
     TieringTransferJob,
@@ -2084,3 +2085,72 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+class TestFailedJobReporting:
+    """Failed FS-tier jobs report why they failed in
+    `JobResult.failure_kind`, classified from the errno of the OSError that
+    failed the job's task."""
+
+    @staticmethod
+    def _select_io_path(monkeypatch, use_c_ext):
+        import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+        if use_c_ext and not io_mod._HAS_FSIO_C:
+            pytest.skip("fs_io_C extension not built")
+        monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    @staticmethod
+    def _job(job_id, n, is_promotion=False):
+        keys = [key(100 * job_id + i) for i in range(n)]
+        return make_job(job_id, keys, list(range(n)), is_promotion=is_promotion)
+
+    def test_fs_tier_reports_transient_store_failure(self, fs_tier, monkeypatch):
+        import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
+
+        tier, _ = fs_tier
+
+        def out_of_fds(*args, **kwargs):
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(mgr_mod, "batch_store_block", out_of_fds)
+        tier.submit_store(self._job(1, 1))
+        (result,) = drain(tier)
+
+        assert result.success is False
+        assert result.failure_kind is IOFailureKind.TRANSIENT
+
+    @pytest.mark.parametrize("use_c_ext", [True, False])
+    def test_fs_tier_reports_failed_store(
+        self, fs_tier, tmp_path, monkeypatch, use_c_ext
+    ):
+        self._select_io_path(monkeypatch, use_c_ext)
+        tier, _ = fs_tier
+        # A regular file where a parent directory of the block should be:
+        # creating tmp_path/aa/bb fails with ENOTDIR on both I/O paths.
+        # (If aa itself were the block's directory, os.makedirs would raise
+        # EEXIST instead on the Python path.)
+        (tmp_path / "aa").touch()
+        block_path = str(tmp_path / "aa" / "bb" / "block.bin")
+        monkeypatch.setattr(
+            type(tier.file_mapper), "get_file_name", lambda self, k: block_path
+        )
+        tier.submit_store(self._job(1, 1))
+        (result,) = drain(tier)
+
+        assert result.success is False
+        assert result.failure_kind is IOFailureKind.UNKNOWN  # ENOTDIR
+
+    @pytest.mark.parametrize("use_c_ext", [True, False])
+    def test_fs_tier_reports_failed_load(self, fs_tier, monkeypatch, use_c_ext):
+        self._select_io_path(monkeypatch, use_c_ext)
+        tier, _ = fs_tier
+        tier.submit_store(self._job(1, 1))
+        (stored,) = drain(tier)
+        # Nothing was stored under job 2's keys, so the load cannot open them.
+        tier.submit_load(self._job(2, 1, is_promotion=True))
+        (loaded,) = drain(tier)
+
+        assert stored.success is True
+        assert loaded.success is False
+        assert loaded.failure_kind is IOFailureKind.UNKNOWN  # ENOENT

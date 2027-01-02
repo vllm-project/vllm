@@ -1027,7 +1027,7 @@ class TieringOffloadingManager(OffloadingManager):
                 finished_at = time.monotonic()
             detector.update(finished_at - tj.submit_time, num_bytes)
         else:
-            detector.on_store_failed()
+            detector.on_store_failed(completed_job.failure_kind)
         if detector.is_under_pressure() != was_under_pressure:
             tier_idx = self._tier_index[tier]
             logger.info(
