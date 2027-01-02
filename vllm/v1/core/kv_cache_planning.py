@@ -32,6 +32,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.layout import (
+    create_hisparse_layout,
     get_hisparse_host_pool_bytes,
     get_hisparse_kv_cache_config,
     get_hisparse_kv_cache_groups,
@@ -1394,8 +1395,26 @@ def plan_kv_cache(
             builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks)
         )
 
+    if (
+        vllm_config.attention_config.hisparse_config is not None
+        and parallel_config.pipeline_parallel_size > 1
+    ):
+        # host_pool_gib budgets the whole replica, so size the host pool from
+        # every stage's layers; each stage then pins only its own layers' share.
+        host_budget = get_hisparse_host_pool_bytes(vllm_config)
+        host_num_blocks = create_hisparse_layout(
+            vllm_config, global_kv_cache_groups, host_budget
+        ).host_num_blocks
+        stage_configs = [
+            get_hisparse_kv_cache_config(
+                vllm_config, groups, num_blocks, host_budget, host_num_blocks
+            )
+            for groups in groups_per_stage
+        ]
+
     cache_config = vllm_config.cache_config
-    # HiSparse sizes its host pool when it places it, and rejects PP.
+    # HiSparse sizes its host pool when it places it; with PP every stage
+    # shares the count sized above, so any stage describes the host pool.
     host_pool = stage_configs[0]
     scheduler_config = KVCacheConfig(
         num_blocks=num_blocks,
