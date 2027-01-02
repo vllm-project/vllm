@@ -1739,7 +1739,7 @@ def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     ],
 )
 def test_padded_windowed_draft_promoted_when_full_allocation_dominates(
-    caplog_vllm, max_model_len, pp_size, expect_promoted
+    monkeypatch, caplog_vllm, max_model_len, pp_size, expect_promoted
 ):
     """A 1-layer sliding-window EAGLE-3 drafter next to a 36-layer full-attention
     target (Qwen3-8B shape) gets padded with 35 dummy layers if kept in its own
@@ -1749,6 +1749,9 @@ def test_padded_windowed_draft_promoted_when_full_allocation_dominates(
     the crossover."""
     from tests.config_utils import create_test_vllm_config
     from vllm.config import ParallelConfig
+
+    if pp_size > 1:
+        monkeypatch.setattr(current_platform, "device_count", lambda: pp_size)
 
     spec = new_kv_cache_spec(
         block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
