@@ -42,8 +42,12 @@ def row_stride_ok(a: torch.Tensor, config: SkinnyGemmConfig) -> bool:
 
 class ShapeDynamicSkinnyGemm:
     def __init__(self) -> None:
-        self._compiled: dict[tuple[torch.dtype, SkinnyGemmConfig, bool], Any] = {}
-        self._warmup_configs: set[tuple[torch.dtype, SkinnyGemmConfig, bool]] = set()
+        self._compiled: dict[
+            tuple[torch.dtype, torch.dtype, SkinnyGemmConfig, bool], Any
+        ] = {}
+        self._warmup_configs: set[
+            tuple[torch.dtype, torch.dtype, SkinnyGemmConfig, bool]
+        ] = set()
         self._warmup_registered = False
 
     @staticmethod
@@ -96,9 +100,15 @@ class ShapeDynamicSkinnyGemm:
 
     @staticmethod
     def _cutlass_dtype(dtype: torch.dtype):
-        from cutlass import BFloat16, Float16
+        from cutlass import BFloat16, Float16, Float32
 
-        return BFloat16 if dtype == torch.bfloat16 else Float16
+        if dtype == torch.bfloat16:
+            return BFloat16
+        if dtype == torch.float16:
+            return Float16
+        if dtype == torch.float32:
+            return Float32
+        raise ValueError(f"Unsupported dtype: {dtype}")
 
     @staticmethod
     def _stream():
@@ -119,6 +129,7 @@ class ShapeDynamicSkinnyGemm:
         dtype: torch.dtype,
         config: SkinnyGemmConfig,
         has_residual: bool,
+        out_dtype: torch.dtype | None = None,
     ) -> None:
         import cutlass.cute as cute
         from quack.compile_utils import make_fake_tensor
@@ -127,7 +138,9 @@ class ShapeDynamicSkinnyGemm:
 
         from ._skinny_gemm import CuteSkinnyGemm
 
+        resolved_out_dtype = dtype if out_dtype is None else out_dtype
         element_type = self._cutlass_dtype(dtype)
+        output_type = self._cutlass_dtype(resolved_out_dtype)
         n = cute.sym_int(divisibility=config.outputs_per_block)
         k = (
             config.static_k
@@ -144,8 +157,11 @@ class ShapeDynamicSkinnyGemm:
             (n, k),
             divisibility=config.vector_width,
         )
-        c = make_fake_tensor(element_type, (config.num_rows, n), divisibility=1)
-        residual = make_fake_tensor(element_type, (config.num_rows, n), divisibility=1)
+        c = make_fake_tensor(output_type, (config.num_rows, n), divisibility=1)
+        # When has_residual is False, the runtime passes `output` as a dummy
+        # residual tensor, so its fake dtype must match `output_type`.
+        residual_type = element_type if has_residual else output_type
+        residual = make_fake_tensor(residual_type, (config.num_rows, n), divisibility=1)
         kernel = CuteSkinnyGemm(
             element_type=element_type,
             num_rows=config.num_rows,
@@ -157,15 +173,18 @@ class ShapeDynamicSkinnyGemm:
             use_pdl=self._use_pdl(),
             use_elect_one=current_platform.has_device_capability(90),
             static_k=config.static_k,
+            output_type=output_type,
         )
-        self._compiled[(dtype, config, has_residual)] = cute.compile(
-            kernel,
-            a,
-            b,
-            residual,
-            c,
-            self._stream(),
-            options="--enable-tvm-ffi --ptxas-options -maxrregcount=64",
+        self._compiled[(dtype, resolved_out_dtype, config, has_residual)] = (
+            cute.compile(
+                kernel,
+                a,
+                b,
+                residual,
+                c,
+                self._stream(),
+                options="--enable-tvm-ffi --ptxas-options -maxrregcount=64",
+            )
         )
 
     def request_warmup_configs(
@@ -174,9 +193,13 @@ class ShapeDynamicSkinnyGemm:
         configs: Iterable[SkinnyGemmConfig],
         *,
         has_residual: bool = False,
+        out_dtype: torch.dtype | None = None,
     ) -> None:
         """Request compilation of explicit measured configs before capture."""
-        self._warmup_configs.update((dtype, config, has_residual) for config in configs)
+        resolved_out_dtype = dtype if out_dtype is None else out_dtype
+        self._warmup_configs.update(
+            (dtype, resolved_out_dtype, config, has_residual) for config in configs
+        )
         if self._warmup_registered:
             return
         from vllm.model_executor.warmup.cutedsl_warmup import (
@@ -194,21 +217,34 @@ class ShapeDynamicSkinnyGemm:
                 name=(
                     "shape-dynamic skinny GEMM with residual"
                     if has_residual
-                    else "shape-dynamic skinny GEMM"
+                    else (
+                        "shape-dynamic skinny GEMM (fp32 out)"
+                        if out_dtype == torch.float32
+                        else "shape-dynamic skinny GEMM"
+                    )
                 ),
-                key=("shape-dynamic-skinny-gemm", dtype, config, has_residual),
-                compile=partial(self._compile, dtype, config, has_residual),
+                key=(
+                    "shape-dynamic-skinny-gemm",
+                    dtype,
+                    out_dtype,
+                    config,
+                    has_residual,
+                ),
+                compile=partial(
+                    self._compile, dtype, config, has_residual, out_dtype=out_dtype
+                ),
             )
-            for dtype, config, has_residual in sorted(
+            for dtype, out_dtype, config, has_residual in sorted(
                 self._warmup_configs,
                 key=lambda item: (
                     str(item[0]),
-                    item[1].num_rows,
-                    item[1].block_size,
-                    item[1].outputs_per_block,
-                    item[1].k_unroll,
-                    item[1].vector_width,
-                    item[2],
+                    str(item[1]),
+                    item[2].num_rows,
+                    item[2].block_size,
+                    item[2].outputs_per_block,
+                    item[2].k_unroll,
+                    item[2].vector_width,
+                    item[3],
                 ),
             )
         )
@@ -219,11 +255,15 @@ class ShapeDynamicSkinnyGemm:
         b: torch.Tensor,
         config: SkinnyGemmConfig | None = None,
         residual: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         if a.dim() != 2 or b.dim() != 2:
             raise ValueError("a and b must be 2D tensors")
         if a.dtype not in (torch.bfloat16, torch.float16) or b.dtype != a.dtype:
             raise ValueError("a and b must have the same BF16 or FP16 dtype")
+        resolved_out_dtype = a.dtype if out_dtype is None else out_dtype
+        if resolved_out_dtype not in (a.dtype, torch.float32):
+            raise ValueError("out_dtype must match input dtype or be torch.float32")
         if not a.is_cuda or not b.is_cuda or a.device != b.device:
             raise ValueError("a and b must be CUDA tensors on the same device")
         if not b.is_contiguous():
@@ -256,10 +296,12 @@ class ShapeDynamicSkinnyGemm:
         if not row_stride_ok(a, config):
             raise ValueError("a must be row-major with vector_width-aligned rows")
         has_residual = residual is not None
-        cache_key = (a.dtype, config, has_residual)
+        cache_key = (a.dtype, resolved_out_dtype, config, has_residual)
         if cache_key not in self._compiled:
-            self._compile(a.dtype, config, has_residual)
-        output = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
+            self._compile(a.dtype, config, has_residual, out_dtype=resolved_out_dtype)
+        output = torch.empty(
+            (a.shape[0], b.shape[0]), dtype=resolved_out_dtype, device=a.device
+        )
         residual_arg = output if residual is None else residual
         self._compiled[cache_key](a, b, residual_arg, output, self._stream())
         return output

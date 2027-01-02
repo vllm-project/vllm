@@ -1336,6 +1336,73 @@ def test_maybe_use_skinny_gemm(
     assert getattr(layer, "use_skinny_gemm", False) is expected
 
 
+@pytest.mark.parametrize(
+    "num_tokens,static_k",
+    [(1, None), (1, 3072), (4, 3072)],
+)
+def test_skinny_gemm_fp32_output_cuda_graph(
+    num_tokens: int, static_k: int | None
+) -> None:
+    """CuTe-DSL skinny GEMM supports FP32 output (used by head_dtype=float32)."""
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
+        shape_dynamic_skinny_gemm,
+    )
+
+    if not torch.cuda.is_available() or not shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CUDA + CuTe-DSL required")
+
+    torch.manual_seed(0)
+    n, k = 128, 3072
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda") * 0.1
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+    config = SkinnyGemmConfig(
+        num_tokens,
+        256 if num_tokens == 1 else 128,
+        1,
+        k_unroll=2 if static_k is None else 1,
+        vector_width=4 if num_tokens == 1 else 8,
+        static_k=static_k,
+    )
+
+    out = shape_dynamic_skinny_gemm(x, weight, config, out_dtype=torch.float32)
+    assert out.dtype == torch.float32
+    ref = torch.mm(x, weight.t(), out_dtype=torch.float32)
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
+
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_out = shape_dynamic_skinny_gemm(x, weight, config, out_dtype=torch.float32)
+    x.normal_(std=0.1)
+    graph.replay()
+    torch.accelerator.synchronize()
+
+    ref_after = torch.mm(x, weight.t(), out_dtype=torch.float32)
+    assert cg_out.dtype == torch.float32
+    torch.testing.assert_close(cg_out, ref_after, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3, 4])
+def test_cuda_skinny_unquantized_gemm_fp32_op(num_tokens: int) -> None:
+    """vllm::cuda_skinny_unquantized_gemm handles planned & fallback M for FP32 out."""
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
+        shape_dynamic_skinny_gemm,
+    )
+
+    if not torch.cuda.is_available() or not shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CUDA + CuTe-DSL required")
+
+    torch.manual_seed(1)
+    n, k = 96, 3072
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda") * 0.1
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+
+    out = torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight, torch.float32)
+    ref = torch.mm(x, weight.t(), out_dtype=torch.float32)
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
+
+
 def test_glm52_q_b_nonpacked_single_row_falls_back() -> None:
     _require_sm103_and_cute()
     spec = glm52_gemm.GLM52_Q_B_PROJECTION

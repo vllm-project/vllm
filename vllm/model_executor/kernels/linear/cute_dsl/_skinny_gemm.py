@@ -15,11 +15,11 @@ class CuteSkinnyGemm:
     """Shape-dynamic low-latency GEMM for small token counts.
 
     Computes `C[M, N] = A[M, K] @ B[N, K].T + residual` with BF16 or FP16
-    inputs, FP32 accumulators, and an output matching the input dtype. The
-    residual term is optional and is added before the output conversion. N and
-    K are runtime values unless the configuration specializes K at compile
-    time. The tiny M dimension is fully unrolled alongside a small set of
-    tuning parameters.
+    inputs, FP32 accumulators, and an output matching either the input dtype or
+    FP32. The residual term is optional and is added before the output
+    conversion. N and K are runtime values unless the configuration specializes
+    K at compile time. The tiny M dimension is fully unrolled alongside a small
+    set of tuning parameters.
     """
 
     def __init__(
@@ -35,6 +35,7 @@ class CuteSkinnyGemm:
         use_pdl: bool = False,
         use_elect_one: bool = True,
         static_k: int | None = None,
+        output_type=None,
     ) -> None:
         if block_size % cute.arch.WARP_SIZE != 0:
             raise ValueError("block_size must be a multiple of the warp size")
@@ -43,7 +44,11 @@ class CuteSkinnyGemm:
             static_k % k_tile_size or static_k < _PREFETCH_TILES * k_tile_size
         ):
             raise ValueError("static K must contain at least two complete tiles")
+        resolved_output_type = element_type if output_type is None else output_type
+        if resolved_output_type not in (element_type, cutlass.Float32):
+            raise ValueError("output_type must match element_type or be Float32")
         self.element_type = element_type
+        self.output_type = resolved_output_type
         self.num_rows = num_rows
         self.block_size = block_size
         self.outputs_per_block = outputs_per_block
@@ -255,7 +260,10 @@ class CuteSkinnyGemm:
                     )
                     if const_expr(self.has_residual):
                         total += gResidual[mi, n_idx].to(cutlass.Float32)
-                    gC[mi, n_idx] = cutlass.Float32(total).to(self.element_type)
+                    if const_expr(self.output_type == cutlass.Float32):
+                        gC[mi, n_idx] = cutlass.Float32(total)
+                    else:
+                        gC[mi, n_idx] = cutlass.Float32(total).to(self.output_type)
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
