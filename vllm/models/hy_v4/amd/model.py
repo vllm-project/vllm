@@ -356,7 +356,6 @@ class HYV4Model(nn.Module):
                     ["hidden_states"],
                     config.hc_mult * config.hidden_size,
                     self.pp_buffers,
-                    sequence_parallel=self.ihc_sequence_parallel,
                 )
             )
         else:
@@ -461,9 +460,6 @@ class HYV4Model(nn.Module):
             # prepare_input, and residual is unused.
             residual = None if self.enable_ihc else intermediate_tensors["residual"]
             copy_pp_buffers(intermediate_tensors, self.pp_buffers)
-            if self.ihc_sequence_parallel and not use_ihc_sequence_parallel:
-                # PP always transfers shards, even when this step runs replicated.
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self.start_layer < self.end_layer:
             set_token_rope(
@@ -472,14 +468,12 @@ class HYV4Model(nn.Module):
                 hidden_states,
             )
 
-        if use_ihc_sequence_parallel and get_pp_group().is_first_rank:
+        if use_ihc_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
-            if self.ihc_sequence_parallel and not use_ihc_sequence_parallel:
-                hidden_states = sp_shard(hidden_states)
             buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             if self.enable_ihc:
                 # hidden_states is [num_tokens, hc, h]; flatten the channel dim

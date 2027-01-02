@@ -6,7 +6,9 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 
 
-def ihc_sequence_parallel_enabled(vllm_config: VllmConfig, supported: bool) -> bool:
+def ihc_sequence_parallel_enabled(
+    vllm_config: VllmConfig, supported: bool, supports_pp: bool = False
+) -> bool:
     """Whether the iHC rows may be sharded across TP ranks."""
     parallel_config = vllm_config.parallel_config
     speculative_config = vllm_config.speculative_config
@@ -15,6 +17,7 @@ def ihc_sequence_parallel_enabled(vllm_config: VllmConfig, supported: bool) -> b
         and supported
         and parallel_config.tensor_parallel_size > 1
         and parallel_config.data_parallel_size == 1
+        and (parallel_config.pipeline_parallel_size == 1 or supports_pp)
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
         and parallel_config.all2all_backend != "passthrough"

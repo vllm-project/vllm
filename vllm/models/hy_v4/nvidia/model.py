@@ -369,7 +369,7 @@ class HYV4Model(nn.Module):
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
         self.ihc_sequence_parallel = ihc_sequence_parallel_enabled(
-            vllm_config, self.supports_ihc_sequence_parallel
+            vllm_config, self.supports_ihc_sequence_parallel, supports_pp=True
         )
 
         # The DFly drafter on the last stage embeds through the target table.
