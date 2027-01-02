@@ -1023,3 +1023,26 @@ class TestBareAndMalformedOpeners:
 
         assert result.tools_called is True
         assert result.tool_calls[0].function.name == "set_status"
+
+
+class TestParseToolCallsUtilsNames:
+    """Offline ``gemma4_utils.parse_tool_calls`` name handling."""
+
+    @pytest.mark.parametrize(
+        "name", ["get-weather", "weather.get", "ping", "ns.sub-tool_v2"]
+    )
+    def test_standard_format_hyphenated_and_dotted_names(self, name):
+        from vllm.tool_parsers.gemma4_utils import parse_tool_calls
+
+        text = f"<|tool_call>call:{name}{{city:<|\"|>NYC<|\"|>}}<tool_call|>"
+        result = parse_tool_calls(text, strict=True)
+        assert [call["name"] for call in result] == [name]
+        assert result[0]["arguments"] == {"city": "NYC"}
+
+    @pytest.mark.parametrize("name", ["get-weather", "weather.get"])
+    def test_fallback_format_hyphenated_and_dotted_names(self, name):
+        from vllm.tool_parsers.gemma4_utils import parse_tool_calls
+
+        text = f"call:{name}{{city:<|\"|>NYC<|\"|>}}"
+        result = parse_tool_calls(text)
+        assert [call["name"] for call in result] == [name]
