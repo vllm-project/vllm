@@ -4,7 +4,7 @@
 
 from collections.abc import Callable
 from enum import Enum, EnumMeta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -421,18 +421,15 @@ def register_backend(
         else:
             backend = AttentionBackendEnum.register(backend, class_path or "")
 
+    # The two dicts are keyed by different enums; is_mamba picks the matching one.
+    overrides: dict[Any, str] = _MAMBA_ATTN_OVERRIDES if is_mamba else _ATTN_OVERRIDES
+
     def decorator(cls: type) -> type:
-        if is_mamba:
-            _MAMBA_ATTN_OVERRIDES[backend] = f"{cls.__module__}.{cls.__qualname__}"  # type: ignore[index]
-        else:
-            _ATTN_OVERRIDES[backend] = f"{cls.__module__}.{cls.__qualname__}"  # type: ignore[index]
+        overrides[backend] = f"{cls.__module__}.{cls.__qualname__}"
         return cls
 
     if class_path is not None:
-        if is_mamba:
-            _MAMBA_ATTN_OVERRIDES[backend] = class_path  # type: ignore[index]
-        else:
-            _ATTN_OVERRIDES[backend] = class_path  # type: ignore[index]
+        overrides[backend] = class_path
         return lambda x: x
 
     return decorator
