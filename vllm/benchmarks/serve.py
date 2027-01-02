@@ -1914,7 +1914,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "Otherwise, the request intervals follow a gamma distribution. "
         "A lower burstiness value (0 < burstiness < 1) results in more "
         "bursty requests. A higher burstiness value (burstiness > 1) "
-        "results in a more uniform arrival of requests.",
+        "results in a more uniform arrival of requests. "
+        "Use inf for fixed intervals. Saved JSON records this as the string 'inf'.",
     )
     parser.add_argument(
         "--probe-request-rate",
@@ -2630,7 +2631,10 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             # Append a newline.
             if args.append_result and outfile.tell() != 0:
                 outfile.write("\n")
-            json.dump(result_json, outfile)
+            saved_result = result_json
+            if result_json["burstiness"] == float("inf"):
+                saved_result = {**result_json, "burstiness": "inf"}
+            json.dump(saved_result, outfile)
         save_to_pytorch_benchmark_format(args, result_json, file_name)
 
     return result_json

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import subprocess
 import tempfile
 import time
@@ -148,7 +149,8 @@ def ssl_server():
 
 
 @pytest.mark.benchmark
-def test_bench_serve(server):
+def test_bench_serve(server, tmp_path):
+    result_file = tmp_path / "result.json"
     # Test default model detection and input/output len
     command = [
         "vllm",
@@ -164,12 +166,21 @@ def test_bench_serve(server):
         "4",
         "--num-prompts",
         "5",
+        "--request-rate",
+        "5",
+        "--burstiness",
+        "inf",
+        "--save-result",
+        "--result-filename",
+        str(result_file),
     ]
     result = subprocess.run(command, capture_output=True, text=True)
     print(result.stdout)
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    saved = json.loads(result_file.read_text(), parse_constant=pytest.fail)
+    assert saved["burstiness"] == "inf"
 
 
 @pytest.mark.benchmark
