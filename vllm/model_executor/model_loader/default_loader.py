@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization.torchao import torchao_version_at_l
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
-    compute_local_expert_ids,
+    local_expert_ids_from_expert_maps,
 )
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
@@ -489,6 +489,19 @@ class DefaultModelLoader(BaseModelLoader):
         num_experts = model_config.get_num_experts()
         if num_experts <= 0:
             return
+        # The ids come from the config: require one MoE per layer with that
+        # many experts (not e.g. Ernie 4.5-VL's text + vision MoEs).
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        moes = [m for m in model.modules() if isinstance(m, RoutedExperts)]
+        parents = [m.layer_name.rpartition(".")[0] for m in moes]
+        if (
+            not moes
+            or len(set(parents)) < len(parents)
+            or any(m.moe_config.num_logical_experts != num_experts for m in moes)
+        ):
+            logger.warning_once("EP weight filter disabled: MoE layout differs.")
+            return
 
         # EP size/rank computation mirrors FusedMoEParallelConfig.make():
         #   ep_size = dp_size * pcp_size * tp_size (flattened)
@@ -546,12 +559,16 @@ class DefaultModelLoader(BaseModelLoader):
                 ep_rank,
             )
         else:
-            self.local_expert_ids = compute_local_expert_ids(
-                num_experts,
-                ep_size,
-                ep_rank,
-                placement=parallel_config.expert_placement_strategy,
-            )
+            # The layers' own maps: a requested round_robin placement can fall
+            # back to linear, so the config alone does not say which experts
+            # a rank holds.
+            try:
+                self.local_expert_ids = local_expert_ids_from_expert_maps(
+                    (m.expert_map_manager.expert_map for m in moes), num_experts
+                )
+            except ValueError as e:
+                logger.warning_once("EP weight filter disabled: %s.", e)
+                return
         if self.local_expert_ids is not None:
             logger.info_once(
                 "EP weight filter: ep_size=%d, ep_rank=%d, loading %d/%d experts",

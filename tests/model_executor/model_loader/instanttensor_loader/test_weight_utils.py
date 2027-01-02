@@ -135,6 +135,7 @@ def test_instanttensor_embedding_table_routing(
         expected_gpu.update(table_weights)
     if local_ids is not None:
         del expected_gpu["mlp.experts.1.gate_proj.weight"]
+        del expected_gpu["mlp.experts.1.gate_proj.weight_scale"]
 
     reader = native_open.return_value.__enter__.return_value
     reader.tensors.return_value = iter(expected_gpu.items())
